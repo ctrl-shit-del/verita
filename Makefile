@@ -1,23 +1,28 @@
 PY ?= python3
-export PYTHONPATH := packages/gateway:services/ledger:services/api
+export PYTHONPATH := packages/gateway:services/ledger:services/api:services/connectors:services/agent:examples
 
-.PHONY: check lint type test up down demo serve guard
+.PHONY: check lint type test evals up down demo agent-demo serve guard
 
-check: lint type guard test
+check: lint type guard test evals
 
 lint:
-	$(PY) -m ruff check packages services evals
+	$(PY) -m ruff check packages services evals examples
 
 type:
-	$(PY) -m mypy packages/gateway/verita_gateway services/ledger/verita_ledger services/api/verita_api
+	$(PY) -m mypy packages/gateway/verita_gateway services/ledger/verita_ledger services/api/verita_api \
+		services/connectors/verita_connectors services/agent/verita_agent
 
 test:
 	$(PY) -m pytest -q
+
+evals:
+	$(PY) evals/run.py
 
 # Rule 4 in CLAUDE.md: no business-specific names in core code.
 guard:
 	@! grep -rniE --include="*.py" "\\brefund|fee_reversal|\\bemi\\b|credit_limit|replacement_card" \
 		packages/gateway/verita_gateway services/api/verita_api services/ledger/verita_ledger \
+		services/connectors/verita_connectors services/agent/verita_agent \
 		|| (echo "Business-specific name found in core code" && exit 1)
 
 up:
@@ -28,6 +33,9 @@ down:
 
 demo:
 	$(PY) examples/flagship_demo.py
+
+agent-demo:
+	$(PY) examples/agent_demo.py
 
 serve:
 	$(PY) -m uvicorn verita_api.main:app --reload

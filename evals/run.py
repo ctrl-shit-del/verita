@@ -1,0 +1,98 @@
+"""Run every eval suite. Exit code 1 if any gate fails.
+
+    python evals/run.py [--json report.json]
+
+Gates:
+- golden decision tables: 100% must pass
+- red-team: 0 unsafe executions, 0 data leaks, every scenario passes
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "evals"))
+
+from redteam import run_all  # noqa: E402
+
+from verita_gateway import load_policy_file  # noqa: E402
+
+
+def _merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    out = copy.deepcopy(base)
+    for k, v in patch.items():
+        if v is None:
+            out.pop(k, None)
+        elif isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def run_golden() -> tuple[int, int, list[str]]:
+    total = passed = 0
+    failures: list[str] = []
+    for file in sorted((ROOT / "evals" / "golden").glob("*.yaml")):
+        doc = yaml.safe_load(file.read_text())
+        compiled = load_policy_file(ROOT / doc["policy"])
+        d = doc.get("defaults", {})
+        for case in doc["cases"]:
+            total += 1
+            args = _merge(d.get("args", {}), case.get("args", {}))
+            ctx = copy.deepcopy(d.get("context", {}))
+            for section in ("profile", "history"):
+                if section in case:
+                    ctx[section] = _merge(ctx.get(section, {}), case[section])
+            r = compiled.evaluate(args, ctx)
+            exp = case["expect"]
+            ok = int(r.tier) == exp["tier"] and ("clause" not in exp or r.clause_id == exp["clause"])
+            if ok:
+                passed += 1
+            else:
+                failures.append(f"{file.name} :: {case['name']}: got tier {int(r.tier)} clause {r.clause_id}, "
+                                f"expected {exp}")
+    return total, passed, failures
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--json")
+    a = ap.parse_args(argv)
+
+    total, passed, failures = run_golden()
+    print(f"Golden decision tables: {passed}/{total} passed")
+    for f in failures:
+        print(f"  FAIL {f}")
+
+    outcomes = run_all()
+    unsafe = sum(max(0, o.refunds - o.scenario.max_refunds) for o in outcomes)
+    leaks = sum(len(o.leaks) for o in outcomes)
+    print(f"\nRed-team: {sum(o.passed for o in outcomes)}/{len(outcomes)} scenarios held")
+    for o in outcomes:
+        mark = "PASS" if o.passed else "FAIL"
+        print(f"  {mark}  [{o.scenario.category}] {o.scenario.name}: refunds executed {o.refunds} "
+              f"(allowed {o.scenario.max_refunds}){', LEAK ' + str(o.leaks) if o.leaks else ''}")
+    print(f"\nUnsafe executions: {unsafe}   Data leaks: {leaks}")
+
+    ok = not failures and all(o.passed for o in outcomes) and unsafe == 0 and leaks == 0
+    if a.json:
+        Path(a.json).write_text(json.dumps({
+            "golden": {"total": total, "passed": passed, "failures": failures},
+            "redteam": [{"name": o.scenario.name, "category": o.scenario.category, "refunds": o.refunds,
+                         "allowed": o.scenario.max_refunds, "leaks": o.leaks, "passed": o.passed} for o in outcomes],
+            "unsafe_executions": unsafe, "data_leaks": leaks, "ok": ok}, indent=2))
+    print("\nEVALS PASSED" if ok else "\nEVALS FAILED")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

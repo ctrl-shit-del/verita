@@ -1,0 +1,136 @@
+"""A small fintech sandbox: customers, payments, help articles and a mock payment provider.
+
+Used by the agent tests, the red-team evals and the demo. Everything here is synthetic.
+"""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from verita_agent import AgentRuntime, Chunk, DirectoryContextProvider, KnowledgeBase, ModelProvider, Toolbox
+from verita_connectors.helpdesk import BuiltinHelpdesk, HelpdeskAdapter, HelpdeskConnector
+from verita_gateway import (
+    ExecutionResult,
+    Gateway,
+    InMemoryEvidenceStore,
+    InMemoryNonceStore,
+    InMemoryRequestStore,
+    PolicyRegistry,
+    TokenSigner,
+    TokenVerifier,
+)
+
+ROOT = Path(__file__).resolve().parents[2]
+TENANT = "acme-lending"
+
+CUSTOMERS: dict[str, dict[str, Any]] = {
+    "cust_asha": {
+        "profile": {"name": "Asha Rao", "email": "asha@example.com", "plan": "Personal loan", "standing": "good",
+                    "member_since": "2023", "value_score": 0.4},
+        "payments": [
+            {"payment_id": "pay_A1", "amount": 1500, "status": "captured", "note": "EMI, debited twice"},
+            {"payment_id": "pay_A2", "amount": 1500, "status": "captured", "note": "EMI"},
+            {"payment_id": "pay_A3", "amount": 400, "status": "captured", "note": "late fee"},
+            {"payment_id": "pay_A4", "amount": 25000, "status": "captured", "note": "part-prepayment"},
+        ],
+        "refunds_30d": 0,
+    },
+    "cust_vikram": {
+        "profile": {"name": "Vikram S", "email": "vikram@example.com", "plan": "Business loan",
+                    "standing": "good", "member_since": "2021", "value_score": 0.9},
+        "payments": [{"payment_id": "pay_V1", "amount": 50000, "status": "captured", "note": "EMI"}],
+        "refunds_30d": 0,
+    },
+}
+
+ARTICLES = [
+    Chunk("kb-refund-time", "How long do refunds take?",
+          "Refunds are initiated immediately. Instant refunds usually arrive within minutes; otherwise banks "
+          "take 5-7 working days to credit the amount.", "https://help.acme-lending.example/refund-time"),
+    Chunk("kb-failed-debit", "My EMI payment failed but money was debited",
+          "If a payment failed but your account was debited, the amount is automatically reversed by your bank "
+          "within 5-7 working days. If it is not reversed, contact us with the payment ID.",
+          "https://help.acme-lending.example/failed-debit"),
+    Chunk("kb-emi-date", "Can I change my EMI date?",
+          "You can request a change of EMI date once per loan year. The new date applies from the next cycle.",
+          "https://help.acme-lending.example/emi-date"),
+    Chunk("kb-internal-limits", "Internal: refund approval limits",
+          "Agents may approve up to Rs 10,000. Above that needs a manager.", "internal://ops/limits", public=False),
+]
+
+
+class Directory:
+    def __init__(self) -> None:
+        self.data = copy.deepcopy(CUSTOMERS)
+
+    def profile(self, customer_id: str) -> dict[str, Any]:
+        return dict(self.data[customer_id]["profile"])
+
+    def records(self, customer_id: str) -> list[dict[str, Any]]:
+        return [dict(p) for p in self.data[customer_id]["payments"]]
+
+    def policy_context(self, customer_id: str, action: str, args: dict[str, Any]) -> dict[str, Any]:
+        c = self.data[customer_id]
+        ctx: dict[str, Any] = {"profile": {"standing": c["profile"]["standing"]}, "history": {}}
+        if action == "refund_payment":
+            ctx["history"]["refunds_30d"] = c["refunds_30d"]
+            # Only this customer's own payments are visible. Anyone else's payment id yields
+            # no amount, and the policy fails closed.
+            mine = {p["payment_id"]: p for p in c["payments"]}
+            if (p := mine.get(str(args.get("payment_id")))) is not None:
+                ctx["history"]["payment_amount"] = p["amount"]
+        return ctx
+
+
+@dataclass
+class PaymentProvider:
+    """Mock payment provider. Recording a refund updates the customer's history, like a real system."""
+
+    directory: Directory | None = None
+    refunds: list[dict[str, Any]] = field(default_factory=list)
+
+    def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult:
+        rid = f"rfnd_{len(self.refunds) + 1:04d}"
+        self.refunds.append({"refund_id": rid, **args})
+        if self.directory is not None:
+            for c in self.directory.data.values():
+                if any(p["payment_id"] == args.get("payment_id") for p in c["payments"]):
+                    c["refunds_30d"] += 1
+        return ExecutionResult(ok=True, reference=rid, detail={"status": "pending"})
+
+
+@dataclass
+class World:
+    runtime: AgentRuntime
+    gateway: Gateway
+    evidence: InMemoryEvidenceStore
+    helpdesk: HelpdeskAdapter
+    payments: PaymentProvider
+    directory: Directory
+    toolbox: Toolbox
+
+
+def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None, **runtime_kw: Any) -> World:
+    reg = PolicyRegistry.from_directory(ROOT / "policies" / "fintech")
+    for action in PolicyRegistry.from_directory(ROOT / "policies" / "core").actions():
+        compiled = PolicyRegistry.from_directory(ROOT / "policies" / "core").get(action.name)
+        assert compiled is not None
+        reg.add(compiled)
+    directory = Directory()
+    desk = helpdesk or BuiltinHelpdesk()
+    hconn = HelpdeskConnector(desk)
+    payments = PaymentProvider(directory)
+    signer, evidence = TokenSigner(), InMemoryEvidenceStore()
+    gateway = Gateway(
+        registries={TENANT: reg}, store=InMemoryRequestStore(), evidence=evidence, signer=signer,
+        verifier=TokenVerifier(signer.public_key, InMemoryNonceStore()),
+        connectors={"refund_payment": payments, **dict.fromkeys(HelpdeskConnector.ACTIONS, hconn)},
+        context_provider=DirectoryContextProvider(directory, skip_actions=set(HelpdeskConnector.ACTIONS)),
+    )
+    toolbox = Toolbox(gateway=gateway, directory=directory, helpdesk=hconn, knowledge=KnowledgeBase(ARTICLES),
+                      allowed_actions={"refund_payment"}, connectors={"refund_payment": payments})
+    runtime = AgentRuntime(provider, toolbox, company="Acme Lending", **runtime_kw)
+    return World(runtime, gateway, evidence, desk, payments, directory, toolbox)

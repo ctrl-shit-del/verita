@@ -4,7 +4,7 @@ import copy
 import threading
 
 import pytest
-from conftest import GOOD, FakeConnector, FakeContext, make_gateway
+from gw_helpers import GOOD, FakeConnector, FakeContext, make_gateway
 
 from verita_gateway import (
     DecisionRequest,

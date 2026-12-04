@@ -3,7 +3,7 @@ from __future__ import annotations
 import copy
 
 import pytest
-from conftest import GOOD, POLICIES
+from gw_helpers import GOOD, POLICIES
 
 from verita_gateway import PolicyError, Tier, compile_policy, load_policy_file
 from verita_gateway.policy import decimalize_expression, policy_from_dict

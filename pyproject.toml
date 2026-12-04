@@ -4,7 +4,7 @@ version = "0.1.0"
 requires-python = ">=3.12"
 
 [tool.uv.workspace]
-members = ["packages/gateway", "services/ledger", "services/api"]
+members = ["packages/gateway", "services/ledger", "services/api", "services/connectors", "services/agent"]
 
 [tool.uv.sources]
 verita-gateway = { workspace = true }
@@ -32,10 +32,11 @@ module = "verita_gateway.*"
 strict = true
 
 [tool.pytest.ini_options]
-testpaths = ["packages/gateway/tests", "services/ledger/tests", "services/api/tests"]
+testpaths = ["packages/gateway/tests", "services/ledger/tests", "services/api/tests", "services/connectors/tests",
+             "services/agent/tests"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["verita_gateway", "verita_ledger", "verita_api"]
+known-first-party = ["verita_gateway", "verita_ledger", "verita_api", "verita_connectors", "verita_agent", "sandbox"]
 
 [tool.ruff.lint.per-file-ignores]
 "**/tests/**" = ["S", "B023", "E501"]

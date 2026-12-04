@@ -1,0 +1,15 @@
+# Ticket writes are low-risk and reversible, but they still go through the gateway so
+# every ticket Verita creates is authorised, idempotent and in the evidence chain.
+id: core-create-ticket
+version: "1.0"
+action:
+  name: create_ticket
+  risk_class: reversible
+  description: Create a ticket in the company's helpdesk on the customer's behalf.
+  required_args: [brief]
+default_tier: 3
+clauses:
+  - id: HD-1
+    when: "true"
+    tier: 0
+    reason: "Creating a ticket for the customer is always allowed."

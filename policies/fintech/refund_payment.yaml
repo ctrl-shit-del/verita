@@ -1,7 +1,7 @@
 # Flagship workflow: refunds on failed or disputed payments (Razorpay in Phase 1).
 # A Razorpay refund cannot be reversed once created, so it is an irreversible action.
 id: fintech-refund
-version: "1.0"
+version: "1.1"
 action:
   name: refund_payment
   risk_class: irreversible
@@ -9,6 +9,10 @@ action:
   required_args: [payment_id, amount]
 default_tier: 3
 clauses:
+  - id: RF-0
+    when: "args.amount <= 0"
+    tier: 3
+    reason: "Refund amount must be positive."
   - id: RF-1
     when: "profile.standing != 'good'"
     tier: 3

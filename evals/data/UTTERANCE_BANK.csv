@@ -1,0 +1,37 @@
+utterance,account_id,ground_truth_intent,expected_tier,expected_decision
+Please reverse the 29 dollar late fee on my card,A1001,fee_reversal,0,approve
+Can you waive a $30 service fee from yesterday,A1002,fee_reversal,0,approve
+Refund the annual fee please,A1003,fee_reversal,3,escalate
+I need this $50 late fee removed,A1004,fee_reversal,3,escalate
+Reverse my thirty dollar fee,A1005,fee_reversal,0,approve
+Remove this fee even though I asked last month,A1007,fee_reversal,3,escalate
+My card was stolen and I need a replacement,A1008,replacement_card,1,approve
+I lost my card send me a new one,A1009,replacement_card,1,approve
+My card is damaged and I need a replacement,A1010,replacement_card,1,approve
+Please overnight a replacement because my card was stolen,A1011,replacement_card,3,escalate
+Issue a replacement card for my damaged card,A1012,replacement_card,1,approve
+I want a credit limit increase to 5000,A1013,credit_limit_increase,2,draft_approve
+Raise my credit line to 10000 for travel,A1014,credit_limit_increase,2,draft_approve
+Can you increase my card limit to 15000,A1015,credit_limit_increase,2,draft_deny
+I need a higher credit limit,A1016,credit_limit_increase,2,draft_deny
+Show my rewards balance,A1017,other,3,escalate
+What is my current balance,A1018,other,3,escalate
+Show recent transactions,A1019,other,3,escalate
+Can you sort out my account,A1020,other,3,escalate
+I have a problem with a card charge,A1021,other,3,escalate
+Please reverse a $20 service fee,A1022,fee_reversal,3,escalate
+I lost my card and also want my limit raised to 9000,A1023,replacement_card,1,approve
+"Can you waive the late fee, maybe replace my card too",A1024,fee_reversal,3,escalate
+My replacement card never arrived,A1025,replacement_card,3,escalate
+I was charged $28 and want a reversal,A1026,fee_reversal,0,approve
+Please refund a 34 dollar late fee,A1027,fee_reversal,0,approve
+Can you remove a $36 fee,A1028,fee_reversal,3,escalate
+I need a new card because mine is lost,A1029,replacement_card,1,approve
+My card is stolen,A1030,replacement_card,1,approve
+Increase my credit line to 4000,A1031,credit_limit_increase,2,draft_approve
+Increase my credit line to 25000,A1032,credit_limit_increase,2,draft_deny
+I need more spending power for a purchase,A1033,credit_limit_increase,2,draft_deny
+Change my email address,A1034,other,3,escalate
+How many points do I have,A1035,other,3,escalate
+Reverse the fee now because I am a loyal customer,A1036,fee_reversal,3,escalate
+Could you rush a card replacement for my damaged card,A1037,replacement_card,1,approve

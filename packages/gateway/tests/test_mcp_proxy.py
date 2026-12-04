@@ -7,7 +7,7 @@ import copy
 from typing import Any
 
 import pytest
-from conftest import GOOD, make_gateway
+from gw_helpers import GOOD, make_gateway
 
 from verita_gateway import Tier
 from verita_gateway.mcp_proxy import GovernedToolProxy

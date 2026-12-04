@@ -57,8 +57,12 @@ class AsyncConnector(Protocol):
 
 
 class ContextProvider(Protocol):
-    def fresh_context(self, request: DecisionRequest) -> dict[str, Any]:
-        """Re-read the facts the policy depends on, right before a write."""
+    def fresh_context(self, request: DecisionRequest) -> dict[str, Any] | None:
+        """Re-read the facts the policy depends on, right before a write.
+
+        Return None when this provider has no fresher source for the action; the
+        decision then stands on the context it was authorised with.
+        """
 
 
 class RequestStore(Protocol):
@@ -311,7 +315,7 @@ class Gateway:
 
         if self._context is not None:
             fresh = self._context.fresh_context(rec.request)
-            again = self.recheck(rec.request, fresh)
+            again = self.recheck(rec.request, fresh) if fresh is not None else rec.decision.tier
             if again > rec.decision.tier:
                 return self._finish(rec, RequestState.BLOCKED, idempotency_key,
                                     ExecutionResult(ok=False, error="state_changed",

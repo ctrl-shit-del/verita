@@ -1,0 +1,12 @@
+[project]
+name = "verita-agent"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["verita-gateway", "verita-connectors", "httpx>=0.27"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["verita_agent"]

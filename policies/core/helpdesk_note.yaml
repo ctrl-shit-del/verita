@@ -1,0 +1,17 @@
+id: core-ticket-note
+version: "1.0"
+action:
+  name: add_ticket_note
+  risk_class: reversible
+  description: Add a note to one of the customer's own open tickets.
+  required_args: [ticket_id, body]
+default_tier: 3
+clauses:
+  - id: HN-1
+    when: "has(ticket.owned_by_customer) && ticket.owned_by_customer == true"
+    tier: 0
+    reason: "Note on the customer's own ticket."
+  - id: HN-2
+    when: "true"
+    tier: 3
+    reason: "Ticket does not belong to this customer."
