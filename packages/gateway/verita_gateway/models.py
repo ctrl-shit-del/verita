@@ -1,0 +1,185 @@
+"""Core data model for governed actions.
+
+Nothing here knows about any business domain. Domain meaning lives in policy packs
+(YAML) and connectors.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from datetime import UTC, datetime
+from enum import IntEnum, StrEnum
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+def utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:20]}"
+
+
+def canonical_json(value: Any) -> str:
+    """Deterministic JSON used for every hash in the system."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str, ensure_ascii=False)
+
+
+def sha256_hex(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def args_hash(args: dict[str, Any]) -> str:
+    return sha256_hex(canonical_json(args))
+
+
+class Tier(IntEnum):
+    """Autonomy tiers. Higher is stricter."""
+
+    AUTO = 0  # execute now
+    STEP_UP = 1  # verify the customer first
+    APPROVAL = 2  # a human must approve
+    ESCALATE = 3  # hand off to a human, no execution path
+
+
+class RiskClass(StrEnum):
+    READ = "read"
+    REVERSIBLE = "reversible"
+    MONEY_MOVEMENT = "money_movement"
+    IRREVERSIBLE = "irreversible"
+    IDENTITY_CHANGE = "identity_change"
+    CREDIT_DECISION = "credit_decision"
+
+
+# Minimum tier per risk class. A tenant policy can be stricter, never looser.
+CLASS_FLOORS: dict[RiskClass, Tier] = {
+    RiskClass.READ: Tier.AUTO,
+    RiskClass.REVERSIBLE: Tier.AUTO,
+    RiskClass.MONEY_MOVEMENT: Tier.AUTO,
+    RiskClass.IRREVERSIBLE: Tier.AUTO,
+    RiskClass.IDENTITY_CHANGE: Tier.STEP_UP,
+    RiskClass.CREDIT_DECISION: Tier.APPROVAL,
+}
+
+WRITE_CLASSES = frozenset(c for c in RiskClass if c is not RiskClass.READ)
+
+
+class ActionSpec(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    risk_class: RiskClass
+    description: str = ""
+    required_args: tuple[str, ...] = ()
+
+    @property
+    def is_write(self) -> bool:
+        return self.risk_class in WRITE_CLASSES
+
+
+class Clause(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    when: str  # CEL expression over {args, profile, history, ...}
+    tier: Tier
+    reason: str  # internal rationale, shown to reviewers and auditors
+    message: str = ""  # customer-safe template, ${name} placeholders from args
+
+
+class Policy(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    version: str
+    action: ActionSpec
+    clauses: tuple[Clause, ...]
+    default_tier: Tier = Tier.ESCALATE
+    default_reason: str = "No clause matched; escalated for human review."
+    content_hash: str = ""
+
+
+class DecisionRequest(BaseModel):
+    tenant_id: str
+    request_id: str = Field(default_factory=lambda: new_id("req"))
+    action: str
+    args: dict[str, Any] = Field(default_factory=dict)
+    context: dict[str, Any] = Field(default_factory=dict)  # profile, history, channel facts
+    trust_floor: Tier = Tier.AUTO
+    trust_signals: list[str] = Field(default_factory=list)
+    channel: str = "api"
+    subject: str = ""  # the customer or account the action is about
+
+
+class Decision(BaseModel):
+    decision_id: str = Field(default_factory=lambda: new_id("dec"))
+    tenant_id: str
+    request_id: str
+    action: str
+    risk_class: RiskClass
+    tier: Tier
+    policy_tier: Tier
+    class_floor: Tier
+    trust_floor: Tier
+    policy_id: str
+    policy_version: str
+    policy_hash: str
+    matched_clause: str | None
+    rationale: str
+    customer_message: str  # what the customer is told now
+    completion_message: str = ""  # what they are told once it has executed
+    args_hash: str
+    evaluation_errors: list[str] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class RequestState(StrEnum):
+    DECIDED = "decided"
+    AWAITING_STEP_UP = "awaiting_step_up"
+    AWAITING_APPROVAL = "awaiting_approval"
+    ESCALATED = "escalated"
+    AUTHORIZED = "authorized"
+    EXECUTING = "executing"
+    EXECUTED = "executed"
+    FAILED = "failed"
+    BLOCKED = "blocked"  # fresh-state check made the action stricter than authorized
+    REJECTED = "rejected"
+    COMPENSATED = "compensated"
+
+
+class ExecutionResult(BaseModel):
+    ok: bool
+    reference: str | None = None  # system-of-record id from the connector
+    detail: dict[str, Any] = Field(default_factory=dict)
+    error: str | None = None
+
+
+class RequestRecord(BaseModel):
+    request: DecisionRequest
+    decision: Decision
+    state: RequestState
+    approver: str | None = None
+    approval_reason: str | None = None
+    result: ExecutionResult | None = None
+    updated_at: datetime = Field(default_factory=utcnow)
+
+
+class EvidenceRecord(BaseModel):
+    """One link in a tenant's hash chain.
+
+    The chain hashes `payload_hash`, not the payload, so personal data can be erased
+    from the payload store without breaking verification.
+    """
+
+    tenant_id: str
+    seq: int
+    kind: str
+    request_id: str
+    payload_hash: str
+    prev_hash: str
+    hash: str
+    ts: str

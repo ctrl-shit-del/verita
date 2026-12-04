@@ -1,0 +1,5 @@
+intent: fee_reversal
+version: fee_reversal_v3.2
+rules:
+  max_auto_amount: 35
+  trailing_window_days: 90

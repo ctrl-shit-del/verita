@@ -1,0 +1,38 @@
+# verita-gateway
+
+Governed actions for AI agents. The model proposes; policy decides; every write is
+authorised by a single-use signed token, executed once, and recorded in a tamper-evident
+evidence chain.
+
+- **Policies as data.** Ordered clause tables in YAML with CEL conditions. Static checks
+  reject duplicate, unreachable or invalid clauses. A clause that cannot be evaluated
+  fails closed (escalates), never open.
+- **Tiers that only tighten.** `final = max(risk-class floor, policy tier, trust floor)`.
+  0 execute, 1 verify first, 2 human approval, 3 escalate.
+- **Single-use Ed25519 tokens** bound to tenant, request, action and argument hash.
+- **Exactly-once execution.** Compare-and-set state transitions, mandatory idempotency
+  keys, a fresh-state re-check before every write, and a kill switch.
+- **Evidence.** Per-tenant hash chain; payloads stored beside it so personal data can be
+  erased without breaking verification; signed checkpoints catch a rewritten history.
+- **MCP proxy.** Put any MCP server's tools behind the gateway. Tools without a policy are
+  denied by default.
+
+```python
+from verita_gateway import *
+
+registry = PolicyRegistry.from_directory("policies/fintech")
+signer = TokenSigner()
+gw = Gateway(registries={"acme": registry}, store=InMemoryRequestStore(), evidence=InMemoryEvidenceStore(),
+             signer=signer, verifier=TokenVerifier(signer.public_key, InMemoryNonceStore()),
+             connectors={"refund_payment": my_connector})
+
+out = gw.decide(DecisionRequest(tenant_id="acme", action="refund_payment",
+                                args={"payment_id": "pay_1", "amount": 300},
+                                context={"profile": {...}, "history": {...}}))
+if out.token:
+    gw.execute("acme", out.decision.request_id, token=out.token, idempotency_key=out.decision.request_id)
+```
+
+CLI: `verita check-policy policies/*.yaml` and `verita verify evidence.jsonl`.
+
+Licensed under Apache-2.0.

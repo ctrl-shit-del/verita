@@ -1,0 +1,26 @@
+# Ported from legacy credit_limit_v2.1. Credit decisions always need a human (class floor 2).
+id: cards-credit-limit
+version: "2.1"
+action:
+  name: change_credit_limit
+  risk_class: credit_decision
+  description: Change the account's credit limit.
+  required_args: [requested_limit]
+default_tier: 3
+clauses:
+  - id: CLI-5.2
+    when: "profile.standing != 'good'"
+    tier: 3
+    reason: "Account is not in good standing."
+  - id: CLI-5.4
+    when: "profile.tenure_years < 1"
+    tier: 3
+    reason: "Tenure below one year."
+  - id: CLI-5.3
+    when: "args.requested_limit > profile.credit_limit * 2"
+    tier: 3
+    reason: "Requested limit above twice the current limit."
+  - id: CLI-5.0
+    when: "true"
+    tier: 2
+    reason: "Eligible for review; credit decisions are drafted for human approval."

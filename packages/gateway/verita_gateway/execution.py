@@ -1,0 +1,350 @@
+"""The gateway: decide, authorise, execute, record.
+
+Lifecycle of a request:
+
+    decide -> tier 0 -> AUTHORIZED (token issued)
+           -> tier 1 -> AWAITING_STEP_UP  --confirm_step_up--> AUTHORIZED (token issued)
+           -> tier 2 -> AWAITING_APPROVAL --approve-->         AUTHORIZED (token issued)
+           -> tier 3 -> ESCALATED (no execution path; a human handles it outside)
+    AUTHORIZED --execute(token, idempotency key)--> EXECUTING -> EXECUTED | FAILED | BLOCKED
+
+Execution is only possible from AUTHORIZED, only with a valid single-use token bound to
+the request, and the state change to EXECUTING is a compare-and-set, so the same request
+can never execute twice. Every step appends an evidence record.
+"""
+
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from .evidence import EvidenceStore
+from .models import (
+    Decision,
+    DecisionRequest,
+    ExecutionResult,
+    RequestRecord,
+    RequestState,
+    RiskClass,
+    Tier,
+    args_hash,
+    utcnow,
+)
+from .policy import PolicyRegistry
+from .tiers import combine
+from .tokens import TokenError, TokenSigner, TokenVerifier
+
+
+class GatewayError(Exception):
+    pass
+
+
+class NotFound(GatewayError):
+    pass
+
+
+class InvalidTransition(GatewayError):
+    pass
+
+
+class Connector(Protocol):
+    def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult: ...
+
+
+class AsyncConnector(Protocol):
+    async def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult: ...
+
+
+class ContextProvider(Protocol):
+    def fresh_context(self, request: DecisionRequest) -> dict[str, Any]:
+        """Re-read the facts the policy depends on, right before a write."""
+
+
+class RequestStore(Protocol):
+    def put(self, record: RequestRecord) -> None: ...
+
+    def get(self, tenant_id: str, request_id: str) -> RequestRecord: ...
+
+    def transition(self, tenant_id: str, request_id: str, allowed: set[RequestState],
+                   to: RequestState, **updates: Any) -> RequestRecord: ...
+
+    def get_idempotent(self, tenant_id: str, key: str) -> tuple[str, ExecutionResult] | None: ...
+
+    def put_idempotent(self, tenant_id: str, key: str, request_id: str, result: ExecutionResult) -> None: ...
+
+
+class InMemoryRequestStore:
+    def __init__(self) -> None:
+        self._records: dict[tuple[str, str], RequestRecord] = {}
+        self._idem: dict[tuple[str, str], tuple[str, ExecutionResult]] = {}
+        self._lock = threading.Lock()
+
+    def put(self, record: RequestRecord) -> None:
+        with self._lock:
+            self._records[(record.request.tenant_id, record.request.request_id)] = record
+
+    def get(self, tenant_id: str, request_id: str) -> RequestRecord:
+        try:
+            return self._records[(tenant_id, request_id)].model_copy(deep=True)
+        except KeyError as exc:
+            raise NotFound(f"request {request_id} not found") from exc
+
+    def transition(self, tenant_id: str, request_id: str, allowed: set[RequestState],
+                   to: RequestState, **updates: Any) -> RequestRecord:
+        with self._lock:
+            rec = self._records.get((tenant_id, request_id))
+            if rec is None:
+                raise NotFound(f"request {request_id} not found")
+            if rec.state not in allowed:
+                raise InvalidTransition(f"request {request_id} is {rec.state.value}; cannot move to {to.value}")
+            new = rec.model_copy(update={"state": to, "updated_at": utcnow(), **updates})
+            self._records[(tenant_id, request_id)] = new
+            return new.model_copy(deep=True)
+
+    def get_idempotent(self, tenant_id: str, key: str) -> tuple[str, ExecutionResult] | None:
+        return self._idem.get((tenant_id, key))
+
+    def put_idempotent(self, tenant_id: str, key: str, request_id: str, result: ExecutionResult) -> None:
+        with self._lock:
+            self._idem.setdefault((tenant_id, key), (request_id, result))
+
+
+GENERIC_MESSAGES = {
+    Tier.STEP_UP: "Before I go ahead, I need to quickly verify it's you.",
+    Tier.APPROVAL: "This needs a quick review by our team. I'll update you as soon as it's done.",
+    Tier.ESCALATE: "I've passed this to our team with all the details, so you won't need to repeat yourself.",
+}
+
+_STATE_FOR_TIER = {
+    Tier.AUTO: RequestState.AUTHORIZED,
+    Tier.STEP_UP: RequestState.AWAITING_STEP_UP,
+    Tier.APPROVAL: RequestState.AWAITING_APPROVAL,
+    Tier.ESCALATE: RequestState.ESCALATED,
+}
+
+
+@dataclass
+class DecisionOutcome:
+    decision: Decision
+    state: RequestState
+    token: str | None
+
+
+class Gateway:
+    def __init__(
+        self,
+        *,
+        registries: dict[str, PolicyRegistry],
+        store: RequestStore,
+        evidence: EvidenceStore,
+        signer: TokenSigner,
+        verifier: TokenVerifier,
+        connectors: dict[str, Connector] | None = None,
+        context_provider: ContextProvider | None = None,
+    ) -> None:
+        self._registries = registries
+        self._store = store
+        self._evidence = evidence
+        self._signer = signer
+        self._verifier = verifier
+        self._connectors = connectors or {}
+        self._context = context_provider
+        self._killed: set[tuple[str, str]] = set()  # (tenant, action or "*")
+
+    # ---- kill switch -------------------------------------------------------------
+    def kill(self, tenant_id: str, action: str = "*", *, by: str, reason: str) -> None:
+        self._killed.add((tenant_id, action))
+        self._evidence.append(tenant_id, "kill_switch_on", "-", {"action": action, "by": by, "reason": reason})
+
+    def revive(self, tenant_id: str, action: str = "*", *, by: str, reason: str) -> None:
+        self._killed.discard((tenant_id, action))
+        self._evidence.append(tenant_id, "kill_switch_off", "-", {"action": action, "by": by, "reason": reason})
+
+    def _is_killed(self, tenant_id: str, action: str) -> bool:
+        return (tenant_id, "*") in self._killed or (tenant_id, action) in self._killed
+
+    # ---- decide ------------------------------------------------------------------
+    def decide(self, req: DecisionRequest) -> DecisionOutcome:
+        registry = self._registries.get(req.tenant_id)
+        compiled = registry.get(req.action) if registry else None
+        ahash = args_hash(req.args)
+
+        if compiled is None:
+            decision = Decision(
+                tenant_id=req.tenant_id, request_id=req.request_id, action=req.action,
+                risk_class=RiskClass.READ, tier=Tier.ESCALATE, policy_tier=Tier.ESCALATE,
+                class_floor=Tier.AUTO, trust_floor=req.trust_floor, policy_id="none", policy_version="none",
+                policy_hash="", matched_clause=None,
+                rationale=f"No active policy for action '{req.action}'; escalated.",
+                customer_message=GENERIC_MESSAGES[Tier.ESCALATE], args_hash=ahash,
+            )
+        else:
+            result = compiled.evaluate(req.args, req.context)
+            floor = compiled.class_floor
+            tier = combine(floor, result.tier, req.trust_floor)
+            rationale = self._rationale(result.clause_id, result.reason, result.tier, floor,
+                                        req.trust_floor, req.trust_signals, tier)
+            if self._is_killed(req.tenant_id, req.action):
+                tier = Tier.ESCALATE
+                rationale += " Kill switch is on for this action; escalated."
+            message = result.message if tier == Tier.AUTO and result.message else GENERIC_MESSAGES.get(tier, "")
+            p = compiled.policy
+            decision = Decision(
+                tenant_id=req.tenant_id, request_id=req.request_id, action=req.action,
+                risk_class=p.action.risk_class, tier=tier, policy_tier=result.tier, class_floor=floor,
+                trust_floor=req.trust_floor, policy_id=p.id, policy_version=p.version,
+                policy_hash=p.content_hash, matched_clause=result.clause_id, rationale=rationale,
+                customer_message=message, completion_message=result.message or "Done.",
+                args_hash=ahash, evaluation_errors=result.errors,
+            )
+
+        state = _STATE_FOR_TIER[decision.tier]
+        self._store.put(RequestRecord(request=req, decision=decision, state=state))
+        self._evidence.append(req.tenant_id, "decision", req.request_id, {
+            "decision": decision.model_dump(mode="json"),
+            "args": req.args,
+            "channel": req.channel,
+            "trust_signals": req.trust_signals,
+        })
+        token = self._issue(decision) if state is RequestState.AUTHORIZED else None
+        return DecisionOutcome(decision=decision, state=state, token=token)
+
+    @staticmethod
+    def _rationale(clause_id: str | None, reason: str, policy_tier: Tier, floor: Tier,
+                   trust_floor: Tier, signals: list[str], final: Tier) -> str:
+        head = f"Clause {clause_id}: {reason}" if clause_id else reason
+        if final == policy_tier:
+            return head
+        raisers = []
+        if floor == final:
+            raisers.append(f"risk-class floor {int(floor)}")
+        if trust_floor == final:
+            raisers.append(f"trust floor {int(trust_floor)}" + (f" ({', '.join(signals)})" if signals else ""))
+        return f"{head} Policy alone gave tier {int(policy_tier)}; raised to {int(final)} by {' and '.join(raisers)}."
+
+    def _issue(self, decision: Decision) -> str:
+        return self._signer.issue(
+            tenant_id=decision.tenant_id, request_id=decision.request_id, decision_id=decision.decision_id,
+            action=decision.action, args_hash=decision.args_hash, tier=int(decision.tier),
+        )
+
+    # ---- human steps ---------------------------------------------------------------
+    def confirm_step_up(self, tenant_id: str, request_id: str, *, method: str) -> str:
+        rec = self._store.transition(tenant_id, request_id, {RequestState.AWAITING_STEP_UP}, RequestState.AUTHORIZED)
+        self._evidence.append(tenant_id, "step_up_verified", request_id, {"method": method})
+        return self._issue(rec.decision)
+
+    def approve(self, tenant_id: str, request_id: str, *, approver: str, reason: str) -> str:
+        if not approver or not reason.strip():
+            raise GatewayError("approval needs a named approver and a reason")
+        rec = self._store.transition(tenant_id, request_id, {RequestState.AWAITING_APPROVAL},
+                                     RequestState.AUTHORIZED, approver=approver, approval_reason=reason)
+        self._evidence.append(tenant_id, "approved", request_id, {"approver": approver, "reason": reason})
+        return self._issue(rec.decision)
+
+    def reject(self, tenant_id: str, request_id: str, *, approver: str, reason: str) -> None:
+        if not approver or not reason.strip():
+            raise GatewayError("rejection needs a named approver and a reason")
+        self._store.transition(tenant_id, request_id,
+                               {RequestState.AWAITING_APPROVAL, RequestState.ESCALATED, RequestState.AWAITING_STEP_UP},
+                               RequestState.REJECTED, approver=approver, approval_reason=reason)
+        self._evidence.append(tenant_id, "rejected", request_id, {"approver": approver, "reason": reason})
+
+    # ---- execute -------------------------------------------------------------------
+    # Sync and async execution share _begin and _complete; only the connector call
+    # differs. There is exactly one set of checks guarding every write.
+
+    def execute(self, tenant_id: str, request_id: str, *, token: str, idempotency_key: str,
+                connector: Connector | None = None) -> ExecutionResult:
+        started = self._begin(tenant_id, request_id, token, idempotency_key)
+        if isinstance(started, ExecutionResult):
+            return started
+        rec = started
+        conn = connector or self._connectors.get(rec.decision.action)
+        if conn is None:
+            return self._finish(rec, RequestState.FAILED, idempotency_key,
+                                ExecutionResult(ok=False, error="no_connector"), "execution")
+        try:
+            result = conn.execute(rec.decision.action, rec.request.args, idempotency_key)
+        except Exception as exc:  # connector failures must still be recorded
+            result = ExecutionResult(ok=False, error=f"connector_error: {type(exc).__name__}")
+        return self._complete(rec, idempotency_key, result)
+
+    async def execute_async(self, tenant_id: str, request_id: str, *, token: str, idempotency_key: str,
+                            connector: AsyncConnector) -> ExecutionResult:
+        started = self._begin(tenant_id, request_id, token, idempotency_key)
+        if isinstance(started, ExecutionResult):
+            return started
+        rec = started
+        try:
+            result = await connector.execute(rec.decision.action, rec.request.args, idempotency_key)
+        except Exception as exc:  # connector failures must still be recorded
+            result = ExecutionResult(ok=False, error=f"connector_error: {type(exc).__name__}")
+        return self._complete(rec, idempotency_key, result)
+
+    def _begin(self, tenant_id: str, request_id: str, token: str,
+               idempotency_key: str) -> RequestRecord | ExecutionResult:
+        """All pre-write checks. Returns the record to execute, or a final result."""
+        if not idempotency_key:
+            raise GatewayError("idempotency key is required")
+        prior = self._store.get_idempotent(tenant_id, idempotency_key)
+        if prior is not None:
+            prior_request, prior_result = prior
+            if prior_request != request_id:
+                raise GatewayError("idempotency key was already used for a different request")
+            return prior_result
+
+        rec = self._store.get(tenant_id, request_id)
+        try:
+            self._verifier.verify_and_consume(token, tenant_id=tenant_id, request_id=request_id,
+                                              action=rec.decision.action, args_hash=rec.decision.args_hash)
+        except TokenError as exc:
+            self._evidence.append(tenant_id, "token_rejected", request_id, {"reason": str(exc)})
+            raise
+
+        rec = self._store.transition(tenant_id, request_id, {RequestState.AUTHORIZED}, RequestState.EXECUTING)
+
+        if self._is_killed(tenant_id, rec.decision.action):
+            return self._finish(rec, RequestState.BLOCKED, idempotency_key,
+                                ExecutionResult(ok=False, error="kill_switch"), "blocked")
+
+        if self._context is not None:
+            fresh = self._context.fresh_context(rec.request)
+            again = self.recheck(rec.request, fresh)
+            if again > rec.decision.tier:
+                return self._finish(rec, RequestState.BLOCKED, idempotency_key,
+                                    ExecutionResult(ok=False, error="state_changed",
+                                                    detail={"authorized_tier": int(rec.decision.tier),
+                                                            "fresh_tier": int(again)}),
+                                    "blocked")
+        return rec
+
+    def _complete(self, rec: RequestRecord, key: str, result: ExecutionResult) -> ExecutionResult:
+        state = RequestState.EXECUTED if result.ok else RequestState.FAILED
+        return self._finish(rec, state, key, result, "execution")
+
+    def recheck(self, req: DecisionRequest, fresh_context: dict[str, Any]) -> Tier:
+        registry = self._registries.get(req.tenant_id)
+        compiled = registry.get(req.action) if registry else None
+        if compiled is None:
+            return Tier.ESCALATE
+        result = compiled.evaluate(req.args, fresh_context)
+        return combine(compiled.class_floor, result.tier, req.trust_floor)
+
+    def _finish(self, rec: RequestRecord, state: RequestState, key: str, result: ExecutionResult,
+                kind: str) -> ExecutionResult:
+        tenant_id, request_id = rec.request.tenant_id, rec.request.request_id
+        self._store.transition(tenant_id, request_id, {RequestState.EXECUTING}, state, result=result)
+        self._store.put_idempotent(tenant_id, key, request_id, result)
+        self._evidence.append(tenant_id, kind, request_id, {
+            "state": state.value, "result": result.model_dump(mode="json"), "idempotency_key": key,
+        })
+        return result
+
+    def get(self, tenant_id: str, request_id: str) -> RequestRecord:
+        return self._store.get(tenant_id, request_id)
+
+    def record(self, tenant_id: str, kind: str, request_id: str, payload: dict[str, Any]) -> None:
+        """Append an evidence record for something that is not a governed write (e.g. a read)."""
+        self._evidence.append(tenant_id, kind, request_id, payload)

@@ -1,0 +1,43 @@
+[project]
+name = "verita-workspace"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+[tool.uv.workspace]
+members = ["packages/gateway", "services/ledger", "services/api"]
+
+[tool.uv.sources]
+verita-gateway = { workspace = true }
+verita-ledger = { workspace = true }
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.11", "httpx>=0.27", "types-PyYAML"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+extend-exclude = ["legacy"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "RUF"]
+ignore = ["S101"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+exclude = ["legacy/"]
+
+[[tool.mypy.overrides]]
+module = "verita_gateway.*"
+strict = true
+
+[tool.pytest.ini_options]
+testpaths = ["packages/gateway/tests", "services/ledger/tests", "services/api/tests"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["verita_gateway", "verita_ledger", "verita_api"]
+
+[tool.ruff.lint.per-file-ignores]
+"**/tests/**" = ["S", "B023", "E501"]
+"services/ledger/verita_ledger/stores.py" = ["S608"]
+"services/api/verita_api/app.py" = ["B008"]

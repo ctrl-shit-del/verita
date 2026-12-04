@@ -1,0 +1,157 @@
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from verita_api import ApiKey, Settings, create_app, hash_key
+from verita_gateway import (
+    ExecutionResult,
+    Gateway,
+    InMemoryEvidenceStore,
+    InMemoryNonceStore,
+    InMemoryRequestStore,
+    PolicyRegistry,
+    TokenSigner,
+    TokenVerifier,
+)
+
+ROOT = Path(__file__).resolve().parents[3]
+CTX = {"profile": {"standing": "good"}, "history": {"refunds_30d": 0, "payment_amount": 20000}}
+
+
+class Bank:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult:
+        self.calls += 1
+        return ExecutionResult(ok=True, reference=f"rfnd_{self.calls}")
+
+
+KEYS = {
+    "agent-key": ApiKey("acme", "support-bot", frozenset({"agent"})),
+    "otp-key": ApiKey("acme", "otp-service", frozenset({"verifier"})),
+    "review-key": ApiKey("acme", "maya@acme", frozenset({"reviewer"})),
+    "admin-key": ApiKey("acme", "risk@acme", frozenset({"admin"})),
+    "other-tenant": ApiKey("globex", "bot", frozenset({"agent"})),
+}
+
+
+@pytest.fixture
+def env() -> tuple[TestClient, Bank]:
+    reg = PolicyRegistry.from_directory(ROOT / "policies" / "fintech")
+    signer, evidence, bank = TokenSigner(), InMemoryEvidenceStore(), Bank()
+    gw = Gateway(registries={"acme": reg, "globex": reg}, store=InMemoryRequestStore(), evidence=evidence,
+                 signer=signer, verifier=TokenVerifier(signer.public_key, InMemoryNonceStore()),
+                 connectors={"refund_payment": bank})
+    app = create_app(Settings(gateway=gw, evidence=evidence, api_keys={hash_key(k): v for k, v in KEYS.items()}))
+    return TestClient(app), bank
+
+
+def h(key: str, idem: str | None = None) -> dict[str, str]:
+    headers = {"Authorization": f"Bearer {key}"}
+    if idem:
+        headers["Idempotency-Key"] = idem
+    return headers
+
+
+def decide(client: TestClient, amount: float) -> dict[str, Any]:
+    r = client.post("/v1/decisions", headers=h("agent-key"),
+                    json={"action": "refund_payment", "args": {"payment_id": "pay_1", "amount": amount},
+                          "context": copy.deepcopy(CTX)})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_auto_tier_end_to_end(env) -> None:  # type: ignore[no-untyped-def]
+    client, bank = env
+    d = decide(client, 300)
+    assert d["tier"] == 0 and d["token"] and d["policy"]["clause"] == "RF-4"
+    r = client.post("/v1/executions", headers=h("agent-key", "k1"),
+                    json={"request_id": d["request_id"], "token": d["token"]})
+    assert r.json()["state"] == "executed" and bank.calls == 1
+    again = client.post("/v1/executions", headers=h("agent-key", "k1"),
+                        json={"request_id": d["request_id"], "token": d["token"]})
+    assert again.status_code == 200 and bank.calls == 1
+
+
+def test_agent_key_cannot_approve_or_verify(env) -> None:  # type: ignore[no-untyped-def]
+    client, _ = env
+    d = decide(client, 15000)
+    assert d["state"] == "awaiting_approval" and d["token"] is None
+    r = client.post(f"/v1/requests/{d['request_id']}/approve", headers=h("agent-key"), json={"reason": "ok"})
+    assert r.status_code == 403
+    d2 = decide(client, 1500)
+    r = client.post(f"/v1/requests/{d2['request_id']}/step-up", headers=h("agent-key"), json={"method": "otp"})
+    assert r.status_code == 403
+
+
+def test_reviewer_approval_flow_records_approver(env) -> None:  # type: ignore[no-untyped-def]
+    client, bank = env
+    d = decide(client, 15000)
+    r = client.post(f"/v1/requests/{d['request_id']}/approve", headers=h("review-key"),
+                    json={"reason": "duplicate charge confirmed"})
+    token = r.json()["token"]
+    dup = client.post(f"/v1/requests/{d['request_id']}/approve", headers=h("review-key"), json={"reason": "again"})
+    assert dup.status_code == 409
+    client.post("/v1/executions", headers=h("agent-key", "k"), json={"request_id": d["request_id"], "token": token})
+    rec = client.get(f"/v1/requests/{d['request_id']}", headers=h("agent-key")).json()
+    assert rec["state"] == "executed" and rec["approver"] == "maya@acme" and bank.calls == 1
+
+
+def test_step_up_flow(env) -> None:  # type: ignore[no-untyped-def]
+    client, bank = env
+    d = decide(client, 1500)
+    assert d["state"] == "awaiting_step_up"
+    token = client.post(f"/v1/requests/{d['request_id']}/step-up", headers=h("otp-key"),
+                        json={"method": "sms_otp"}).json()["token"]
+    r = client.post("/v1/executions", headers=h("agent-key", "k"), json={"request_id": d["request_id"], "token": token})
+    assert r.json()["state"] == "executed" and bank.calls == 1
+
+
+def test_advisory_mode_reports_external_execution(env) -> None:  # type: ignore[no-untyped-def]
+    client, bank = env
+    d = decide(client, 300)
+    r = client.post(f"/v1/executions/{d['request_id']}/result", headers=h("agent-key", "k"),
+                    json={"token": d["token"], "ok": True, "reference": "rfnd_ext_9"})
+    body = r.json()
+    assert body["state"] == "executed" and body["result"]["reference"] == "rfnd_ext_9" and bank.calls == 0
+
+
+def test_tenants_are_isolated(env) -> None:  # type: ignore[no-untyped-def]
+    client, _ = env
+    d = decide(client, 300)
+    r = client.get(f"/v1/requests/{d['request_id']}", headers=h("other-tenant"))
+    assert r.status_code == 404
+    r = client.post("/v1/executions", headers=h("other-tenant", "k"), json={"request_id": d["request_id"],
+                                                                         "token": d["token"]})
+    assert r.status_code == 404
+
+
+def test_bad_token_is_403(env) -> None:  # type: ignore[no-untyped-def]
+    client, _ = env
+    a, b = decide(client, 300), decide(client, 300)
+    r = client.post("/v1/executions", headers=h("agent-key", "k"), json={"request_id": b["request_id"],
+                                                                      "token": a["token"]})
+    assert r.status_code == 403
+
+
+def test_kill_switch_and_evidence(env) -> None:  # type: ignore[no-untyped-def]
+    client, _ = env
+    assert client.post("/v1/kill-switch", headers=h("agent-key"),
+                       json={"action": "refund_payment", "on": True, "reason": "x"}).status_code == 403
+    client.post("/v1/kill-switch", headers=h("admin-key"), json={"action": "refund_payment", "on": True,
+                                                                 "reason": "incident 42"})
+    assert decide(client, 300)["tier"] == 3
+    v = client.get("/v1/evidence/verify", headers=h("admin-key")).json()
+    assert v["ok"] and v["records"] >= 2
+
+
+def test_missing_or_unknown_key(env) -> None:  # type: ignore[no-untyped-def]
+    client, _ = env
+    assert client.post("/v1/decisions", json={"action": "x"}).status_code == 401
+    assert client.post("/v1/decisions", headers=h("nope"), json={"action": "x"}).status_code == 401

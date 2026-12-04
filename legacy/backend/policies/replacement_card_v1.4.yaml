@@ -1,0 +1,7 @@
+intent: replacement_card
+version: replacement_card_v1.4
+rules:
+  accepted_reasons:
+    - lost
+    - stolen
+    - damaged

@@ -1,0 +1,5 @@
+intent: credit_limit_increase
+version: credit_limit_v2.1
+rules:
+  max_multiplier: 1.5
+  min_tenure_years: 1

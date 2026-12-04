@@ -1,0 +1,23 @@
+# Ported from legacy replacement_card_v1.4.
+id: cards-replacement
+version: "1.4"
+action:
+  name: issue_replacement_card
+  risk_class: identity_change
+  description: Issue a replacement card to the address on file.
+  required_args: [reason]
+default_tier: 3
+clauses:
+  - id: RC-2.3
+    when: "has(history.contact_change_days) && history.contact_change_days < 7"
+    tier: 3
+    reason: "Address or phone changed in the last 7 days; possible account takeover."
+  - id: RC-2.1
+    when: "profile.standing != 'good'"
+    tier: 3
+    reason: "Account is not in good standing."
+  - id: RC-2.2
+    when: "args.reason in ['lost', 'stolen', 'damaged']"
+    tier: 1
+    reason: "Eligible replacement reason; customer must verify before the card is issued."
+    message: "Your replacement card is on its way to the address on file."

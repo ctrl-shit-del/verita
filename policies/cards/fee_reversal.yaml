@@ -1,0 +1,23 @@
+# Ported from legacy fee_reversal_v3.2 (hackathon). No Python needed any more.
+id: cards-fee-reversal
+version: "3.2"
+action:
+  name: reverse_fee
+  risk_class: money_movement
+  description: Reverse a fee charged to the account.
+  required_args: [amount, fee_type]
+default_tier: 3
+clauses:
+  - id: FR-4.4
+    when: "profile.standing != 'good'"
+    tier: 3
+    reason: "Account is not in good standing."
+  - id: FR-4.3
+    when: "history.fee_reversals_90d > 0"
+    tier: 3
+    reason: "A fee was already reversed in the trailing 90 days."
+  - id: FR-4.2
+    when: "args.amount < 35"
+    tier: 0
+    reason: "First reversal in 90 days, amount below the $35 auto-approval threshold, account in good standing."
+    message: "Done. Your ${fee_type} fee of $$${amount} has been reversed."
