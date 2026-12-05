@@ -112,8 +112,7 @@ def test_codes_never_reach_the_model(s: Stack) -> None:
     wa(s, "I was charged twice for my EMI, refund the duplicate 1500")
     code = s.sms.last_code(ASHA)
     wa(s, code)
-    conv = next(iter(s.service._convs.values()))
-    assert code not in json.dumps(conv.session.messages)
+    assert code not in json.dumps(s.service.transcript("whatsapp", ASHA))
 
 
 def test_three_wrong_codes_lock_the_request_and_open_a_ticket(s: Stack) -> None:

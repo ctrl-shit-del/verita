@@ -1,0 +1,349 @@
+"""The Verita workspace: where reviewers approve requests and risk teams change policy safely.
+
+Server-rendered (no build step), so it runs anywhere the API runs. Sign-in uses the same scoped
+API keys as the API (SSO comes later): `reviewer` keys see the queue and decide requests;
+`admin` keys also propose and publish policy changes and use the kill switch.
+
+Security properties:
+- Sessions are signed, HttpOnly, SameSite=Strict cookies that expire; every form carries a CSRF token.
+- Every approval or rejection needs a reason code; "other" also needs a note.
+- Optional per-person approval limits: a reviewer cannot approve above their limit.
+- Policy changes are replayed against real past decisions before anyone can publish them, and
+  the person who proposed a change cannot publish it. The gateway enforces that rule again.
+"""
+
+from __future__ import annotations
+
+import hmac
+import secrets
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Annotated, Any
+
+from fastapi import Cookie, FastAPI, Form, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+from itsdangerous import BadSignature, URLSafeTimedSerializer
+from jinja2 import Environment, FileSystemLoader, select_autoescape
+
+from verita_api.app import ApiKey, hash_key
+from verita_gateway import Gateway, GatewayError, NotFound, PolicyError, RequestState, verify_chain
+from verita_gateway.evidence import EvidenceStore
+
+from .brief import EVENT_LABEL, STATE_LABEL, build_brief, fmt
+from .proposals import ProposalBook, ProposalError, compile_candidate, run_replay
+
+HERE = Path(__file__).parent
+COOKIE = "verita_ws"
+
+APPROVE_CODES = {
+    "verified_records": "Checked against the customer's records",
+    "duplicate_confirmed": "Duplicate or failed debit confirmed",
+    "goodwill": "Within goodwill guidelines",
+    "documents_checked": "Supporting documents checked",
+    "other": "Other (explain in the note)",
+}
+REJECT_CODES = {
+    "not_eligible": "Not eligible under policy",
+    "suspected_fraud": "Suspected fraud or account takeover",
+    "needs_documents": "Needs documents from the customer",
+    "duplicate_request": "Duplicate of another request",
+    "other": "Other (explain in the note)",
+}
+FLASH = {
+    "approved": "Approved. The action ran and the customer has been told.",
+    "approved_nohook": "Approved. The agent will finish the action.",
+    "rejected": "Rejected. The customer has been told the team will follow up.",
+    "proposed": "Proposal saved with its replay report. A second admin must publish it.",
+    "published": "Published. New decisions use this version from now on.",
+    "withdrawn": "Proposal withdrawn.",
+    "kill_on": "Kill switch on. Matching actions now escalate to the team.",
+    "kill_off": "Kill switch off.",
+}
+
+Session = Annotated[str | None, Cookie(alias=COOKIE)]  # module level: FastAPI resolves annotations here
+SECURITY_HEADERS = {
+    "Content-Security-Policy": "default-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin", "Cache-Control": "no-store",
+}
+ReviewHook = Callable[[str, str, bool, str | None], bool]  # (tenant, request_id, approved, token) -> handled
+
+
+@dataclass
+class WorkspaceSettings:
+    gateway: Gateway
+    evidence: EvidenceStore
+    api_keys: dict[str, ApiKey]
+    secret_key: str
+    on_review: ReviewHook | None = None
+    approval_limits: dict[str, float] = field(default_factory=dict)  # principal -> max amount they may approve
+    segment_by: dict[str, list[str]] = field(default_factory=dict)  # action -> context paths for replay segments
+    session_seconds: int = 8 * 3600
+    secure_cookies: bool = True
+
+
+@dataclass(frozen=True)
+class User:
+    tenant_id: str
+    principal: str
+    scopes: frozenset[str]
+    csrf: str
+
+    @property
+    def admin(self) -> bool:
+        return "admin" in self.scopes
+
+
+class _Redirect(Exception):  # control flow, not an error
+    def __init__(self, to: str) -> None:
+        self.to = to
+
+
+def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
+    app = FastAPI(title="Verita workspace", docs_url=None, redoc_url=None, openapi_url=None)
+    app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
+    env = Environment(loader=FileSystemLoader(HERE / "templates"), autoescape=select_autoescape(["html"]))
+    env.filters["fmt"] = fmt
+    signer = URLSafeTimedSerializer(settings.secret_key, salt="verita-workspace")
+    book = ProposalBook(settings.gateway, settings.evidence)
+    app.state.proposals = book
+    gw = settings.gateway
+
+    @app.exception_handler(_Redirect)
+    async def _redirect(request: Request, exc: _Redirect) -> Response:
+        return RedirectResponse(base(request) + exc.to, status_code=303)
+
+    def base(request: Request) -> str:
+        return str(request.scope.get("root_path", "")).rstrip("/")
+
+    def render(request: Request, name: str, user: User | None, status: int = 200, **ctx: Any) -> HTMLResponse:
+        flash = FLASH.get(request.query_params.get("done", ""))
+        html = env.get_template(name).render(base=base(request), user=user, flash=flash, state_label=STATE_LABEL,
+                                             **ctx)
+        return HTMLResponse(html, status_code=status, headers=SECURITY_HEADERS)
+
+    def current(session: str | None, *, admin: bool = False) -> User:
+        if not session:
+            raise _Redirect("/login")
+        try:
+            data = signer.loads(session, max_age=settings.session_seconds)
+        except BadSignature as exc:
+            raise _Redirect("/login") from exc
+        user = User(data["t"], data["p"], frozenset(data["s"]), data["c"])
+        if admin and not user.admin:
+            raise HTTPException(403, "This needs an admin key.")
+        return user
+
+    def check_csrf(user: User, token: str) -> None:
+        if not hmac.compare_digest(user.csrf, token or ""):
+            raise HTTPException(403, "The form expired. Reload the page and try again.")
+
+    # ---- sign in ------------------------------------------------------------------
+    @app.get("/login", response_class=HTMLResponse)
+    def login_page(request: Request) -> HTMLResponse:
+        return render(request, "login.html", None)
+
+    @app.post("/login")
+    def login(request: Request, key: Annotated[str, Form()]) -> Response:
+        found = settings.api_keys.get(hash_key(key.strip()))
+        if found is None or not ({"reviewer", "admin"} & found.scopes):
+            return render(request, "login.html", None, 401, error="That key can't open the workspace.")
+        token = signer.dumps({"t": found.tenant_id, "p": found.principal, "s": sorted(found.scopes),
+                              "c": secrets.token_urlsafe(24)})
+        resp = RedirectResponse(base(request) + "/queue", status_code=303)
+        resp.set_cookie(COOKIE, token, max_age=settings.session_seconds, httponly=True, samesite="strict",
+                        secure=settings.secure_cookies, path=base(request) or "/")
+        return resp
+
+    @app.post("/logout")
+    def logout(request: Request, session: Session = None, csrf: Annotated[str, Form()] = "") -> Response:
+        check_csrf(current(session), csrf)
+        resp = RedirectResponse(base(request) + "/login", status_code=303)
+        resp.delete_cookie(COOKIE, path=base(request) or "/")
+        return resp
+
+    @app.get("/")
+    def home(request: Request) -> Response:
+        return RedirectResponse(base(request) + "/queue", status_code=303)
+
+    # ---- queue and requests ---------------------------------------------------------
+    @app.get("/queue", response_class=HTMLResponse)
+    def queue(request: Request, session: Session = None) -> HTMLResponse:
+        user = current(session)
+        waiting = gw.list_requests(user.tenant_id, {RequestState.AWAITING_APPROVAL})
+        waiting.sort(key=lambda r: r.decision.created_at)  # oldest first: they have waited longest
+        escalated = gw.list_requests(user.tenant_id, {RequestState.ESCALATED}, limit=50)
+        recent = gw.list_requests(user.tenant_id, limit=25)
+        rows = [build_brief(r, gw.policy(user.tenant_id, r.request.action), [], {}, []) for r in waiting]
+        return render(request, "queue.html", user, waiting=rows,
+                      escalated=[build_brief(r, None, [], {}, []) for r in escalated],
+                      recent=[build_brief(r, None, [], {}, []) for r in recent],
+                      killed=sorted(gw.killed(user.tenant_id)))
+
+    def brief_for(user: User, request_id: str) -> Any:
+        try:
+            rec = gw.get(user.tenant_id, request_id)
+        except NotFound as exc:
+            raise HTTPException(404, "No such request.") from exc
+        related = [r for r in gw.list_requests(user.tenant_id, limit=500) if r.request.subject == rec.request.subject]
+        return rec, build_brief(rec, gw.policy(user.tenant_id, rec.request.action),
+                                settings.evidence.records(user.tenant_id), settings.evidence.payloads(user.tenant_id),
+                                related)
+
+    def limit_note(user: User, amount: Any) -> str | None:
+        cap = settings.approval_limits.get(user.principal)
+        if cap is not None and isinstance(amount, int | float) and amount > cap:
+            return f"Above your approval limit of {fmt(cap)}. A senior approver must decide this."
+        return None
+
+    @app.get("/requests/{request_id}", response_class=HTMLResponse)
+    def request_detail(request: Request, request_id: str, session: Session = None) -> HTMLResponse:
+        user = current(session)
+        rec, brief = brief_for(user, request_id)
+        return render(request, "request.html", user, b=brief, approve_codes=APPROVE_CODES, reject_codes=REJECT_CODES,
+                      over_limit=limit_note(user, rec.request.args.get("amount")))
+
+    def reason_from(codes: dict[str, str], code: str, note: str) -> str:
+        if code not in codes:
+            raise ValueError("Pick a reason code.")
+        if code == "other" and not note.strip():
+            raise ValueError("Add a note when the reason is 'Other'.")
+        return f"{code}: {codes[code]}" + (f" — {note.strip()}" if note.strip() else "")
+
+    @app.post("/requests/{request_id}/approve")
+    def approve(request: Request, request_id: str, session: Session = None, csrf: Annotated[str, Form()] = "",
+                code: Annotated[str, Form()] = "", note: Annotated[str, Form()] = "") -> Response:
+        user = current(session)
+        check_csrf(user, csrf)
+        rec, brief = brief_for(user, request_id)
+        error = limit_note(user, rec.request.args.get("amount"))
+        if error is None:
+            try:
+                reason = reason_from(APPROVE_CODES, code, note)
+                token = gw.approve(user.tenant_id, request_id, approver=user.principal, reason=reason)
+            except (ValueError, GatewayError) as exc:
+                error = str(exc)
+        if error:
+            return render(request, "request.html", user, 400, b=brief, approve_codes=APPROVE_CODES,
+                          reject_codes=REJECT_CODES, over_limit=limit_note(user, rec.request.args.get("amount")),
+                          error=error)
+        handled = settings.on_review(user.tenant_id, request_id, True, token) if settings.on_review else False
+        raise _Redirect(f"/requests/{request_id}?done={'approved' if handled else 'approved_nohook'}")
+
+    @app.post("/requests/{request_id}/reject")
+    def reject(request: Request, request_id: str, session: Session = None, csrf: Annotated[str, Form()] = "",
+               code: Annotated[str, Form()] = "", note: Annotated[str, Form()] = "") -> Response:
+        user = current(session)
+        check_csrf(user, csrf)
+        rec, brief = brief_for(user, request_id)
+        try:
+            gw.reject(user.tenant_id, request_id, approver=user.principal, reason=reason_from(REJECT_CODES, code, note))
+        except (ValueError, GatewayError) as exc:
+            return render(request, "request.html", user, 400, b=brief, approve_codes=APPROVE_CODES,
+                          reject_codes=REJECT_CODES, over_limit=limit_note(user, rec.request.args.get("amount")),
+                          error=str(exc))
+        if settings.on_review:
+            settings.on_review(user.tenant_id, request_id, False, None)
+        raise _Redirect(f"/requests/{request_id}?done=rejected")
+
+    # ---- policies -----------------------------------------------------------------
+    @app.get("/policies", response_class=HTMLResponse)
+    def policies(request: Request, session: Session = None) -> HTMLResponse:
+        user = current(session)
+        return render(request, "policies.html", user, policies=gw.policies(user.tenant_id),
+                      proposals=book.for_tenant(user.tenant_id), killed=gw.killed(user.tenant_id))
+
+    def sandbox_page(request: Request, user: User, action: str, text: str, status: int = 200,
+                     **ctx: Any) -> HTMLResponse:
+        active = gw.policy(user.tenant_id, action)
+        if active is None:
+            raise HTTPException(404, "No active policy for that action.")
+        return render(request, "sandbox.html", user, status, action=action, active=active, text=text,
+                      segment=", ".join(settings.segment_by.get(action, [])), **ctx)
+
+    @app.get("/policies/{action}/sandbox", response_class=HTMLResponse)
+    def sandbox(request: Request, action: str, session: Session = None) -> HTMLResponse:
+        user = current(session, admin=True)
+        active = gw.policy(user.tenant_id, action)
+        return sandbox_page(request, user, action, active.source if active else "")
+
+    @app.post("/policies/{action}/sandbox")
+    def sandbox_run(request: Request, action: str, session: Session = None, csrf: Annotated[str, Form()] = "",
+                    text: Annotated[str, Form()] = "", intent: Annotated[str, Form()] = "replay",
+                    note: Annotated[str, Form()] = "", segment: Annotated[str, Form()] = "") -> Response:
+        user = current(session, admin=True)
+        check_csrf(user, csrf)
+        seg = [s.strip() for s in segment.split(",") if s.strip()][:4]
+        try:
+            if intent == "propose":
+                p = book.propose(user.tenant_id, action, text, proposer=user.principal, note=note, segment_by=seg)
+                raise _Redirect(f"/proposals/{p.id}?done=proposed")
+            candidate = compile_candidate(text, action)
+            view = run_replay(gw, settings.evidence, user.tenant_id, candidate, seg)
+            return sandbox_page(request, user, action, text, report=view, candidate=candidate, note=note)
+        except (PolicyError, ProposalError) as exc:
+            return sandbox_page(request, user, action, text, 400, error=str(exc), note=note)
+
+    @app.get("/proposals/{proposal_id}", response_class=HTMLResponse)
+    def proposal(request: Request, proposal_id: str, session: Session = None) -> HTMLResponse:
+        user = current(session)
+        try:
+            p = book.get(user.tenant_id, proposal_id)
+        except ProposalError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        active = gw.policy(user.tenant_id, p.action)
+        return render(request, "proposal.html", user, p=p, active=active)
+
+    @app.post("/proposals/{proposal_id}/{verb}")
+    def proposal_decide(request: Request, proposal_id: str, verb: str, session: Session = None,
+                        csrf: Annotated[str, Form()] = "", reason: Annotated[str, Form()] = "") -> Response:
+        user = current(session, admin=True)
+        check_csrf(user, csrf)
+        try:
+            if not reason.strip():
+                raise ProposalError("Give a reason.")
+            if verb == "publish":
+                book.publish(user.tenant_id, proposal_id, approver=user.principal, reason=reason)
+            elif verb == "withdraw":
+                book.withdraw(user.tenant_id, proposal_id, by=user.principal, reason=reason)
+            else:
+                raise HTTPException(404)
+        except (ProposalError, GatewayError, PolicyError) as exc:
+            p = book.get(user.tenant_id, proposal_id)
+            return render(request, "proposal.html", user, 400, p=p, active=gw.policy(user.tenant_id, p.action),
+                          error=str(exc))
+        raise _Redirect(f"/proposals/{proposal_id}?done={'published' if verb == 'publish' else 'withdrawn'}")
+
+    # ---- controls and evidence ---------------------------------------------------------
+    @app.get("/controls", response_class=HTMLResponse)
+    def controls(request: Request, session: Session = None) -> HTMLResponse:
+        user = current(session, admin=True)
+        actions = sorted(p.action.name for p in gw.policies(user.tenant_id))
+        return render(request, "controls.html", user, actions=actions, killed=gw.killed(user.tenant_id))
+
+    @app.post("/controls/kill")
+    def kill(request: Request, session: Session = None, csrf: Annotated[str, Form()] = "",
+             action: Annotated[str, Form()] = "*", on: Annotated[str, Form()] = "1",
+             reason: Annotated[str, Form()] = "") -> Response:
+        user = current(session, admin=True)
+        check_csrf(user, csrf)
+        known = {p.action.name for p in gw.policies(user.tenant_id)} | {"*"}
+        if action not in known or not reason.strip():
+            return render(request, "controls.html", user, 400, actions=sorted(known - {"*"}),
+                          killed=gw.killed(user.tenant_id), error="Pick an action and give a reason.")
+        if on == "1":
+            gw.kill(user.tenant_id, action, by=user.principal, reason=reason)
+        else:
+            gw.revive(user.tenant_id, action, by=user.principal, reason=reason)
+        raise _Redirect(f"/controls?done={'kill_on' if on == '1' else 'kill_off'}")
+
+    @app.get("/evidence", response_class=HTMLResponse)
+    def evidence(request: Request, session: Session = None) -> HTMLResponse:
+        user = current(session)
+        records = settings.evidence.records(user.tenant_id)
+        report = verify_chain(records, settings.evidence.payloads(user.tenant_id))
+        return render(request, "evidence.html", user, report=report, labels=EVENT_LABEL,
+                      records=list(reversed(records))[:100], total=len(records))
+
+    return app

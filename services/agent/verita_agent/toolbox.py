@@ -14,7 +14,7 @@ import json
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
 
 from verita_connectors.helpdesk import HelpdeskConnector, TicketBrief
 from verita_connectors.helpdesk import Priority as TicketPriority
@@ -22,7 +22,7 @@ from verita_gateway import Connector, DecisionRequest, Gateway, RequestState, Ti
 from verita_gateway.models import new_id
 
 from .directory import CustomerDirectory
-from .knowledge import KnowledgeBase
+from .knowledge import Hit
 from .priority import Signals, prioritize
 from .provider import Message, ToolCall, ToolSpec
 
@@ -71,11 +71,19 @@ class Session:
     handed_off: bool = False
 
 
+class KnowledgeSearch(Protocol):
+    """KnowledgeBase (keyword) or HybridRetriever (keyword + vector) both satisfy this."""
+
+    def search(self, query: str, *, k: int = 3, public_only: bool = True, min_score: float = 0.0) -> list[Hit]: ...
+
+
 @dataclass
 class TurnEvents:
     decisions: list[dict[str, Any]] = field(default_factory=list)
     ticket: dict[str, Any] | None = None
     citations: list[dict[str, str]] = field(default_factory=list)
+    sources: list[tuple[str, str]] = field(default_factory=list)  # (chunk id, text) shown to the model
+    dropped_claims: list[dict[str, str]] = field(default_factory=list)
     rejected_calls: list[str] = field(default_factory=list)
 
 
@@ -85,10 +93,10 @@ class ToolError(Exception):
 
 class Toolbox:
     def __init__(self, *, gateway: Gateway, directory: CustomerDirectory, helpdesk: HelpdeskConnector,
-                 knowledge: KnowledgeBase, allowed_actions: set[str], connectors: dict[str, Connector] | None = None,
+                 knowledge: KnowledgeSearch, allowed_actions: set[str], connectors: dict[str, Connector] | None = None,
                  priority_weights: dict[str, float] | None = None, sla: dict[int, str] | None = None,
                  burst_window_s: float = 90.0, burst_limit: int = 3,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.time) -> None:  # wall clock: persisted across restarts
         self.gateway = gateway
         self.directory = directory
         self.helpdesk = helpdesk
@@ -136,6 +144,8 @@ class Toolbox:
             cite = {"id": h.chunk.id, "title": h.chunk.title, "source": h.chunk.source}
             if cite not in events.citations:
                 events.citations.append(cite)
+            if (h.chunk.id, h.chunk.text) not in events.sources:
+                events.sources.append((h.chunk.id, h.chunk.text))
         return {"results": [{"id": h.chunk.id, "title": h.chunk.title, "text": h.chunk.text} for h in hits],
                 "note": "Answer only from these results and cite their ids. If nothing fits, say so."}
 

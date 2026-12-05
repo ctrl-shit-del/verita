@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+{% set nav = 'queue' %}
+{% block title %}{{ b.request_id }}{% endblock %}
+{% block body %}
+<p class="crumb"><a href="{{ base }}/queue">Queue</a> / {{ b.request_id }}</p>
+<div class="head">
+  <h1>{{ b.action }}{% if b.amount %} <span class="amount">{{ b.amount }}</span>{% endif %}</h1>
+  <span class="state s-{{ b.state }}">{{ b.state_label }}</span>
+</div>
+<p class="muted">{{ b.action_description }} · customer <strong>{{ b.customer }}</strong> via {{ b.channel }} · {{ b.age }}</p>
+
+<div class="grid">
+  <div>
+    <div class="card">
+      <h2>{{ 'Why this needs you' if b.can_reject else 'Why it needed a human' if b.tier >= 2 else 'How it was decided' }}</h2>
+      <p class="verdict">Tier {{ b.tier }}: {{ b.tier_label }}</p>
+      {% if b.clause_id %}
+      <div class="rule"><span class="clause">{{ b.clause_id }}</span> {{ b.clause_reason }}<code>{{ b.clause_when }}</code></div>
+      {% endif %}
+      {% if b.rationale != 'Clause ' ~ b.clause_id ~ ': ' ~ b.clause_reason %}<p>{{ b.rationale }}</p>{% endif %}
+      {% for r in b.raised_by %}<p class="note">Raised by {{ r }}</p>{% endfor %}
+      {% for w in b.warnings %}<p class="note warn">{{ w }}</p>{% endfor %}
+      <p class="fine">Policy {{ b.policy }}</p>
+    </div>
+
+    <div class="card">
+      <h2>Facts the decision used</h2>
+      <table class="kv">
+        {% for f in b.args %}<tr><th>args.{{ f.label }}</th><td>{{ f.value }}</td></tr>{% endfor %}
+        {% for f in b.facts %}<tr><th>{{ f.label }}</th><td>{{ f.value }}</td></tr>{% endfor %}
+      </table>
+      <p class="fine">From the system of record at decision time, not from the conversation.</p>
+    </div>
+
+    {% if b.related %}
+    <div class="card">
+      <h2>This customer's other requests</h2>
+      <table class="list compact"><tbody>
+      {% for r in b.related %}<tr><td><a href="{{ base }}/requests/{{ r.request_id }}">{{ r.request_id }}</a></td><td>{{ r.action }}</td><td class="num">{{ r.amount }}</td><td>{{ r.state }}</td><td>{{ r.age }}</td></tr>{% endfor %}
+      </tbody></table>
+    </div>
+    {% endif %}
+  </div>
+
+  <div>
+    {% if b.needs_approval or b.can_reject %}
+    <div class="card decide">
+      <h2>Decide</h2>
+      {% if over_limit %}<p class="note warn">{{ over_limit }}</p>{% endif %}
+      {% if b.needs_approval and not over_limit %}
+      <form method="post" action="{{ base }}/requests/{{ b.request_id }}/approve">
+        <input type="hidden" name="csrf" value="{{ user.csrf }}">
+        <label for="acode">Approve because</label>
+        <select id="acode" name="code" required><option value="">Choose a reason</option>
+          {% for k, v in approve_codes.items() %}<option value="{{ k }}">{{ v }}</option>{% endfor %}</select>
+        <label for="anote">Note</label>
+        <textarea id="anote" name="note" rows="2" placeholder="Optional unless 'Other'"></textarea>
+        <button class="primary">Approve and run</button>
+      </form>
+      {% endif %}
+      {% if b.can_reject %}
+      <form method="post" action="{{ base }}/requests/{{ b.request_id }}/reject" class="sep">
+        <input type="hidden" name="csrf" value="{{ user.csrf }}">
+        <label for="rcode">Reject because</label>
+        <select id="rcode" name="code" required><option value="">Choose a reason</option>
+          {% for k, v in reject_codes.items() %}<option value="{{ k }}">{{ v }}</option>{% endfor %}</select>
+        <label for="rnote">Note</label>
+        <textarea id="rnote" name="note" rows="2" placeholder="Optional unless 'Other'"></textarea>
+        <button class="danger">Reject</button>
+      </form>
+      {% endif %}
+      <p class="fine">Your name, reason and the time go into the evidence chain.</p>
+    </div>
+    {% elif b.approver %}
+    <div class="card">
+      <h2>Decided</h2>
+      <p><strong>{{ b.approver }}</strong>: {{ b.approval_reason }}</p>
+      {% if b.result %}<p class="muted">Result: {{ b.result }}</p>{% endif %}
+    </div>
+    {% endif %}
+
+    <div class="card">
+      <h2>Evidence trail</h2>
+      <ol class="timeline">
+      {% for t in b.timeline %}
+        <li><span class="seq">#{{ t.seq }}</span><strong>{{ t.label }}</strong><span class="muted">{{ t.ts[11:19] }}</span><div>{{ t.detail }}</div></li>
+      {% endfor %}
+      </ol>
+    </div>
+  </div>
+</div>
+{% endblock %}

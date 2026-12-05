@@ -1,0 +1,29 @@
+<div class="stats">
+  <div><span>{{ r.total }}</span>past decisions replayed</div>
+  <div class="{{ 'bad' if r.looser else '' }}"><span>{{ r.looser }}</span>looser</div>
+  <div><span>{{ r.stricter }}</span>stricter</div>
+  <div class="{{ 'bad' if r.newly_automatic_count else '' }}"><span>{{ r.newly_automatic_count }}</span>would newly run with no human</div>
+  <div class="{{ 'bad' if r.newly_automatic_amount else '' }}"><span>{{ r.newly_automatic_amount | fmt }}</span>newly automatic amount</div>
+</div>
+{% if r.skipped_erased %}<p class="note">{{ r.skipped_erased }} decisions skipped because their data was erased.</p>{% endif %}
+{% if r.changes %}
+<h3>Decisions that would change</h3>
+<table class="list compact">
+  <thead><tr><th>Request</th><th class="num">Amount</th><th>Channel</th><th>Was</th><th>Would be</th></tr></thead>
+  <tbody>
+  {% for c in r.changes %}<tr class="{{ c.direction }}"><td><a href="{{ base }}/requests/{{ c.request_id }}">{{ c.request_id }}</a></td><td class="num">{{ c.amount | fmt }}</td><td>{{ c.channel }}</td><td><span class="tier t{{ c.from_tier }}">{{ c.from_tier }}</span> {{ c.from_clause }}</td><td><span class="tier t{{ c.to_tier }}">{{ c.to_tier }}</span> {{ c.to_clause }} <span class="dir">{{ c.direction }}</span></td></tr>{% endfor %}
+  </tbody>
+</table>
+{% else %}<p class="empty">No past decision would change.</p>{% endif %}
+{% if r.segments %}
+<h3>Changes by segment</h3>
+<table class="list compact">
+  <thead><tr><th>Segment</th><th>Value</th><th class="num">Same</th><th class="num">Looser</th><th class="num">Stricter</th></tr></thead>
+  <tbody>
+  {% for path, groups in r.segments.items() %}{% for key, counts in groups.items() %}
+    <tr><td>{{ path }}</td><td>{{ key }}</td><td class="num">{{ counts.get('same', 0) }}</td><td class="num">{{ counts.get('looser', 0) }}</td><td class="num">{{ counts.get('stricter', 0) }}</td></tr>
+  {% endfor %}{% endfor %}
+  </tbody>
+</table>
+<p class="fine">Check that loosening doesn't land on one group of customers more than another.</p>
+{% endif %}

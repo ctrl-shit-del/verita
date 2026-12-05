@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% set nav = 'policies' %}
+{% block title %}Policies{% endblock %}
+{% block body %}
+<div class="head"><h1>Active policies</h1></div>
+{% for p in policies %}
+<div class="card policy">
+  <div class="head">
+    <h2>{{ p.action.name }} <span class="muted">{{ p.policy.id }}@{{ p.policy.version }}</span></h2>
+    <div>
+      {% if p.action.name in killed or '*' in killed %}<span class="state s-escalated">kill switch on</span>{% endif %}
+      <span class="pill">{{ p.action.risk_class.value }} · floor {{ p.class_floor | int }}</span>
+      {% if user.admin %}<a class="button" href="{{ base }}/policies/{{ p.action.name }}/sandbox">Open in sandbox</a>{% endif %}
+    </div>
+  </div>
+  <p class="muted">{{ p.action.description }}</p>
+  <table class="list compact clauses">
+    <thead><tr><th>Clause</th><th>When</th><th>Tier</th><th>Reason</th></tr></thead>
+    <tbody>
+    {% for c in p.policy.clauses %}<tr><td><span class="clause">{{ c.id }}</span></td><td><code>{{ c.when }}</code></td><td><span class="tier t{{ c.tier | int }}">{{ c.tier | int }}</span></td><td>{{ c.reason }}</td></tr>{% endfor %}
+    <tr class="muted"><td>default</td><td>no clause matched</td><td><span class="tier t{{ p.policy.default_tier | int }}">{{ p.policy.default_tier | int }}</span></td><td>{{ p.policy.default_reason }}</td></tr>
+    </tbody>
+  </table>
+  <p class="fine">hash {{ p.policy.content_hash[:16] }}… · first match wins · tier 0 automatic, 1 customer verifies, 2 human approves, 3 escalate</p>
+</div>
+{% endfor %}
+
+<div class="head"><h2>Proposed changes</h2></div>
+{% if proposals %}
+<table class="list">
+  <thead><tr><th>Proposal</th><th>Action</th><th>Version</th><th>By</th><th>Replay</th><th>Status</th></tr></thead>
+  <tbody>
+  {% for pr in proposals %}<tr><td><a href="{{ base }}/proposals/{{ pr.id }}">{{ pr.id }}</a></td><td>{{ pr.action }}</td><td>{{ pr.base_version }} → {{ pr.version }}</td><td>{{ pr.proposer }}</td><td>{{ pr.replay.looser }} looser · {{ pr.replay.stricter }} stricter</td><td><span class="state s-{{ pr.status }}">{{ pr.status }}</span></td></tr>{% endfor %}
+  </tbody>
+</table>
+{% else %}<p class="empty">No proposals. Admins can edit a policy in the sandbox and replay it before proposing.</p>{% endif %}
+{% endblock %}

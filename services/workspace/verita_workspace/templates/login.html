@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Sign in{% endblock %}
+{% block mainclass %}narrow{% endblock %}
+{% block body %}
+<div class="card login">
+  <h1>Verita workspace</h1>
+  <p class="muted">Review requests the assistant couldn't decide alone, and change policy safely.</p>
+  <form method="post" action="{{ base }}/login">
+    <label for="key">Workspace key</label>
+    <input id="key" name="key" type="password" autocomplete="off" required autofocus>
+    <button class="primary">Sign in</button>
+  </form>
+  <p class="fine">Reviewer keys open the queue. Admin keys can also change policy and use the kill switch.</p>
+</div>
+{% endblock %}

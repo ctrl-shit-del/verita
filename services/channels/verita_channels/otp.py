@@ -10,11 +10,11 @@ from __future__ import annotations
 import hashlib
 import hmac
 import secrets
-import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
 from typing import Protocol
+
+from .stores import Challenge, InMemoryOtpStore, OtpStore
 
 CODE_TTL_SECONDS = 300
 MAX_ATTEMPTS = 3
@@ -40,15 +40,6 @@ class RecordingSms:
         raise LookupError(phone)
 
 
-@dataclass
-class _Challenge:
-    phone: str
-    salt: bytes
-    digest: bytes
-    expires: float
-    attempts: int = 0
-
-
 class VerifyResult:
     OK = "ok"
     WRONG = "wrong"
@@ -58,41 +49,41 @@ class VerifyResult:
 
 
 class OtpService:
-    def __init__(self, sms: SmsSender, *, clock: Callable[[], float] = time.time, brand: str = "Verita") -> None:
+    def __init__(self, sms: SmsSender, *, store: OtpStore | None = None, clock: Callable[[], float] = time.time,
+                 brand: str = "Verita") -> None:
         self._sms = sms
+        self._store: OtpStore = store or InMemoryOtpStore()
         self._clock = clock
         self._brand = brand
-        self._active: dict[str, _Challenge] = {}  # keyed by the request being verified
-        self._lock = threading.Lock()
 
     def issue(self, request_id: str, phone: str) -> None:
         code = f"{secrets.randbelow(1_000_000):06d}"
         salt = secrets.token_bytes(16)
-        with self._lock:
-            self._active[request_id] = _Challenge(phone, salt, self._hash(code, salt),
-                                                  self._clock() + CODE_TTL_SECONDS)
+        challenge = Challenge(phone=phone, salt=salt.hex(), digest=self._hash(code, salt).hex(),
+                              expires=self._clock() + CODE_TTL_SECONDS)
+        self._store.transact(request_id, lambda _old: (challenge, None))
         self._sms.send(phone, f"{code} is your {self._brand} verification code. It expires in 5 minutes. "
                               "Never share it with anyone.")
 
     def verify(self, request_id: str, code: str) -> str:
-        with self._lock:
-            ch = self._active.get(request_id)
+        now = self._clock()
+
+        def step(ch: Challenge | None) -> tuple[Challenge | None, str]:
             if ch is None:
-                return VerifyResult.NONE
-            if self._clock() > ch.expires:
-                del self._active[request_id]
-                return VerifyResult.EXPIRED
+                return None, VerifyResult.NONE
+            if now > ch.expires:
+                return None, VerifyResult.EXPIRED
             if ch.attempts >= MAX_ATTEMPTS:
-                return VerifyResult.LOCKED
+                return ch, VerifyResult.LOCKED
             ch.attempts += 1
-            if hmac.compare_digest(ch.digest, self._hash(code.strip(), ch.salt)):
-                del self._active[request_id]
-                return VerifyResult.OK
-            return VerifyResult.LOCKED if ch.attempts >= MAX_ATTEMPTS else VerifyResult.WRONG
+            if hmac.compare_digest(bytes.fromhex(ch.digest), self._hash(code.strip(), bytes.fromhex(ch.salt))):
+                return None, VerifyResult.OK
+            return ch, VerifyResult.LOCKED if ch.attempts >= MAX_ATTEMPTS else VerifyResult.WRONG
+
+        return self._store.transact(request_id, step)
 
     def attempts_left(self, request_id: str) -> int:
-        ch = self._active.get(request_id)
-        return 0 if ch is None else MAX_ATTEMPTS - ch.attempts
+        return self._store.transact(request_id, lambda ch: (ch, 0 if ch is None else MAX_ATTEMPTS - ch.attempts))
 
     @staticmethod
     def _hash(code: str, salt: bytes) -> bytes:

@@ -1,0 +1,258 @@
+"""The workspace end to end: sign-in, approvals that reach the customer, the policy sandbox, the kill switch."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from sandbox import ROOT, TENANT
+from sandbox.stack import Stack, build_stack
+from verita_channels.conversation import REVIEW_DECLINED
+from verita_gateway import RequestState, verify_chain
+
+ASHA = "919876500001"
+WS = "/workspace"
+REFUND_POLICY = (Path(ROOT) / "policies" / "fintech" / "refund_payment.yaml").read_text()
+
+
+def wa(st: Stack, text: str) -> None:
+    body, sig = st.whatsapp.inbound(ASHA, text=text)
+    assert st.client.post("/webhooks/whatsapp", content=body, headers={"X-Hub-Signature-256": sig}).status_code == 200
+
+
+def login(st: Stack, key: str) -> TestClient:
+    c = TestClient(st.app)
+    r = c.post(f"{WS}/login", data={"key": key}, follow_redirects=False)
+    assert r.status_code == 303, r.text
+    return c
+
+
+def csrf(html: str) -> str:
+    m = re.search(r'name="csrf" value="([^"]+)"', html)
+    assert m, "no csrf token on page"
+    return m.group(1)
+
+
+def approval_request(st: Stack) -> str:
+    wa(st, "please refund my prepayment of 20000")
+    waiting = st.world.gateway.list_requests(TENANT, {RequestState.AWAITING_APPROVAL})
+    assert len(waiting) == 1
+    return waiting[0].request.request_id
+
+
+@pytest.fixture
+def st() -> Stack:
+    return build_stack()
+
+
+# ---- sign in ---------------------------------------------------------------------------
+def test_signed_out_users_are_sent_to_login(st: Stack) -> None:
+    r = TestClient(st.app).get(f"{WS}/queue", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == f"{WS}/login"
+
+
+@pytest.mark.parametrize("key", ["agent-dev", "nope", ""])
+def test_agent_and_unknown_keys_cannot_sign_in(st: Stack, key: str) -> None:
+    r = TestClient(st.app).post(f"{WS}/login", data={"key": key}, follow_redirects=False)
+    assert r.status_code in {401, 422} and "verita_ws" not in r.cookies
+
+
+def test_tampered_session_cookie_is_refused(st: Stack) -> None:
+    c = login(st, "rev-maya-dev")
+    value = c.cookies.get("verita_ws")
+    c.cookies.clear()
+    c.cookies.set("verita_ws", value[:-2] + ("A" if value[-1] != "A" else "B") + value[-1], path=WS)
+    assert c.get(f"{WS}/queue", follow_redirects=False).status_code == 303
+
+
+def test_pages_send_security_headers(st: Stack) -> None:
+    r = login(st, "rev-maya-dev").get(f"{WS}/queue")
+    assert "frame-ancestors 'none'" in r.headers["content-security-policy"]
+    assert r.headers["cache-control"] == "no-store"
+
+
+# ---- approvals -------------------------------------------------------------------------
+def test_queue_shows_the_case_with_its_clause_and_facts(st: Stack) -> None:
+    rid = approval_request(st)
+    c = login(st, "rev-maya-dev")
+    q = c.get(f"{WS}/queue").text
+    assert rid in q and "RF-6" in q and "20,000" in q
+    d = c.get(f"{WS}/requests/{rid}").text
+    assert "history.payment_amount" in d and "25,000" in d and "profile.standing" in d
+    assert "Gateway decided" in d and "args.amount &lt;= 10000" not in d  # matched clause shown, not the others
+
+
+def test_reviewer_over_their_limit_cannot_approve(st: Stack) -> None:
+    rid = approval_request(st)
+    c = login(st, "rev-maya-dev")  # limit 15,000
+    page = c.get(f"{WS}/requests/{rid}").text
+    assert "Above your approval limit" in page and "Approve and run" not in page
+    r = c.post(f"{WS}/requests/{rid}/approve", data={"csrf": csrf(page), "code": "goodwill"})
+    assert r.status_code == 400 and st.world.razorpay.refunds == {}
+
+
+def test_approval_needs_a_reason_code(st: Stack) -> None:
+    rid = approval_request(st)
+    c = login(st, "adm-ravi-dev")
+    token = csrf(c.get(f"{WS}/requests/{rid}").text)
+    assert c.post(f"{WS}/requests/{rid}/approve", data={"csrf": token}).status_code == 400
+    r = c.post(f"{WS}/requests/{rid}/approve", data={"csrf": token, "code": "other", "note": " "})
+    assert r.status_code == 400 and "Add a note" in r.text
+    assert st.world.gateway.get(TENANT, rid).state is RequestState.AWAITING_APPROVAL
+
+
+def test_approval_runs_the_action_and_tells_the_customer(st: Stack) -> None:
+    rid = approval_request(st)
+    c = login(st, "adm-ravi-dev")
+    token = csrf(c.get(f"{WS}/requests/{rid}").text)
+    r = c.post(f"{WS}/requests/{rid}/approve", data={"csrf": token, "code": "documents_checked",
+                                                      "note": "prepayment receipt matches"})
+    assert r.status_code == 200 and "The action ran and the customer has been told" in r.text
+    assert [x["amount"] for x in st.world.razorpay.refunds.values()] == [2_000_000]  # paise
+    assert "our team approved your refund of Rs 20000" in st.whatsapp.texts_to(ASHA)[-1]
+    rec = st.world.gateway.get(TENANT, rid)
+    assert rec.state is RequestState.EXECUTED and rec.approver == "ravi@acme"
+    assert "documents_checked" in (rec.approval_reason or "")
+    assert verify_chain(st.world.evidence.records(TENANT), st.world.evidence.payloads(TENANT)).ok
+
+
+def test_rejection_tells_the_customer_and_nothing_runs(st: Stack) -> None:
+    rid = approval_request(st)
+    c = login(st, "rev-maya-dev")  # limits don't apply to rejecting
+    token = csrf(c.get(f"{WS}/requests/{rid}").text)
+    r = c.post(f"{WS}/requests/{rid}/reject", data={"csrf": token, "code": "needs_documents"})
+    assert r.status_code == 200 and st.world.razorpay.refunds == {}
+    assert st.whatsapp.texts_to(ASHA)[-1] == REVIEW_DECLINED
+    assert st.world.gateway.get(TENANT, rid).state is RequestState.REJECTED
+
+
+def test_forms_without_the_csrf_token_are_refused(st: Stack) -> None:
+    rid = approval_request(st)
+    c = login(st, "adm-ravi-dev")
+    r = c.post(f"{WS}/requests/{rid}/approve", data={"csrf": "forged", "code": "goodwill"})
+    assert r.status_code == 403 and st.world.razorpay.refunds == {}
+
+
+# ---- policy sandbox --------------------------------------------------------------------
+def loosened() -> str:
+    return REFUND_POLICY.replace('version: "1.1"', 'version: "1.2"').replace(
+        'when: "args.amount <= 10000"', 'when: "args.amount <= 25000"')
+
+
+def test_reviewers_cannot_open_the_sandbox_or_controls(st: Stack) -> None:
+    c = login(st, "rev-maya-dev")
+    assert c.get(f"{WS}/policies/refund_payment/sandbox").status_code == 403
+    assert c.get(f"{WS}/controls").status_code == 403
+
+
+def test_replay_shows_which_past_decisions_would_loosen(st: Stack) -> None:
+    rid = approval_request(st)
+    wa(st, "please refund the late fee")  # tier 0 under both versions
+    c = login(st, "adm-ravi-dev")
+    page = c.get(f"{WS}/policies/refund_payment/sandbox").text
+    assert "RF-6" in page  # the editor opens on the active source
+    r = c.post(f"{WS}/policies/refund_payment/sandbox", data={"csrf": csrf(page), "text": loosened(),
+                                                              "intent": "replay", "segment": "profile.standing"})
+    assert r.status_code == 200
+    assert re.search(r"<span>2</span>past decisions replayed", r.text)
+    assert re.search(r"<span>1</span>looser", r.text) and rid in r.text
+    assert st.world.gateway.policy(TENANT, "refund_payment").policy.version == "1.1"  # replay changes nothing
+
+
+def test_two_person_publish(st: Stack) -> None:
+    approval_request(st)
+    ravi, neha = login(st, "adm-ravi-dev"), login(st, "adm-neha-dev")
+    page = ravi.get(f"{WS}/policies/refund_payment/sandbox").text
+    r = ravi.post(f"{WS}/policies/refund_payment/sandbox", data={
+        "csrf": csrf(page), "text": loosened(), "intent": "propose", "note": "raise self-service limit"})
+    assert r.status_code == 200 and "A second admin must publish it" in r.text
+    pid = re.search(r"/proposals/(pp_[a-z0-9_]+)", str(r.url)).group(1)  # type: ignore[union-attr]
+
+    own = ravi.post(f"{WS}/proposals/{pid}/publish", data={"csrf": csrf(r.text), "reason": "ship"})
+    assert own.status_code == 400 and "someone else" in own.text
+    assert st.world.gateway.policy(TENANT, "refund_payment").policy.version == "1.1"
+
+    npage = neha.get(f"{WS}/proposals/{pid}").text
+    done = neha.post(f"{WS}/proposals/{pid}/publish", data={"csrf": csrf(npage), "reason": "replay reviewed"})
+    assert done.status_code == 200 and "Published" in done.text
+    assert st.world.gateway.policy(TENANT, "refund_payment").policy.version == "1.2"
+    pub = [st.world.evidence.payloads(TENANT)[r.seq] for r in st.world.evidence.records(TENANT)
+           if r.kind == "policy_published"]
+    assert pub[0]["proposer"] == "ravi@acme" and pub[0]["approver"] == "neha@acme" and "looser" in pub[0]["replay"]
+
+    wa(st, "please refund my prepayment of 20000")  # new decisions use 1.2: verification, not approval
+    assert st.world.gateway.list_requests(TENANT, {RequestState.AWAITING_STEP_UP})
+
+
+def test_sandbox_rejects_bad_candidates(st: Stack) -> None:
+    c = login(st, "adm-ravi-dev")
+    token = csrf(c.get(f"{WS}/policies/refund_payment/sandbox").text)
+    url = f"{WS}/policies/refund_payment/sandbox"
+    same_version = c.post(url, data={"csrf": token, "text": REFUND_POLICY, "intent": "propose", "note": "x"})
+    assert same_version.status_code == 400 and "bump the version" in same_version.text
+    bad_yaml = c.post(url, data={"csrf": token, "text": "id: [unclosed", "intent": "replay"})
+    assert bad_yaml.status_code == 400 and "invalid YAML" in bad_yaml.text
+    unreachable = loosened().replace('when: "args.amount <= 0"', 'when: "true"')
+    r = c.post(url, data={"csrf": token, "text": unreachable, "intent": "replay"})
+    assert r.status_code == 400 and "Unreachable" in r.text
+    no_note = c.post(url, data={"csrf": token, "text": loosened(), "intent": "propose", "note": ""})
+    assert no_note.status_code == 400 and "why" in no_note.text
+
+
+# ---- controls --------------------------------------------------------------------------
+def test_kill_switch_stops_and_resumes_an_action(st: Stack) -> None:
+    c = login(st, "adm-ravi-dev")
+    token = csrf(c.get(f"{WS}/controls").text)
+    r = c.post(f"{WS}/controls/kill", data={"csrf": token, "action": "refund_payment", "on": "1",
+                                            "reason": "provider incident"})
+    assert r.status_code == 200 and "Kill switch on" in r.text
+    wa(st, "please refund the late fee")
+    assert st.world.razorpay.refunds == {} and st.world.gateway.list_requests(TENANT, {RequestState.ESCALATED})
+    assert "Kill switch on for: refund_payment" in c.get(f"{WS}/queue").text
+    c.post(f"{WS}/controls/kill", data={"csrf": token, "action": "refund_payment", "on": "0", "reason": "fixed"})
+    wa(st, "please refund the late fee")
+    assert len(st.world.razorpay.refunds) == 1
+    assert c.post(f"{WS}/controls/kill", data={"csrf": token, "action": "drop_tables", "on": "1",
+                                               "reason": "x"}).status_code == 400
+
+
+def test_evidence_page_verifies_the_chain(st: Stack) -> None:
+    approval_request(st)
+    page = login(st, "rev-maya-dev").get(f"{WS}/evidence").text
+    assert "verified" in page and "Gateway decided" in page
+
+
+# ---- Postgres ------------------------------------------------------------------------
+def test_queue_and_approval_work_on_postgres() -> None:
+    import os
+    import uuid
+
+    import psycopg
+
+    from verita_channels.stores import migrate as migrate_channels
+    from verita_ledger import migrate as migrate_ledger
+
+    admin = os.environ.get("VERITA_TEST_ADMIN_DSN", "postgresql://verita@/verita?host=/tmp&port=5433")
+    app_dsn = os.environ.get("VERITA_TEST_APP_DSN", "postgresql://verita_app:verita_app@/verita?host=/tmp&port=5433")
+    try:
+        psycopg.connect(admin, connect_timeout=2).close()
+    except psycopg.OperationalError:
+        pytest.skip("no Postgres available")
+    migrate_ledger(admin)
+    migrate_channels(admin)
+    tenant = f"t_{uuid.uuid4().hex[:8]}"
+    st = build_stack(tenant=tenant, pg_dsn=app_dsn)
+    wa(st, "please refund my prepayment of 20000")
+    other_tenant = f"t_{uuid.uuid4().hex[:8]}"
+    assert build_stack(tenant=other_tenant, pg_dsn=app_dsn).world.gateway.list_requests(other_tenant) == []
+    restarted = build_stack(tenant=tenant, pg_dsn=app_dsn, reuse=st)  # reviewer acts after a server restart
+    c = login(restarted, "adm-ravi-dev")
+    rid = restarted.world.gateway.list_requests(tenant, {RequestState.AWAITING_APPROVAL})[0].request.request_id
+    assert rid in c.get(f"{WS}/queue").text
+    c.post(f"{WS}/requests/{rid}/approve", data={"csrf": csrf(c.get(f"{WS}/requests/{rid}").text),
+                                                  "code": "documents_checked"})
+    assert len(restarted.world.razorpay.refunds) == 1
+    assert "our team approved" in restarted.whatsapp.texts_to(ASHA)[-1]

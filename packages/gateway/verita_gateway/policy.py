@@ -105,10 +105,11 @@ def _fmt(value: Any) -> str:
 
 
 class CompiledPolicy:
-    def __init__(self, policy: Policy, programs: list[Any], issues: list[PolicyIssue]):
+    def __init__(self, policy: Policy, programs: list[Any], issues: list[PolicyIssue], source: str = ""):
         self.policy = policy
         self._programs = programs
         self.issues = issues
+        self.source = source  # the YAML it was loaded from, when known
 
     @property
     def action(self) -> ActionSpec:
@@ -247,11 +248,20 @@ def policy_from_dict(doc: dict[str, Any]) -> Policy:
         raise PolicyError(f"Malformed policy document: {exc}") from exc
 
 
-def load_policy_file(path: str | Path) -> CompiledPolicy:
-    doc = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+def load_policy_text(text: str, origin: str = "policy") -> CompiledPolicy:
+    try:
+        doc = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise PolicyError(f"{origin}: invalid YAML: {exc}") from exc
     if not isinstance(doc, dict):
-        raise PolicyError(f"{path}: expected a mapping at the top level")
-    return compile_policy(policy_from_dict(doc))
+        raise PolicyError(f"{origin}: expected a mapping at the top level")
+    compiled = compile_policy(policy_from_dict(doc))
+    compiled.source = text
+    return compiled
+
+
+def load_policy_file(path: str | Path) -> CompiledPolicy:
+    return load_policy_text(Path(path).read_text(encoding="utf-8"), str(path))
 
 
 class PolicyRegistry:

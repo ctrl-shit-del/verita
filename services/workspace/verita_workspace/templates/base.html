@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}Workspace{% endblock %} · Verita</title>
+<link rel="stylesheet" href="{{ base }}/static/workspace.css">
+</head>
+<body>
+{% if user %}
+<header class="top">
+  <a class="brand" href="{{ base }}/queue">Verita <span>workspace</span></a>
+  <nav>
+    <a href="{{ base }}/queue" class="{{ 'on' if nav == 'queue' }}">Queue</a>
+    <a href="{{ base }}/policies" class="{{ 'on' if nav == 'policies' }}">Policies</a>
+    {% if user.admin %}<a href="{{ base }}/controls" class="{{ 'on' if nav == 'controls' }}">Controls</a>{% endif %}
+    <a href="{{ base }}/evidence" class="{{ 'on' if nav == 'evidence' }}">Evidence</a>
+  </nav>
+  <div class="who">
+    <span>{{ user.principal }}</span><span class="pill">{{ 'admin' if user.admin else 'reviewer' }}</span>
+    <form method="post" action="{{ base }}/logout"><input type="hidden" name="csrf" value="{{ user.csrf }}"><button class="link">Sign out</button></form>
+  </div>
+</header>
+{% endif %}
+<main class="{% block mainclass %}{% endblock %}">
+{% if flash %}<div class="flash ok">{{ flash }}</div>{% endif %}
+{% if error %}<div class="flash err">{{ error }}</div>{% endif %}
+{% block body %}{% endblock %}
+</main>
+</body>
+</html>

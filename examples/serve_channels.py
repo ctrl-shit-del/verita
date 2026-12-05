@@ -7,6 +7,8 @@ Development-only helpers (never in production):
     GET  /dev/whatsapp                    WhatsApp messages "sent"
     POST /dev/refunds/{id}/{outcome}      fire a signed Razorpay webhook (processed|failed|speed_changed)
     GET  /dev/refunds                     refunds in the mock Razorpay
+
+The workspace is mounted at /workspace (dev keys in sandbox.stack.WORKSPACE_KEYS).
 """
 
 from __future__ import annotations

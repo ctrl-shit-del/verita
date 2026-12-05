@@ -31,7 +31,7 @@ from .models import (
     args_hash,
     utcnow,
 )
-from .policy import PolicyRegistry
+from .policy import CompiledPolicy, PolicyRegistry
 from .tiers import combine
 from .tokens import TokenError, TokenSigner, TokenVerifier
 
@@ -77,6 +77,9 @@ class RequestStore(Protocol):
 
     def put_idempotent(self, tenant_id: str, key: str, request_id: str, result: ExecutionResult) -> None: ...
 
+    def list(self, tenant_id: str, states: set[RequestState] | None = None, limit: int = 200) -> list[RequestRecord]:
+        ...
+
 
 class InMemoryRequestStore:
     def __init__(self) -> None:
@@ -112,6 +115,10 @@ class InMemoryRequestStore:
     def put_idempotent(self, tenant_id: str, key: str, request_id: str, result: ExecutionResult) -> None:
         with self._lock:
             self._idem.setdefault((tenant_id, key), (request_id, result))
+
+    def list(self, tenant_id: str, states: set[RequestState] | None = None, limit: int = 200) -> list[RequestRecord]:
+        rows = [r for (t, _), r in self._records.items() if t == tenant_id and (states is None or r.state in states)]
+        return [r.model_copy(deep=True) for r in sorted(rows, key=lambda r: r.updated_at, reverse=True)[:limit]]
 
 
 GENERIC_MESSAGES = {
@@ -165,6 +172,9 @@ class Gateway:
         self._killed.discard((tenant_id, action))
         self._evidence.append(tenant_id, "kill_switch_off", "-", {"action": action, "by": by, "reason": reason})
 
+    def killed(self, tenant_id: str) -> set[str]:
+        return {a for t, a in self._killed if t == tenant_id}
+
     def _is_killed(self, tenant_id: str, action: str) -> bool:
         return (tenant_id, "*") in self._killed or (tenant_id, action) in self._killed
 
@@ -208,7 +218,9 @@ class Gateway:
         self._evidence.append(req.tenant_id, "decision", req.request_id, {
             "decision": decision.model_dump(mode="json"),
             "args": req.args,
+            "context": req.context,  # the facts it was decided on, so the decision can be replayed exactly
             "channel": req.channel,
+            "subject": req.subject,
             "trust_signals": req.trust_signals,
         })
         token = self._issue(decision) if state is RequestState.AUTHORIZED else None
@@ -345,6 +357,43 @@ class Gateway:
             "state": state.value, "result": result.model_dump(mode="json"), "idempotency_key": key,
         })
         return result
+
+    def list_requests(self, tenant_id: str, states: set[RequestState] | None = None,
+                      limit: int = 200) -> list[RequestRecord]:
+        return self._store.list(tenant_id, states, limit)
+
+    # ---- policies ------------------------------------------------------------------
+    def policy(self, tenant_id: str, action: str) -> CompiledPolicy | None:
+        registry = self._registries.get(tenant_id)
+        return registry.get(action) if registry else None
+
+    def policies(self, tenant_id: str) -> list[CompiledPolicy]:
+        registry = self._registries.get(tenant_id)
+        return [p for a in registry.actions() if (p := registry.get(a.name))] if registry else []
+
+    def publish_policy(self, tenant_id: str, candidate: CompiledPolicy, *, proposer: str, approver: str,
+                       reason: str, replay_summary: str) -> None:
+        """Swap in a new policy version. Two different people, a reason and a replay are required."""
+        if not proposer or not approver or proposer == approver:
+            raise GatewayError("publishing a policy needs a second person to approve it")
+        if not reason.strip() or not replay_summary.strip():
+            raise GatewayError("publishing a policy needs a reason and a replay report")
+        errors = [i.message for i in candidate.issues if i.severity == "error"]
+        if errors:
+            raise GatewayError("policy fails its static checks: " + "; ".join(errors))
+        current = self.policy(tenant_id, candidate.action.name)
+        if current and current.policy.content_hash == candidate.policy.content_hash:
+            raise GatewayError("candidate is identical to the active policy")
+        if current and current.policy.version == candidate.policy.version:
+            raise GatewayError(f"bump the version: {current.policy.version} is already active")
+        self._registries.setdefault(tenant_id, PolicyRegistry()).add(candidate)
+        p = candidate.policy
+        self._evidence.append(tenant_id, "policy_published", "-", {
+            "policy_id": p.id, "version": p.version, "hash": p.content_hash, "action": p.action.name,
+            "previous_version": current.policy.version if current else None,
+            "previous_hash": current.policy.content_hash if current else None,
+            "proposer": proposer, "approver": approver, "reason": reason, "replay": replay_summary,
+        })
 
     def get(self, tenant_id: str, request_id: str) -> RequestRecord:
         return self._store.get(tenant_id, request_id)

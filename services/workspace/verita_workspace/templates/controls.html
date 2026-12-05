@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% set nav = 'controls' %}
+{% block title %}Controls{% endblock %}
+{% block body %}
+<div class="head"><h1>Kill switch</h1></div>
+<p class="muted">Stops the assistant from running an action on its own. While it's on, matching requests escalate to the team and nothing executes, including requests already authorized.</p>
+<div class="grid">
+  <div class="card">
+    <h2>Status</h2>
+    <table class="list compact"><tbody>
+      <tr><td><strong>All actions</strong></td><td>{% if '*' in killed %}<span class="state s-escalated">stopped</span>{% else %}<span class="state s-executed">running</span>{% endif %}</td></tr>
+      {% for a in actions %}<tr><td>{{ a }}</td><td>{% if a in killed %}<span class="state s-escalated">stopped</span>{% else %}<span class="state s-executed">running</span>{% endif %}</td></tr>{% endfor %}
+    </tbody></table>
+  </div>
+  <form method="post" action="{{ base }}/controls/kill" class="card decide">
+    <input type="hidden" name="csrf" value="{{ user.csrf }}">
+    <h2>Change</h2>
+    <label for="action">Action</label>
+    <select id="action" name="action"><option value="*">All actions</option>{% for a in actions %}<option value="{{ a }}">{{ a }}</option>{% endfor %}</select>
+    <label for="reason">Reason</label>
+    <input id="reason" name="reason" required placeholder="e.g. provider incident, suspicious spike">
+    <div class="actions">
+      <button name="on" value="1" class="danger">Stop</button>
+      <button name="on" value="0">Resume</button>
+    </div>
+    <p class="fine">Every change is recorded with your name in the evidence chain.</p>
+  </form>
+</div>
+{% endblock %}

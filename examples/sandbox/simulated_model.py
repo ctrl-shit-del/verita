@@ -55,7 +55,8 @@ class SimulatedModel:
                 payments = results[0]["records"]
                 dup = next((p for p in payments if "twice" in p.get("note", "")), None)
                 fee = next((p for p in payments if "fee" in p.get("note", "")), None)
-                target = fee if "fee" in text else dup
+                pre = next((p for p in payments if "prepayment" in p.get("note", "")), None)
+                target = fee if "fee" in text else pre if "prepayment" in text else dup
                 if target is None:
                     return ModelTurn(text="Which payment is this about?")
                 amount = float(m.group(1)) if (m := re.search(r"(\d{3,6})", text)) else target["amount"]

@@ -31,7 +31,7 @@ from .models import (
     RiskClass,
     Tier,
 )
-from .policy import CompiledPolicy, PolicyError, PolicyRegistry, compile_policy, load_policy_file
+from .policy import CompiledPolicy, PolicyError, PolicyRegistry, compile_policy, load_policy_file, load_policy_text
 from .tokens import InMemoryNonceStore, TokenError, TokenSigner, TokenVerifier
 
 __all__ = [
@@ -66,6 +66,7 @@ __all__ = [
     "VerifyReport",
     "compile_policy",
     "load_policy_file",
+    "load_policy_text",
     "sign_checkpoint",
     "verify_chain",
     "verify_checkpoint",

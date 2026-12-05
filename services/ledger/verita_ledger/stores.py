@@ -128,6 +128,16 @@ class PostgresRequestStore(_Base):
             )
             return new
 
+    def list(self, tenant_id: str, states: set[RequestState] | None = None, limit: int = 200) -> list[RequestRecord]:
+        with self._tx(tenant_id) as conn:
+            rows = conn.execute(
+                "SELECT record FROM requests WHERE tenant_id = %s AND (%s::text[] IS NULL OR state = ANY(%s::text[])) "
+                "ORDER BY updated_at DESC LIMIT %s",
+                (tenant_id, [s.value for s in states] if states else None,
+                 [s.value for s in states] if states else None, limit),
+            ).fetchall()
+        return [RequestRecord.model_validate(r[0]) for r in rows]
+
     def get_idempotent(self, tenant_id: str, key: str) -> tuple[str, ExecutionResult] | None:
         with self._tx(tenant_id) as conn:
             row = conn.execute(

@@ -1,5 +1,5 @@
 PY ?= python3
-export PYTHONPATH := packages/gateway:services/ledger:services/api:services/connectors:services/agent:services/channels:examples
+export PYTHONPATH := packages/gateway:services/ledger:services/api:services/connectors:services/agent:services/channels:services/workspace:examples
 
 .PHONY: check lint type test evals up down demo agent-demo channel-demo serve serve-channels guard
 
@@ -10,7 +10,8 @@ lint:
 
 type:
 	$(PY) -m mypy packages/gateway/verita_gateway services/ledger/verita_ledger services/api/verita_api \
-		services/connectors/verita_connectors services/agent/verita_agent services/channels/verita_channels
+		services/connectors/verita_connectors services/agent/verita_agent services/channels/verita_channels \
+		services/workspace/verita_workspace
 
 test:
 	$(PY) -m pytest -q
@@ -23,6 +24,7 @@ guard:
 	@! grep -rniE --include="*.py" "\\brefund|fee_reversal|\\bemi\\b|credit_limit|replacement_card" \
 		packages/gateway/verita_gateway services/api/verita_api services/ledger/verita_ledger \
 		services/connectors/verita_connectors/helpdesk services/agent/verita_agent services/channels/verita_channels \
+		services/workspace/verita_workspace \
 		|| (echo "Business-specific name found in core code" && exit 1)
 
 up:

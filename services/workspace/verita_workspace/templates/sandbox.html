@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% set nav = 'policies' %}
+{% block title %}Sandbox · {{ action }}{% endblock %}
+{% block body %}
+<p class="crumb"><a href="{{ base }}/policies">Policies</a> / {{ action }} / sandbox</p>
+<div class="head"><h1>Policy sandbox</h1><span class="pill">active {{ active.policy.id }}@{{ active.policy.version }}</span></div>
+<p class="muted">Edit a copy, replay it against every past {{ action }} decision, then propose it. Nothing changes until a second admin publishes.</p>
+<div class="grid wide-left">
+  <form method="post" action="{{ base }}/policies/{{ action }}/sandbox" class="card">
+    <input type="hidden" name="csrf" value="{{ user.csrf }}">
+    <label for="text">Candidate policy (YAML)</label>
+    <textarea id="text" name="text" class="code" rows="28" spellcheck="false">{{ text }}</textarea>
+    <label for="segment">Segment results by (context paths, comma separated)</label>
+    <input id="segment" name="segment" value="{{ segment }}" placeholder="profile.standing">
+    <label for="note">Why this change (needed to propose)</label>
+    <textarea id="note" name="note" rows="2">{{ note or '' }}</textarea>
+    <div class="actions">
+      <button name="intent" value="replay">Replay</button>
+      <button name="intent" value="propose" class="primary">Replay and propose</button>
+    </div>
+  </form>
+  <div class="card">
+    <h2>Replay</h2>
+    {% if report %}
+      <p class="verdict">{{ candidate.policy.id }}@{{ candidate.policy.version }}</p>
+      {% set r = report %}{% include "_replay.html" %}
+    {% else %}
+      <p class="empty">Run a replay to see what this version would have decided on real past requests: which decisions flip, how much money would newly run without a human, and where.</p>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% set nav = 'evidence' %}
+{% block title %}Evidence{% endblock %}
+{% block body %}
+<div class="head"><h1>Evidence chain</h1>
+{% if report.ok %}<span class="state s-executed">verified · {{ report.checked }} records</span>{% else %}<span class="state s-failed">broken at #{{ report.first_bad_seq }}: {{ report.reason }}</span>{% endif %}
+</div>
+<p class="muted">Every decision, verification, approval, execution and policy change, hash-chained so nothing can be edited or removed unnoticed.{% if report.erased_payloads %} {{ report.erased_payloads }} payloads erased on request; their hashes still verify.{% endif %}</p>
+<table class="list compact">
+  <thead><tr><th>#</th><th>Time (UTC)</th><th>Event</th><th>Request</th><th>Hash</th></tr></thead>
+  <tbody>
+  {% for r in records %}<tr><td>{{ r.seq }}</td><td>{{ r.ts[:19] | replace('T', ' ') }}</td><td>{{ labels.get(r.kind, r.kind) }}</td><td>{% if r.request_id.startswith('req') %}<a href="{{ base }}/requests/{{ r.request_id }}">{{ r.request_id }}</a>{% else %}<span class="muted">{{ r.request_id if r.request_id != '-' else '—' }}</span>{% endif %}</td><td class="mono">{{ r.hash[:16] }}</td></tr>{% endfor %}
+  </tbody>
+</table>
+{% if total > records | length %}<p class="fine">Showing the latest {{ records | length }} of {{ total }}.</p>{% endif %}
+{% endblock %}

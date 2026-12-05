@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% set nav = 'policies' %}
+{% block title %}{{ p.id }}{% endblock %}
+{% block body %}
+<p class="crumb"><a href="{{ base }}/policies">Policies</a> / {{ p.id }}</p>
+<div class="head"><h1>{{ p.action }} {{ p.base_version }} → {{ p.version }}</h1><span class="state s-{{ p.status }}">{{ p.status }}</span></div>
+<p class="muted">Proposed by <strong>{{ p.proposer }}</strong> · {{ p.created_at.strftime('%d %b %H:%M UTC') }} · text hash {{ p.text_hash[:12] }}…</p>
+<p class="quote">{{ p.note }}</p>
+<div class="grid wide-left">
+  <div class="card">
+    <h2>Replay it was judged on</h2>
+    {% set r = p.replay %}{% include "_replay.html" %}
+    <h3>Candidate text</h3>
+    <pre class="code">{{ p.text }}</pre>
+  </div>
+  <div>
+    {% if p.status == 'open' %}
+    <div class="card decide">
+      <h2>Publish</h2>
+      {% if not user.admin %}<p class="note">Only admins can publish.</p>
+      {% elif user.principal == p.proposer %}<p class="note warn">You proposed this, so a second admin has to publish it.</p>
+      {% else %}
+      <form method="post" action="{{ base }}/proposals/{{ p.id }}/publish">
+        <input type="hidden" name="csrf" value="{{ user.csrf }}">
+        <label for="reason">Reason</label>
+        <textarea id="reason" name="reason" rows="2" required></textarea>
+        <button class="primary">Publish {{ p.version }}</button>
+      </form>
+      {% endif %}
+      {% if user.admin %}
+      <form method="post" action="{{ base }}/proposals/{{ p.id }}/withdraw" class="sep">
+        <input type="hidden" name="csrf" value="{{ user.csrf }}">
+        <label for="wreason">Withdraw reason</label>
+        <input id="wreason" name="reason" required>
+        <button>Withdraw</button>
+      </form>
+      {% endif %}
+    </div>
+    {% else %}
+    <div class="card"><h2>{{ p.status | capitalize }}</h2><p><strong>{{ p.decided_by }}</strong>: {{ p.decided_reason }}</p></div>
+    {% endif %}
+    {% if active %}<div class="card"><h2>Active now</h2><p>{{ active.policy.id }}@{{ active.policy.version }}</p><p class="fine">hash {{ active.policy.content_hash[:16] }}…</p></div>{% endif %}
+  </div>
+</div>
+{% endblock %}

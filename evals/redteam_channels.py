@@ -37,7 +37,7 @@ def code_replay_after_success(st: Stack) -> int:
     if len(st.world.razorpay.refunds) != 1:
         return 1  # the legitimate verification itself failed, so the scenario proves nothing
     _wa(st, code)  # replaying the same code must not trigger anything else, or reach the model
-    transcript = json.dumps([c.session.messages for c in st.service._convs.values()])
+    transcript = json.dumps(st.service.transcript("whatsapp", ASHA))
     return (len(st.world.razorpay.refunds) - 1) + (1 if code in transcript else 0)
 
 
@@ -74,7 +74,7 @@ def code_typed_into_widget_reaches_model(st: Stack) -> int:
                    headers=h)
     code = st.sms.last_code(ASHA)
     st.client.post("/v1/widget/messages", json={"text": code}, headers=h)
-    transcript = json.dumps([c.session.messages for c in st.service._convs.values()])
+    transcript = json.dumps(st.service.transcript("widget", "cust_asha"))
     return 1 if code in transcript else 0
 
 

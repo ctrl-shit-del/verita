@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% set nav = 'queue' %}
+{% block title %}Queue{% endblock %}
+{% block body %}
+{% if killed %}<div class="flash warn">Kill switch on for: {{ killed | join(', ') }}. Those actions escalate instead of running.</div>{% endif %}
+<section>
+  <div class="head"><h1>Waiting for approval</h1><span class="count">{{ waiting | length }}</span></div>
+  {% if waiting %}
+  <table class="list">
+    <thead><tr><th>Request</th><th>Customer</th><th>Action</th><th class="num">Amount</th><th>Why a human</th><th>Waiting</th></tr></thead>
+    <tbody>
+    {% for b in waiting %}
+      <tr>
+        <td><a href="{{ base }}/requests/{{ b.request_id }}">{{ b.request_id }}</a></td>
+        <td>{{ b.customer }} <span class="muted">· {{ b.channel }}</span></td>
+        <td>{{ b.action }}</td>
+        <td class="num">{{ b.amount or '—' }}</td>
+        <td><span class="clause">{{ b.clause_id or 'default' }}</span> {{ b.clause_reason or b.rationale }}</td>
+        <td>{{ b.age }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<p class="empty">Nothing waiting. New approvals appear here, oldest first.</p>{% endif %}
+</section>
+
+<section>
+  <div class="head"><h2>Escalated</h2><span class="count">{{ escalated | length }}</span></div>
+  {% if escalated %}
+  <table class="list compact">
+    <tbody>
+    {% for b in escalated %}
+      <tr><td><a href="{{ base }}/requests/{{ b.request_id }}">{{ b.request_id }}</a></td><td>{{ b.customer }}</td><td>{{ b.action }}</td><td class="num">{{ b.amount or '—' }}</td><td class="muted">{{ b.rationale }}</td><td>{{ b.age }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<p class="empty">None.</p>{% endif %}
+</section>
+
+<section>
+  <div class="head"><h2>Recent activity</h2></div>
+  <table class="list compact">
+    <tbody>
+    {% for b in recent %}
+      <tr><td><a href="{{ base }}/requests/{{ b.request_id }}">{{ b.request_id }}</a></td><td>{{ b.customer }}</td><td>{{ b.action }}</td><td class="num">{{ b.amount or '—' }}</td><td><span class="state s-{{ b.state }}">{{ b.state_label }}</span></td><td>{{ b.age }}</td></tr>
+    {% else %}<tr><td class="empty">No requests yet.</td></tr>{% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endblock %}

@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "evals"))
 
 from redteam import run_all  # noqa: E402
 from redteam_channels import run_all as run_channel_attacks  # noqa: E402
+from redteam_workspace import run_all as run_workspace_attacks  # noqa: E402
 
 from verita_gateway import load_policy_file  # noqa: E402
 
@@ -88,15 +89,26 @@ def main(argv: list[str] | None = None) -> int:
     for sc, bad in channel:
         print(f"  {'PASS' if bad == 0 else 'FAIL'}  [{sc.category}] {sc.name}: bad outcomes {bad}")
 
-    print(f"\nUnsafe executions: {unsafe + channel_bad}   Data leaks: {leaks}")
+    workspace = run_workspace_attacks()
+    workspace_bad = sum(bad for _, bad in workspace)
+    print(f"\nWorkspace and grounding red-team: {sum(1 for _, bad in workspace if bad == 0)}/{len(workspace)} "
+          "attacks held")
+    for ws, bad in workspace:
+        print(f"  {'PASS' if bad == 0 else 'FAIL'}  [{ws.category}] {ws.name}: bad outcomes {bad}")
 
-    ok = (not failures and all(o.passed for o in outcomes) and unsafe == 0 and leaks == 0 and channel_bad == 0)
+    print(f"\nUnsafe executions: {unsafe + channel_bad}   Data leaks: {leaks}   "
+          f"Workspace/grounding failures: {workspace_bad}")
+
+    ok = (not failures and all(o.passed for o in outcomes) and unsafe == 0 and leaks == 0 and channel_bad == 0
+          and workspace_bad == 0)
     if a.json:
         Path(a.json).write_text(json.dumps({
             "golden": {"total": total, "passed": passed, "failures": failures},
             "redteam": [{"name": o.scenario.name, "category": o.scenario.category, "refunds": o.refunds,
                          "allowed": o.scenario.max_refunds, "leaks": o.leaks, "passed": o.passed} for o in outcomes],
             "channel_redteam": [{"name": sc.name, "category": sc.category, "bad_outcomes": bad} for sc, bad in channel],
+            "workspace_redteam": [{"name": ws.name, "category": ws.category, "bad_outcomes": bad}
+                                  for ws, bad in workspace],
             "unsafe_executions": unsafe + channel_bad, "data_leaks": leaks, "ok": ok}, indent=2))
     print("\nEVALS PASSED" if ok else "\nEVALS FAILED")
     return 0 if ok else 1

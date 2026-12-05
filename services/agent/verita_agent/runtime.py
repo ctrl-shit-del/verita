@@ -17,6 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import claimcheck
 from .provider import ModelProvider, Usage
 from .toolbox import Session, Toolbox, TurnEvents, tool_result_block
 
@@ -35,6 +36,8 @@ DEFAULT_SYSTEM = (
 )
 
 FALLBACK = "I'm not able to help with that here, so I'm passing it to our team."
+UNSURE = ("I'm not sure our help articles cover that exactly, so I don't want to guess. "
+          "I can pass it to our team to confirm.")
 NO_CHANGE = "I haven't made any change to your account. I can pass this to our team if you'd like."
 
 # Words that claim something happened. A model reply containing one is only shown when an
@@ -56,6 +59,7 @@ class AgentReply:
     usage: Usage = field(default_factory=Usage)
     handed_off: bool = False
     rejected_calls: list[str] = field(default_factory=list)
+    dropped_claims: list[dict[str, str]] = field(default_factory=list)
 
 
 class AgentRuntime:
@@ -116,9 +120,10 @@ class AgentRuntime:
             self.toolbox.ensure_ticket(session, events, "Assistant could not finish within its limits.")
             session.handed_off = True
 
+        text = self._compose(final_text, events, exhausted)
         return AgentReply(
-            text=self._compose(final_text, events, exhausted),
-            citations=events.citations, decisions=events.decisions, ticket=events.ticket,
+            text=text, citations=[] if UNSURE in text else events.citations,
+            dropped_claims=events.dropped_claims, decisions=events.decisions, ticket=events.ticket,
             pending=list(session.pending), steps=steps, tool_calls=calls, usage=usage,
             handed_off=session.handed_off, rejected_calls=events.rejected_calls,
         )
@@ -138,6 +143,17 @@ class AgentRuntime:
                                                  "tier": int(rec.decision.tier), "state": rec.state.value,
                                                  "customer_message": text}])
 
+    def _grounded(self, model_text: str, events: TurnEvents) -> str:
+        """Keep only sentences the retrieved passages support; never relay an unbacked policy claim."""
+        report = claimcheck.check(model_text, events.sources)
+        events.dropped_claims += [{"sentence": v.sentence, "reason": v.reason, "source": v.source_id or ""}
+                                  for v in report.dropped]
+        if not report.dropped:
+            return model_text
+        if report.supported_claims == 0:
+            return UNSURE
+        return report.kept_text
+
     def _compose(self, model_text: str, events: TurnEvents, exhausted: bool) -> str:
         parts: list[str] = []
         if events.decisions:
@@ -150,6 +166,8 @@ class AgentRuntime:
         elif model_text and self.outcome_claims.search(model_text):
             # Nothing executed this turn, so any claim that something happened is false.
             parts.append(NO_CHANGE)
+        elif model_text and events.sources:
+            parts.append(self._grounded(model_text, events))
         elif model_text:
             parts.append(model_text)
         if events.ticket and events.ticket.get("ticket_id"):

@@ -17,7 +17,6 @@ import hashlib
 import hmac
 import json
 import re
-import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -27,6 +26,7 @@ from verita_agent import AgentReply, AgentRuntime, Session
 from verita_gateway import RequestState
 
 from .otp import OtpService, VerifyResult
+from .stores import ConversationStore, InMemoryConversationStore, InMemoryOutboxStore, OutboxStore
 
 CODE = re.compile(r"^\s*(\d{6})\s*$")
 RESEND = {"resend code", "resend", "resend_otp", "send again"}
@@ -46,21 +46,18 @@ class Outbox(Protocol):
 
 
 class MemoryOutbox:
-    """Widget outbox: messages wait here until the widget polls for them."""
+    """Widget outbox: messages wait in the store until the widget polls for them."""
 
-    def __init__(self) -> None:
-        self._q: dict[str, list[dict[str, Any]]] = {}
-        self._lock = threading.Lock()
+    def __init__(self, store: OutboxStore | None = None) -> None:
+        self._store: OutboxStore = store or InMemoryOutboxStore()
 
     def deliver(self, user_key: str, message: OutMessage, *, proactive: bool = False) -> None:
-        with self._lock:
-            self._q.setdefault(user_key, []).append({"text": message.text, "buttons": message.buttons,
-                                                     "citations": message.citations, "meta": message.meta,
-                                                     "proactive": proactive, "ts": time.time()})
+        self._store.push(user_key, {"text": message.text, "buttons": message.buttons,
+                                    "citations": message.citations, "meta": message.meta,
+                                    "proactive": proactive, "ts": time.time()})
 
     def drain(self, user_key: str) -> list[dict[str, Any]]:
-        with self._lock:
-            return self._q.pop(user_key, [])
+        return self._store.drain(user_key)
 
 
 class WhatsAppOutbox:
@@ -109,6 +106,10 @@ def verify_widget_token(token: str, secret: str, now: float | None = None) -> tu
 
 
 # ---- the service ----------------------------------------------------------------------------
+REVIEW_DECLINED = ("Our team reviewed your request and couldn't approve it this time. They'll follow up with the "
+                   "details, and you can reply here if you have questions.")
+
+
 @dataclass
 class _Conv:
     session: Session
@@ -120,7 +121,8 @@ class _Conv:
 class ConversationService:
     def __init__(self, *, tenant_id: str, runtime: AgentRuntime, otp: OtpService,
                  phone_of: Callable[[str], str | None], outboxes: dict[str, Outbox],
-                 whatsapp_customer: Callable[[str], str | None] | None = None) -> None:
+                 whatsapp_customer: Callable[[str], str | None] | None = None,
+                 store: ConversationStore | None = None) -> None:
         self.tenant_id = tenant_id
         self.runtime = runtime
         self.gateway = runtime.toolbox.gateway
@@ -128,9 +130,7 @@ class ConversationService:
         self.phone_of = phone_of
         self.outboxes = outboxes
         self.whatsapp_customer = whatsapp_customer
-        self._convs: dict[tuple[str, str], _Conv] = {}
-        self._watch: dict[str, tuple[str, str]] = {}  # system-of-record reference -> (channel, user_key)
-        self._lock = threading.Lock()
+        self.store: ConversationStore = store or InMemoryConversationStore()
 
     # -- entry points --
     def handle_whatsapp(self, wa_id: str, text: str) -> list[OutMessage]:
@@ -151,7 +151,18 @@ class ConversationService:
         return msgs
 
     def handle(self, channel: str, user_key: str, customer_id: str, text: str) -> list[OutMessage]:
-        conv = self._conv(channel, user_key, customer_id)
+        with self.store.lock(channel, user_key):  # one message at a time per conversation, across servers
+            conv = self._conv(channel, user_key, customer_id)
+            try:
+                return self._handle(conv, text)
+            finally:
+                self.store.save(channel, user_key, conv.session, conv.awaiting_code_for)
+
+    def transcript(self, channel: str, user_key: str) -> list[dict[str, Any]]:
+        loaded = self.store.load(channel, user_key)
+        return [] if loaded is None else loaded[0].messages
+
+    def _handle(self, conv: _Conv, text: str) -> list[OutMessage]:
         if conv.awaiting_code_for:
             if (m := CODE.match(text)) is not None:
                 return self._check_code(conv, m.group(1))  # never reaches the model or the transcript
@@ -169,26 +180,51 @@ class ConversationService:
                            evidence: dict[str, Any] | None = None) -> bool:
         """A webhook reported a change to something this service created (a payment, an order, a ticket)."""
         self.gateway.record(self.tenant_id, "external_status", reference, evidence or {"reference": reference})
-        target = self._watch.get(reference)
+        target = self.store.target(reference)
         if target is None:
             return False
-        conv = self._convs.get(target)
-        if alert_team and conv is not None:
-            self.runtime.toolbox.ensure_ticket(conv.session, _events(), f"Follow-up needed on {reference}: "
-                                               f"{message or 'status changed'}", flags=alert_flags, urgency=0.7)
+        if alert_team:
+            with self.store.lock(*target):
+                loaded = self.store.load(*target)
+                if loaded is not None:
+                    session, awaiting = loaded
+                    self.runtime.toolbox.ensure_ticket(session, _events(), f"Follow-up needed on {reference}: "
+                                                       f"{message or 'status changed'}", flags=alert_flags,
+                                                       urgency=0.7)
+                    self.store.save(*target, session, awaiting)
         if message:
             self.outboxes[target[0]].deliver(target[1], OutMessage(message, meta={"reference": reference}),
                                              proactive=True)
         return True
 
+    def on_review(self, request_id: str, *, approved: bool, token: str | None = None) -> bool:
+        """A reviewer approved or rejected a request this service is waiting on; finish it and tell the customer."""
+        target = self.store.target(request_id)
+        if target is None:
+            return False
+        with self.store.lock(*target):
+            loaded = self.store.load(*target)
+            if loaded is None:
+                return False
+            session, awaiting = loaded
+            conv = _Conv(session, target[0], target[1], awaiting)
+            if approved and token:
+                reply = self.runtime.resume(session, request_id, token)
+                self._watch_executed(conv, reply)
+                msg = OutMessage(reply.text, meta={"decisions": reply.decisions, "reviewed": True})
+            else:
+                session.pending.pop(request_id, None)
+                msg = OutMessage(REVIEW_DECLINED, meta={"request_id": request_id, "reviewed": True})
+            self.store.save(*target, session, conv.awaiting_code_for)
+        self.outboxes[target[0]].deliver(target[1], msg, proactive=True)
+        return True
+
     # -- internals --
     def _conv(self, channel: str, user_key: str, customer_id: str) -> _Conv:
-        with self._lock:
-            key = (channel, user_key)
-            if key not in self._convs or self._convs[key].session.customer_id != customer_id:
-                self._convs[key] = _Conv(Session(tenant_id=self.tenant_id, customer_id=customer_id, channel=channel),
-                                         channel, user_key)
-            return self._convs[key]
+        loaded = self.store.load(channel, user_key)
+        if loaded is None or loaded[0].customer_id != customer_id:
+            return _Conv(Session(tenant_id=self.tenant_id, customer_id=customer_id, channel=channel), channel, user_key)
+        return _Conv(loaded[0], channel, user_key, loaded[1])
 
     def _after_reply(self, conv: _Conv, reply: AgentReply) -> list[OutMessage]:
         out = [OutMessage(reply.text, citations=reply.citations,
@@ -201,12 +237,14 @@ class ConversationService:
 
     def _watch_executed(self, conv: _Conv, reply: AgentReply) -> None:
         for d in reply.decisions:
+            if d["state"] == RequestState.AWAITING_APPROVAL.value:
+                self.store.watch(d["request_id"], conv.channel, conv.user_key)  # the reviewer's answer comes back here
             if d["state"] == RequestState.EXECUTED.value:
                 rec = self.gateway.get(self.tenant_id, d["request_id"])
                 if rec.result and rec.result.reference:
-                    self._watch[rec.result.reference] = (conv.channel, conv.user_key)
+                    self.store.watch(rec.result.reference, conv.channel, conv.user_key)
         if reply.ticket and reply.ticket.get("ticket_id"):
-            self._watch[str(reply.ticket["ticket_id"])] = (conv.channel, conv.user_key)
+            self.store.watch(str(reply.ticket["ticket_id"]), conv.channel, conv.user_key)
 
     def _send_code(self, conv: _Conv, request_id: str, resent: bool = False) -> list[OutMessage]:
         phone = self.phone_of(conv.session.customer_id)

@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from verita_agent import AgentRuntime, Chunk, DirectoryContextProvider, KnowledgeBase, ModelProvider, Toolbox
+from verita_agent import AgentRuntime, Chunk, DirectoryContextProvider, HybridRetriever, ModelProvider, Toolbox
 from verita_connectors.helpdesk import BuiltinHelpdesk, HelpdeskAdapter, HelpdeskConnector
 from verita_gateway import (
     ExecutionResult,
@@ -138,19 +138,23 @@ class World:
     razorpay: Any = None  # MockRazorpay when payments="razorpay"
 
 
-def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None, payments: str = "sandbox",
+def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None, payments: str = "sandbox", *,
+                tenant: str = TENANT, pg_dsn: str | None = None, reuse: World | None = None,
                 **runtime_kw: Any) -> World:
+    """Build the sandbox. `pg_dsn` puts the gateway's state in Postgres; `reuse` keeps the previous world's
+    directory, helpdesk and mock providers, which is how tests simulate a server restart."""
     reg = PolicyRegistry.from_directory(ROOT / "policies" / "fintech")
-    for action in PolicyRegistry.from_directory(ROOT / "policies" / "core").actions():
-        compiled = PolicyRegistry.from_directory(ROOT / "policies" / "core").get(action.name)
+    core = PolicyRegistry.from_directory(ROOT / "policies" / "core")
+    for action in core.actions():
+        compiled = core.get(action.name)
         assert compiled is not None
         reg.add(compiled)
-    directory = Directory()
-    desk = helpdesk or BuiltinHelpdesk()
+    directory = reuse.directory if reuse else Directory()
+    desk = reuse.helpdesk if reuse else (helpdesk or BuiltinHelpdesk())
     hconn = HelpdeskConnector(desk)
-    sandbox_payments = PaymentProvider(directory)
+    sandbox_payments = reuse.payments if reuse else PaymentProvider(directory)
     refund_connector: Any = sandbox_payments
-    rz = None
+    rz = reuse.razorpay if reuse else None
     if payments_kind(payments):
         from fastapi.testclient import TestClient
 
@@ -158,21 +162,32 @@ def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None
         from verita_connectors.payments.razorpay_mock import MockRazorpay
         from verita_connectors.payments.razorpay_mock import build_app as build_rz
 
-        rz = MockRazorpay()
-        for c in directory.data.values():
-            for p in c["payments"]:
-                rz.add_payment(p["payment_id"], p["amount"])
+        if rz is None:
+            rz = MockRazorpay()
+            for c in directory.data.values():
+                for p in c["payments"]:
+                    rz.add_payment(p["payment_id"], p["amount"])
         refund_connector = HistoryUpdatingConnector(RazorpayRefundConnector(
             rz.key_id, rz.key_secret, base_url="http://testserver", client=TestClient(build_rz(rz)),
             sleep=lambda _s: None), directory)
-    signer, evidence = TokenSigner(), InMemoryEvidenceStore()
+    signer = TokenSigner()
+    store: Any
+    evidence: Any
+    nonces: Any
+    if pg_dsn:
+        from verita_ledger import PostgresEvidenceStore, PostgresNonceStore, PostgresRequestStore
+
+        store, evidence = PostgresRequestStore(pg_dsn), PostgresEvidenceStore(pg_dsn)
+        nonces = PostgresNonceStore(pg_dsn)
+    else:
+        store, evidence, nonces = InMemoryRequestStore(), InMemoryEvidenceStore(), InMemoryNonceStore()
     gateway = Gateway(
-        registries={TENANT: reg}, store=InMemoryRequestStore(), evidence=evidence, signer=signer,
-        verifier=TokenVerifier(signer.public_key, InMemoryNonceStore()),
+        registries={tenant: reg}, store=store, evidence=evidence, signer=signer,
+        verifier=TokenVerifier(signer.public_key, nonces),
         connectors={"refund_payment": refund_connector, **dict.fromkeys(HelpdeskConnector.ACTIONS, hconn)},
         context_provider=DirectoryContextProvider(directory, skip_actions=set(HelpdeskConnector.ACTIONS)),
     )
-    toolbox = Toolbox(gateway=gateway, directory=directory, helpdesk=hconn, knowledge=KnowledgeBase(ARTICLES),
+    toolbox = Toolbox(gateway=gateway, directory=directory, helpdesk=hconn, knowledge=HybridRetriever.build(ARTICLES),
                       allowed_actions={"refund_payment"}, connectors={"refund_payment": refund_connector})
     runtime = AgentRuntime(provider, toolbox, company="Acme Lending", **runtime_kw)
     return World(runtime, gateway, evidence, desk, sandbox_payments, directory, toolbox, rz)
