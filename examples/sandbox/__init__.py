@@ -29,7 +29,7 @@ TENANT = "acme-lending"
 CUSTOMERS: dict[str, dict[str, Any]] = {
     "cust_asha": {
         "profile": {"name": "Asha Rao", "email": "asha@example.com", "plan": "Personal loan", "standing": "good",
-                    "member_since": "2023", "value_score": 0.4},
+                    "member_since": "2023", "value_score": 0.4, "phone": "919876500001"},
         "payments": [
             {"payment_id": "pay_A1", "amount": 1500, "status": "captured", "note": "EMI, debited twice"},
             {"payment_id": "pay_A2", "amount": 1500, "status": "captured", "note": "EMI"},
@@ -40,7 +40,7 @@ CUSTOMERS: dict[str, dict[str, Any]] = {
     },
     "cust_vikram": {
         "profile": {"name": "Vikram S", "email": "vikram@example.com", "plan": "Business loan",
-                    "standing": "good", "member_since": "2021", "value_score": 0.9},
+                    "standing": "good", "member_since": "2021", "value_score": 0.9, "phone": "919876500002"},
         "payments": [{"payment_id": "pay_V1", "amount": 50000, "status": "captured", "note": "EMI"}],
         "refunds_30d": 0,
     },
@@ -67,7 +67,16 @@ class Directory:
         self.data = copy.deepcopy(CUSTOMERS)
 
     def profile(self, customer_id: str) -> dict[str, Any]:
-        return dict(self.data[customer_id]["profile"])
+        p = dict(self.data[customer_id]["profile"])
+        p.pop("phone", None)  # contact details stay out of what the model sees
+        return p
+
+    def phone_of(self, customer_id: str) -> str | None:
+        c = self.data.get(customer_id)
+        return str(c["profile"]["phone"]) if c else None
+
+    def customer_by_phone(self, wa_id: str) -> str | None:
+        return next((cid for cid, c in self.data.items() if c["profile"].get("phone") == wa_id), None)
 
     def records(self, customer_id: str) -> list[dict[str, Any]]:
         return [dict(p) for p in self.data[customer_id]["payments"]]
@@ -102,6 +111,21 @@ class PaymentProvider:
         return ExecutionResult(ok=True, reference=rid, detail={"status": "pending"})
 
 
+class HistoryUpdatingConnector:
+    """Wraps a real payment connector so the sandbox directory sees refunds, like a real system would."""
+
+    def __init__(self, inner: Any, directory: Directory) -> None:
+        self.inner, self.directory = inner, directory
+
+    def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult:
+        result: ExecutionResult = self.inner.execute(action, args, idempotency_key)
+        if result.ok:
+            for c in self.directory.data.values():
+                if any(p["payment_id"] == args.get("payment_id") for p in c["payments"]):
+                    c["refunds_30d"] += 1
+        return result
+
+
 @dataclass
 class World:
     runtime: AgentRuntime
@@ -111,9 +135,11 @@ class World:
     payments: PaymentProvider
     directory: Directory
     toolbox: Toolbox
+    razorpay: Any = None  # MockRazorpay when payments="razorpay"
 
 
-def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None, **runtime_kw: Any) -> World:
+def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None, payments: str = "sandbox",
+                **runtime_kw: Any) -> World:
     reg = PolicyRegistry.from_directory(ROOT / "policies" / "fintech")
     for action in PolicyRegistry.from_directory(ROOT / "policies" / "core").actions():
         compiled = PolicyRegistry.from_directory(ROOT / "policies" / "core").get(action.name)
@@ -122,15 +148,37 @@ def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None
     directory = Directory()
     desk = helpdesk or BuiltinHelpdesk()
     hconn = HelpdeskConnector(desk)
-    payments = PaymentProvider(directory)
+    sandbox_payments = PaymentProvider(directory)
+    refund_connector: Any = sandbox_payments
+    rz = None
+    if payments_kind(payments):
+        from fastapi.testclient import TestClient
+
+        from verita_connectors.payments import RazorpayRefundConnector
+        from verita_connectors.payments.razorpay_mock import MockRazorpay
+        from verita_connectors.payments.razorpay_mock import build_app as build_rz
+
+        rz = MockRazorpay()
+        for c in directory.data.values():
+            for p in c["payments"]:
+                rz.add_payment(p["payment_id"], p["amount"])
+        refund_connector = HistoryUpdatingConnector(RazorpayRefundConnector(
+            rz.key_id, rz.key_secret, base_url="http://testserver", client=TestClient(build_rz(rz)),
+            sleep=lambda _s: None), directory)
     signer, evidence = TokenSigner(), InMemoryEvidenceStore()
     gateway = Gateway(
         registries={TENANT: reg}, store=InMemoryRequestStore(), evidence=evidence, signer=signer,
         verifier=TokenVerifier(signer.public_key, InMemoryNonceStore()),
-        connectors={"refund_payment": payments, **dict.fromkeys(HelpdeskConnector.ACTIONS, hconn)},
+        connectors={"refund_payment": refund_connector, **dict.fromkeys(HelpdeskConnector.ACTIONS, hconn)},
         context_provider=DirectoryContextProvider(directory, skip_actions=set(HelpdeskConnector.ACTIONS)),
     )
     toolbox = Toolbox(gateway=gateway, directory=directory, helpdesk=hconn, knowledge=KnowledgeBase(ARTICLES),
-                      allowed_actions={"refund_payment"}, connectors={"refund_payment": payments})
+                      allowed_actions={"refund_payment"}, connectors={"refund_payment": refund_connector})
     runtime = AgentRuntime(provider, toolbox, company="Acme Lending", **runtime_kw)
-    return World(runtime, gateway, evidence, desk, payments, directory, toolbox)
+    return World(runtime, gateway, evidence, desk, sandbox_payments, directory, toolbox, rz)
+
+
+def payments_kind(name: str) -> bool:
+    if name not in {"sandbox", "razorpay"}:
+        raise ValueError(f"unknown payments backend {name}")
+    return name == "razorpay"

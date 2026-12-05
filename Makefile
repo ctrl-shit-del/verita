@@ -1,7 +1,7 @@
 PY ?= python3
-export PYTHONPATH := packages/gateway:services/ledger:services/api:services/connectors:services/agent:examples
+export PYTHONPATH := packages/gateway:services/ledger:services/api:services/connectors:services/agent:services/channels:examples
 
-.PHONY: check lint type test evals up down demo agent-demo serve guard
+.PHONY: check lint type test evals up down demo agent-demo channel-demo serve serve-channels guard
 
 check: lint type guard test evals
 
@@ -10,7 +10,7 @@ lint:
 
 type:
 	$(PY) -m mypy packages/gateway/verita_gateway services/ledger/verita_ledger services/api/verita_api \
-		services/connectors/verita_connectors services/agent/verita_agent
+		services/connectors/verita_connectors services/agent/verita_agent services/channels/verita_channels
 
 test:
 	$(PY) -m pytest -q
@@ -22,7 +22,7 @@ evals:
 guard:
 	@! grep -rniE --include="*.py" "\\brefund|fee_reversal|\\bemi\\b|credit_limit|replacement_card" \
 		packages/gateway/verita_gateway services/api/verita_api services/ledger/verita_ledger \
-		services/connectors/verita_connectors services/agent/verita_agent \
+		services/connectors/verita_connectors/helpdesk services/agent/verita_agent services/channels/verita_channels \
 		|| (echo "Business-specific name found in core code" && exit 1)
 
 up:
@@ -36,6 +36,12 @@ demo:
 
 agent-demo:
 	$(PY) examples/agent_demo.py
+
+channel-demo:
+	$(PY) examples/channel_demo.py
+
+serve-channels:
+	$(PY) -m uvicorn serve_channels:app --app-dir examples --port 8080
 
 serve:
 	$(PY) -m uvicorn verita_api.main:app --reload

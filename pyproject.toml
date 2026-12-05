@@ -4,7 +4,8 @@ version = "0.1.0"
 requires-python = ">=3.12"
 
 [tool.uv.workspace]
-members = ["packages/gateway", "services/ledger", "services/api", "services/connectors", "services/agent"]
+members = ["packages/gateway", "services/ledger", "services/api", "services/connectors", "services/agent",
+           "services/channels"]
 
 [tool.uv.sources]
 verita-gateway = { workspace = true }
@@ -33,12 +34,16 @@ strict = true
 
 [tool.pytest.ini_options]
 testpaths = ["packages/gateway/tests", "services/ledger/tests", "services/api/tests", "services/connectors/tests",
-             "services/agent/tests"]
+             "services/agent/tests", "services/channels/tests"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["verita_gateway", "verita_ledger", "verita_api", "verita_connectors", "verita_agent", "sandbox"]
+known-first-party = ["verita_gateway", "verita_ledger", "verita_api", "verita_connectors", "verita_agent", "verita_channels", "sandbox"]
 
 [tool.ruff.lint.per-file-ignores]
 "**/tests/**" = ["S", "B023", "E501"]
 "services/ledger/verita_ledger/stores.py" = ["S608"]
 "services/api/verita_api/app.py" = ["B008"]
+"**/*_mock.py" = ["S105", "S106", "S107", "B008"]
+"examples/**" = ["S105", "S106", "S107", "S311"]
+"evals/**" = ["S105", "S106", "S107"]
+"services/channels/verita_channels/app.py" = ["B008"]

@@ -10,6 +10,8 @@ core that every channel and agent will sit on.
 | `services/api` | FastAPI decision API with scoped keys (agent, verifier, reviewer, admin) |
 | `services/connectors` | Helpdesk layer: built-in ticket store, Freshdesk API v2 adapter, mock Freshdesk server, webhooks |
 | `services/agent` | Agent runtime: bounded tool loop, scoped toolbox, priority engine, knowledge search, Anthropic provider |
+| `services/channels` | WhatsApp Cloud API channel, website widget, SMS one-time codes, conversation service |
+| `services/connectors/.../payments` | Razorpay refunds (idempotent), mock Razorpay, signed refund webhooks |
 | `evals/` | Golden decision tables and the red-team suite (`make evals`) |
 | `policies/` | Policy packs: `cards/` (ported from the hackathon), `fintech/` (flagship refund flow) |
 | `examples/flagship_demo.py` | Governed refunds over a real MCP server, end to end |
@@ -23,6 +25,8 @@ core that every channel and agent will sit on.
 pip install -r requirements-dev.txt
 make demo          # governed refunds over MCP, no setup needed
 make agent-demo    # customer conversation end to end, no API keys
+make channel-demo  # WhatsApp + SMS codes + Razorpay webhooks, all on local mocks
+make serve-channels  # then open http://localhost:8080/demo for the widget
 make check         # ruff, mypy, business-word guard, tests, evals
 
 make up            # Postgres 16 + pgvector and Redis in Docker
@@ -47,7 +51,8 @@ VERITA_CONFIG=infra/dev-config.json make serve   # API on :8000, in-memory store
 
 ## Phase 0 status
 
+Phase 1a done: WhatsApp channel, website widget, SMS step-up, Razorpay refunds with webhooks.
 Phase 0 complete: gateway core, Postgres ledger, MCP proxy, decision API, agent runtime,
 helpdesk layer (built-in + Freshdesk), golden tables and red-team suite in CI.
-Next (Phase 1): WhatsApp channel, widget, Razorpay test-mode connector, hybrid retrieval with
-claim check, workspace approvals inbox. See CLAUDE.md.
+Next (Phase 1b): hybrid retrieval with claim check, workspace approvals inbox, Postgres-backed sessions.
+See CLAUDE.md.

@@ -233,11 +233,12 @@ class Toolbox:
         session.handed_off = True
         return result
 
-    def ensure_ticket(self, session: Session, events: TurnEvents, reason: str) -> dict[str, Any]:
+    def ensure_ticket(self, session: Session, events: TurnEvents, reason: str, *, flags: list[str] | None = None,
+                      urgency: float = 0.0) -> dict[str, Any]:
         if session.ticket_id:
             return {"ticket_id": session.ticket_id}
         return self._tool_create_ticket(session, events, subject=reason[:80] or "Customer needs help",
-                                        summary=reason)
+                                        summary=reason, flags=flags, urgency=urgency)
 
     def _governed(self, session: Session, action: str, args: dict[str, Any],
                   context: dict[str, Any]) -> dict[str, Any]:

@@ -1,0 +1,249 @@
+"""Conversation service: channels in, agent runtime in the middle, channels out.
+
+Responsibilities:
+- Identity per channel: WhatsApp sender number -> customer (via the tenant's directory);
+  website widget -> a signed identity token issued by the host site.
+- Sessions per (channel, user), so a conversation resumes where it stopped.
+- Step-up verification: when a decision needs it, send a one-time code by SMS and catch the
+  customer's reply before the model sees it. Codes never enter the transcript.
+- Follow-through: remember which system-of-record reference (payment, order or ticket id) belongs to
+  which conversation, and notify the customer when a webhook reports a change.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import re
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from verita_agent import AgentReply, AgentRuntime, Session
+from verita_gateway import RequestState
+
+from .otp import OtpService, VerifyResult
+
+CODE = re.compile(r"^\s*(\d{6})\s*$")
+RESEND = {"resend code", "resend", "resend_otp", "send again"}
+
+
+# ---- outbound ---------------------------------------------------------------------------
+@dataclass
+class OutMessage:
+    text: str
+    buttons: list[tuple[str, str]] = field(default_factory=list)  # (id, title)
+    citations: list[dict[str, str]] = field(default_factory=list)
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+class Outbox(Protocol):
+    def deliver(self, user_key: str, message: OutMessage, *, proactive: bool = False) -> None: ...
+
+
+class MemoryOutbox:
+    """Widget outbox: messages wait here until the widget polls for them."""
+
+    def __init__(self) -> None:
+        self._q: dict[str, list[dict[str, Any]]] = {}
+        self._lock = threading.Lock()
+
+    def deliver(self, user_key: str, message: OutMessage, *, proactive: bool = False) -> None:
+        with self._lock:
+            self._q.setdefault(user_key, []).append({"text": message.text, "buttons": message.buttons,
+                                                     "citations": message.citations, "meta": message.meta,
+                                                     "proactive": proactive, "ts": time.time()})
+
+    def drain(self, user_key: str) -> list[dict[str, Any]]:
+        with self._lock:
+            return self._q.pop(user_key, [])
+
+
+class WhatsAppOutbox:
+    def __init__(self, client: Any) -> None:  # verita_channels.whatsapp.WhatsAppClient
+        self._wa = client
+
+    def deliver(self, user_key: str, message: OutMessage, *, proactive: bool = False) -> None:
+        if proactive:
+            self._wa.send_update(user_key, message.text)  # template outside the 24h window
+        elif message.buttons:
+            self._wa.send_buttons(user_key, message.text, message.buttons[:3])
+        else:
+            self._wa.send_text(user_key, message.text)
+
+
+# ---- widget identity tokens ----------------------------------------------------------------
+def _b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def _unb64(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def issue_widget_token(tenant_id: str, customer_id: str, secret: str, ttl_seconds: int = 3600,
+                       now: float | None = None) -> str:
+    """The host site calls this server-side for its logged-in user and passes it to the widget."""
+    body = _b64(json.dumps({"t": tenant_id, "c": customer_id, "exp": int((now or time.time()) + ttl_seconds)},
+                           separators=(",", ":")).encode())
+    sig = _b64(hmac.new(secret.encode(), body.encode(), hashlib.sha256).digest())
+    return f"{body}.{sig}"
+
+
+def verify_widget_token(token: str, secret: str, now: float | None = None) -> tuple[str, str] | None:
+    try:
+        body, sig = token.split(".", 1)
+        expected = _b64(hmac.new(secret.encode(), body.encode(), hashlib.sha256).digest())
+        if not hmac.compare_digest(expected, sig):
+            return None
+        claims = json.loads(_unb64(body))
+        if int(claims["exp"]) < int(now or time.time()):
+            return None
+        return str(claims["t"]), str(claims["c"])
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+# ---- the service ----------------------------------------------------------------------------
+@dataclass
+class _Conv:
+    session: Session
+    channel: str
+    user_key: str
+    awaiting_code_for: str | None = None
+
+
+class ConversationService:
+    def __init__(self, *, tenant_id: str, runtime: AgentRuntime, otp: OtpService,
+                 phone_of: Callable[[str], str | None], outboxes: dict[str, Outbox],
+                 whatsapp_customer: Callable[[str], str | None] | None = None) -> None:
+        self.tenant_id = tenant_id
+        self.runtime = runtime
+        self.gateway = runtime.toolbox.gateway
+        self.otp = otp
+        self.phone_of = phone_of
+        self.outboxes = outboxes
+        self.whatsapp_customer = whatsapp_customer
+        self._convs: dict[tuple[str, str], _Conv] = {}
+        self._watch: dict[str, tuple[str, str]] = {}  # system-of-record reference -> (channel, user_key)
+        self._lock = threading.Lock()
+
+    # -- entry points --
+    def handle_whatsapp(self, wa_id: str, text: str) -> list[OutMessage]:
+        customer = self.whatsapp_customer(wa_id) if self.whatsapp_customer else None
+        if customer is None:
+            msgs = [OutMessage("Hi! I couldn't find an account linked to this number. Please message us from the "
+                               "number registered with your account, or log in on our website to chat.")]
+        else:
+            msgs = self.handle("whatsapp", wa_id, customer, text)
+        for m in msgs:
+            self.outboxes["whatsapp"].deliver(wa_id, m)
+        return msgs
+
+    def handle_widget(self, customer_id: str, text: str) -> list[OutMessage]:
+        msgs = self.handle("widget", customer_id, customer_id, text)
+        for m in msgs:
+            self.outboxes["widget"].deliver(customer_id, m)
+        return msgs
+
+    def handle(self, channel: str, user_key: str, customer_id: str, text: str) -> list[OutMessage]:
+        conv = self._conv(channel, user_key, customer_id)
+        if conv.awaiting_code_for:
+            if (m := CODE.match(text)) is not None:
+                return self._check_code(conv, m.group(1))  # never reaches the model or the transcript
+            if text.strip().lower() in RESEND:
+                return self._send_code(conv, conv.awaiting_code_for, resent=True)
+        elif CODE.match(text):
+            # Looks like a one-time code but nothing is waiting for one: keep it out of the model.
+            return [OutMessage("That looks like a verification code, but nothing is waiting for one right now. "
+                               "Please never share codes with anyone, including us.")]
+        reply = self.runtime.handle(conv.session, text)
+        return self._after_reply(conv, reply)
+
+    def on_reference_event(self, reference: str, message: str | None, *, alert_team: bool = False,
+                           alert_flags: list[str] | None = None,
+                           evidence: dict[str, Any] | None = None) -> bool:
+        """A webhook reported a change to something this service created (a payment, an order, a ticket)."""
+        self.gateway.record(self.tenant_id, "external_status", reference, evidence or {"reference": reference})
+        target = self._watch.get(reference)
+        if target is None:
+            return False
+        conv = self._convs.get(target)
+        if alert_team and conv is not None:
+            self.runtime.toolbox.ensure_ticket(conv.session, _events(), f"Follow-up needed on {reference}: "
+                                               f"{message or 'status changed'}", flags=alert_flags, urgency=0.7)
+        if message:
+            self.outboxes[target[0]].deliver(target[1], OutMessage(message, meta={"reference": reference}),
+                                             proactive=True)
+        return True
+
+    # -- internals --
+    def _conv(self, channel: str, user_key: str, customer_id: str) -> _Conv:
+        with self._lock:
+            key = (channel, user_key)
+            if key not in self._convs or self._convs[key].session.customer_id != customer_id:
+                self._convs[key] = _Conv(Session(tenant_id=self.tenant_id, customer_id=customer_id, channel=channel),
+                                         channel, user_key)
+            return self._convs[key]
+
+    def _after_reply(self, conv: _Conv, reply: AgentReply) -> list[OutMessage]:
+        out = [OutMessage(reply.text, citations=reply.citations,
+                          meta={"decisions": reply.decisions, "ticket": reply.ticket})]
+        self._watch_executed(conv, reply)
+        needs_code = [d for d in reply.decisions if d["state"] == RequestState.AWAITING_STEP_UP.value]
+        if needs_code:
+            out += self._send_code(conv, needs_code[-1]["request_id"])
+        return out
+
+    def _watch_executed(self, conv: _Conv, reply: AgentReply) -> None:
+        for d in reply.decisions:
+            if d["state"] == RequestState.EXECUTED.value:
+                rec = self.gateway.get(self.tenant_id, d["request_id"])
+                if rec.result and rec.result.reference:
+                    self._watch[rec.result.reference] = (conv.channel, conv.user_key)
+        if reply.ticket and reply.ticket.get("ticket_id"):
+            self._watch[str(reply.ticket["ticket_id"])] = (conv.channel, conv.user_key)
+
+    def _send_code(self, conv: _Conv, request_id: str, resent: bool = False) -> list[OutMessage]:
+        phone = self.phone_of(conv.session.customer_id)
+        if not phone:
+            return [OutMessage("I can't verify you on this channel, so I've passed this to our team.")]
+        self.otp.issue(request_id, phone)
+        conv.awaiting_code_for = request_id
+        lead = "I've sent a new code" if resent else "I've sent a 6-digit code"
+        return [OutMessage(f"{lead} by SMS to your phone ending {phone[-4:]}. Reply here with the code to continue. "
+                           "Our team will never ask you for it.", buttons=[("resend_otp", "Resend code")])]
+
+    def _check_code(self, conv: _Conv, code: str) -> list[OutMessage]:
+        rid = conv.awaiting_code_for or ""
+        result = self.otp.verify(rid, code)
+        if result == VerifyResult.OK:
+            conv.awaiting_code_for = None
+            token = self.gateway.confirm_step_up(self.tenant_id, rid, method="sms_otp")
+            reply = self.runtime.resume(conv.session, rid, token)
+            self._watch_executed(conv, reply)
+            return [OutMessage(reply.text, meta={"decisions": reply.decisions})]
+        if result == VerifyResult.WRONG:
+            return [OutMessage(f"That code didn't match. You have {self.otp.attempts_left(rid)} "
+                               f"tr{'y' if self.otp.attempts_left(rid) == 1 else 'ies'} left.",
+                               buttons=[("resend_otp", "Resend code")])]
+        if result == VerifyResult.EXPIRED:
+            return [OutMessage("That code has expired.", buttons=[("resend_otp", "Resend code")])]
+        conv.awaiting_code_for = None
+        self.gateway.reject(self.tenant_id, rid, approver="otp-service", reason="verification locked after "
+                                                                              "too many wrong codes")
+        events = _events()
+        self.runtime.toolbox.ensure_ticket(conv.session, events, "Customer could not complete verification")
+        t = events.ticket or {}
+        return [OutMessage("For your security I've stopped this request after too many attempts. "
+                           f"Our team will contact you{' (ticket ' + str(t['ticket_id']) + ')' if t else ''}.")]
+
+
+def _events() -> Any:
+    from verita_agent.toolbox import TurnEvents
+
+    return TurnEvents()

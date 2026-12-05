@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Acme Lending (demo host site)</title>
+  <style>
+    body { margin: 0; font: 15px/1.5 system-ui, sans-serif; color: #1d2733; background: #fafbfc; }
+    nav { background: #fff; border-bottom: 1px solid #e5e8ec; padding: 14px 28px; font-weight: 600; }
+    main { max-width: 760px; margin: 40px auto; padding: 0 24px; }
+    .card { background: #fff; border: 1px solid #e5e8ec; border-radius: 12px; padding: 18px 20px; margin: 14px 0; }
+    td { padding: 4px 18px 4px 0; }
+  </style>
+</head>
+<body>
+  <nav>Acme Lending · Logged in as Asha Rao</nav>
+  <main>
+    <h2>Your payments</h2>
+    <div class="card">
+      <table>
+        <tr><td>pay_A1</td><td>EMI</td><td>Rs 1,500</td><td>debited twice</td></tr>
+        <tr><td>pay_A2</td><td>EMI</td><td>Rs 1,500</td><td></td></tr>
+        <tr><td>pay_A3</td><td>Late fee</td><td>Rs 400</td><td></td></tr>
+      </table>
+    </div>
+    <p>Try: "how long does a refund take?", "please refund the late fee",
+       "I was charged twice for my EMI, refund the duplicate 1500", then the code from the SMS log.</p>
+  </main>
+  <!-- The host site issues this token server-side for its logged-in user. -->
+  <verita-chat api="" token="{{TOKEN}}" title="Acme Lending support"></verita-chat>
+  <script src="/widget.js"></script>
+</body>
+</html>

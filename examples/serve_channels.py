@@ -1,0 +1,41 @@
+"""Run the channel stack locally and try the widget in a browser.
+
+    make serve-channels        # then open http://localhost:8080/demo
+
+Development-only helpers (never in production):
+    GET  /dev/sms                         SMS messages "sent" (to read one-time codes)
+    GET  /dev/whatsapp                    WhatsApp messages "sent"
+    POST /dev/refunds/{id}/{outcome}      fire a signed Razorpay webhook (processed|failed|speed_changed)
+    GET  /dev/refunds                     refunds in the mock Razorpay
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from sandbox.stack import build_stack
+
+stack = build_stack()
+app = stack.app
+
+
+@app.get("/dev/sms")
+def dev_sms() -> list[dict[str, str]]:
+    return [{"to": p, "text": t} for p, t in stack.sms.sent]
+
+
+@app.get("/dev/whatsapp")
+def dev_whatsapp() -> list[dict[str, Any]]:
+    return stack.whatsapp.sent
+
+
+@app.get("/dev/refunds")
+def dev_refunds() -> list[dict[str, Any]]:
+    return list(stack.world.razorpay.refunds.values())
+
+
+@app.post("/dev/refunds/{refund_id}/{outcome}")
+def dev_settle(refund_id: str, outcome: str) -> dict[str, Any]:
+    body, sig = stack.world.razorpay.settle(refund_id, outcome)
+    r = stack.client.post("/webhooks/razorpay", content=body, headers={"X-Razorpay-Signature": sig})
+    return {"webhook_status": r.status_code}
