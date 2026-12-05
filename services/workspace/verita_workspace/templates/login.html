@@ -5,11 +5,14 @@
 <div class="card login">
   <h1>Verita workspace</h1>
   <p class="muted">Review requests the assistant couldn't decide alone, and change policy safely.</p>
-  <form method="post" action="{{ base }}/login">
-    <label for="key">Workspace key</label>
-    <input id="key" name="key" type="password" autocomplete="off" required autofocus>
-    <button class="primary">Sign in</button>
+  {% if has_sso %}<a class="button primary sso" href="{{ base }}/sso/start">Sign in with your company account</a>{% endif %}
+  {% if key_login %}
+  <form method="post" action="{{ base }}/login" class="{{ 'sep' if has_sso }}">
+    <label for="key">{{ 'Or use a workspace key' if has_sso else 'Workspace key' }}</label>
+    <input id="key" name="key" type="password" autocomplete="off" required {{ '' if has_sso else 'autofocus' }}>
+    <button class="{{ '' if has_sso else 'primary' }}">Sign in</button>
   </form>
-  <p class="fine">Reviewer keys open the queue. Admin keys can also change policy and use the kill switch.</p>
+  <p class="fine">Reviewers see the queue. Admins can also change policy and use the kill switch.</p>
+  {% endif %}
 </div>
 {% endblock %}

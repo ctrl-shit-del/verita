@@ -19,7 +19,9 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from verita_gateway import (
     Gateway,
+    GovernanceStore,
     InMemoryEvidenceStore,
+    InMemoryGovernanceStore,
     InMemoryNonceStore,
     InMemoryRequestStore,
     PolicyRegistry,
@@ -52,16 +54,25 @@ def build_settings() -> Settings:
     store: RequestStore
     evidence: EvidenceStore
     nonces: NonceStore
+    governance: GovernanceStore
     if dsn:
-        from verita_ledger import PostgresEvidenceStore, PostgresNonceStore, PostgresRequestStore, migrate
+        from verita_ledger import (
+            PostgresEvidenceStore,
+            PostgresGovernanceStore,
+            PostgresNonceStore,
+            PostgresRequestStore,
+            migrate,
+        )
 
         if admin := os.environ.get("VERITA_ADMIN_DSN"):
             migrate(admin)
         store, evidence, nonces = PostgresRequestStore(dsn), PostgresEvidenceStore(dsn), PostgresNonceStore(dsn)
+        governance = PostgresGovernanceStore(dsn)
     else:
         log.warning("VERITA_DSN not set: in-memory stores (dev only, nothing persists)")
         store, evidence, nonces = InMemoryRequestStore(), InMemoryEvidenceStore(), InMemoryNonceStore()
+        governance = InMemoryGovernanceStore()
 
     gateway = Gateway(registries=registries, store=store, evidence=evidence, signer=signer,
-                      verifier=TokenVerifier(signer.public_key, nonces))
+                      verifier=TokenVerifier(signer.public_key, nonces), governance=governance)
     return Settings(gateway=gateway, evidence=evidence, api_keys=keys, token_ttl_seconds=signer.ttl_seconds)

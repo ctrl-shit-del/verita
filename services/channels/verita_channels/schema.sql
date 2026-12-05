@@ -61,3 +61,31 @@ END $$;
 
 GRANT SELECT, INSERT, UPDATE, DELETE ON conversations, watch_refs, otp_challenges, widget_outbox TO verita_app;
 GRANT USAGE, SELECT ON SEQUENCE widget_outbox_id_seq TO verita_app;
+
+-- Email threads and inbound message ids (Phase 1c)
+CREATE TABLE IF NOT EXISTS email_threads (
+    tenant_id        text NOT NULL,
+    address          text NOT NULL,
+    subject          text NOT NULL DEFAULT '',
+    last_message_id  text NOT NULL DEFAULT '',
+    refs             jsonb NOT NULL DEFAULT '[]',
+    PRIMARY KEY (tenant_id, address)
+);
+CREATE TABLE IF NOT EXISTS email_seen (
+    tenant_id   text NOT NULL,
+    message_id  text NOT NULL,
+    seen_at     timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, message_id)
+);
+DO $$
+DECLARE t text;
+BEGIN
+    FOREACH t IN ARRAY ARRAY['email_threads', 'email_seen'] LOOP
+        EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
+        EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON %I', t);
+        EXECUTE format(
+            'CREATE POLICY tenant_isolation ON %I USING (tenant_id = current_setting(''verita.tenant_id'', true)) '
+            'WITH CHECK (tenant_id = current_setting(''verita.tenant_id'', true))', t);
+    END LOOP;
+END $$;
+GRANT SELECT, INSERT, UPDATE ON email_threads, email_seen TO verita_app;

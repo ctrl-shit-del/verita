@@ -81,6 +81,25 @@ class Directory:
     def records(self, customer_id: str) -> list[dict[str, Any]]:
         return [dict(p) for p in self.data[customer_id]["payments"]]
 
+    def customer_by_email(self, email: str) -> str | None:
+        e = email.strip().lower()
+        return next((cid for cid, c in self.data.items() if c["profile"]["email"].lower() == e), None)
+
+    def search(self, query: str) -> list[dict[str, Any]]:
+        """Records the workspace copilot can find: customers and their payments (team-facing, not the model)."""
+        out: list[dict[str, Any]] = []
+        for cid, c in self.data.items():
+            p = c["profile"]
+            out.append({"kind": "customer", "id": cid, "customer_id": cid, "title": p["name"],
+                        "text": f"{cid} {p['name']} {p['email']} {p['plan']} standing {p['standing']} "
+                                f"member since {p['member_since']} phone ending {str(p['phone'])[-4:]}"})
+            for pay in c["payments"]:
+                out.append({"kind": "payment", "id": pay["payment_id"], "customer_id": cid,
+                            "title": f"{pay['payment_id']} · Rs {pay['amount']:,}",
+                            "text": f"{pay['payment_id']} {p['name']} Rs {pay['amount']} {pay['status']} "
+                                    f"{pay['note']}"})
+        return out
+
     def policy_context(self, customer_id: str, action: str, args: dict[str, Any]) -> dict[str, Any]:
         c = self.data[customer_id]
         ctx: dict[str, Any] = {"profile": {"standing": c["profile"]["standing"]}, "history": {}}
@@ -173,23 +192,31 @@ def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None
     signer = TokenSigner()
     store: Any
     evidence: Any
+    governance: Any
     nonces: Any
     if pg_dsn:
-        from verita_ledger import PostgresEvidenceStore, PostgresNonceStore, PostgresRequestStore
+        from verita_ledger import (
+            PostgresEvidenceStore,
+            PostgresGovernanceStore,
+            PostgresNonceStore,
+            PostgresRequestStore,
+        )
 
         store, evidence = PostgresRequestStore(pg_dsn), PostgresEvidenceStore(pg_dsn)
-        nonces = PostgresNonceStore(pg_dsn)
+        nonces, governance = PostgresNonceStore(pg_dsn), PostgresGovernanceStore(pg_dsn)
     else:
         store, evidence, nonces = InMemoryRequestStore(), InMemoryEvidenceStore(), InMemoryNonceStore()
+        governance = None
     gateway = Gateway(
         registries={tenant: reg}, store=store, evidence=evidence, signer=signer,
         verifier=TokenVerifier(signer.public_key, nonces),
         connectors={"refund_payment": refund_connector, **dict.fromkeys(HelpdeskConnector.ACTIONS, hconn)},
         context_provider=DirectoryContextProvider(directory, skip_actions=set(HelpdeskConnector.ACTIONS)),
+        governance=governance,
     )
     toolbox = Toolbox(gateway=gateway, directory=directory, helpdesk=hconn, knowledge=HybridRetriever.build(ARTICLES),
                       allowed_actions={"refund_payment"}, connectors={"refund_payment": refund_connector})
-    runtime = AgentRuntime(provider, toolbox, company="Acme Lending", **runtime_kw)
+    runtime = AgentRuntime(provider, toolbox, company="Acme Lending", commitments=("refund", "prepay"), **runtime_kw)
     return World(runtime, gateway, evidence, desk, sandbox_payments, directory, toolbox, rz)
 
 

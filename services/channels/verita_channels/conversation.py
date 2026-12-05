@@ -106,6 +106,10 @@ def verify_widget_token(token: str, secret: str, now: float | None = None) -> tu
 
 
 # ---- the service ----------------------------------------------------------------------------
+EMAIL_UNVERIFIED = ("Thanks for your email. We couldn't confirm it really came from your address, so we can't "
+                    "look at your account over email this time. Please reply from your usual mail app, message us "
+                    "on WhatsApp from your registered number, or chat with us after logging in on our website.")
+
 REVIEW_DECLINED = ("Our team reviewed your request and couldn't approve it this time. They'll follow up with the "
                    "details, and you can reply here if you have questions.")
 
@@ -122,6 +126,7 @@ class ConversationService:
     def __init__(self, *, tenant_id: str, runtime: AgentRuntime, otp: OtpService,
                  phone_of: Callable[[str], str | None], outboxes: dict[str, Outbox],
                  whatsapp_customer: Callable[[str], str | None] | None = None,
+                 email_customer: Callable[[str], str | None] | None = None,
                  store: ConversationStore | None = None) -> None:
         self.tenant_id = tenant_id
         self.runtime = runtime
@@ -130,6 +135,7 @@ class ConversationService:
         self.phone_of = phone_of
         self.outboxes = outboxes
         self.whatsapp_customer = whatsapp_customer
+        self.email_customer = email_customer
         self.store: ConversationStore = store or InMemoryConversationStore()
 
     # -- entry points --
@@ -142,6 +148,24 @@ class ConversationService:
             msgs = self.handle("whatsapp", wa_id, customer, text)
         for m in msgs:
             self.outboxes["whatsapp"].deliver(wa_id, m)
+        return msgs
+
+    def handle_email(self, address: str, text: str, *, authenticated: bool) -> list[OutMessage]:
+        """`authenticated`: the provider reported DMARC/aligned-DKIM pass for the From address."""
+        customer = self.email_customer(address) if self.email_customer and authenticated else None
+        if not text.strip():
+            msgs = [OutMessage("Thanks for your email. It looks empty on our side; could you write your question "
+                               "in the message body?")]
+        elif customer is None and self.email_customer and self.email_customer(address) and not authenticated:
+            msgs = [OutMessage(EMAIL_UNVERIFIED)]
+        elif customer is None:
+            msgs = [OutMessage("Thanks for writing to us. We couldn't find an account for this email address. "
+                               "Please write from the address registered with your account, or chat with us after "
+                               "logging in on our website.")]
+        else:
+            msgs = self.handle("email", address, customer, text)
+        for m in msgs:
+            self.outboxes["email"].deliver(address, m)
         return msgs
 
     def handle_widget(self, customer_id: str, text: str) -> list[OutMessage]:

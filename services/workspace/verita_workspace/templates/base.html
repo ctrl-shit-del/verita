@@ -12,6 +12,7 @@
   <a class="brand" href="{{ base }}/queue">Verita <span>workspace</span></a>
   <nav>
     <a href="{{ base }}/queue" class="{{ 'on' if nav == 'queue' }}">Queue</a>
+    {% if has_copilot %}<a href="{{ base }}/copilot" class="{{ 'on' if nav == 'copilot' }}">Copilot</a>{% endif %}
     <a href="{{ base }}/policies" class="{{ 'on' if nav == 'policies' }}">Policies</a>
     {% if user.admin %}<a href="{{ base }}/controls" class="{{ 'on' if nav == 'controls' }}">Controls</a>{% endif %}
     <a href="{{ base }}/evidence" class="{{ 'on' if nav == 'evidence' }}">Evidence</a>

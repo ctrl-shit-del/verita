@@ -18,6 +18,7 @@ from .execution import (
     InvalidTransition,
     NotFound,
 )
+from .governance import GovernanceStore, InMemoryGovernanceStore, PublishedPolicy
 from .models import (
     ActionSpec,
     Clause,
@@ -48,7 +49,9 @@ __all__ = [
     "ExecutionResult",
     "Gateway",
     "GatewayError",
+    "GovernanceStore",
     "InMemoryEvidenceStore",
+    "InMemoryGovernanceStore",
     "InMemoryNonceStore",
     "InMemoryRequestStore",
     "InvalidTransition",
@@ -56,6 +59,7 @@ __all__ = [
     "Policy",
     "PolicyError",
     "PolicyRegistry",
+    "PublishedPolicy",
     "RequestRecord",
     "RequestState",
     "RiskClass",

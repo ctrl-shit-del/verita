@@ -90,12 +90,25 @@ def build_app(state: MockFreshdesk | None = None) -> FastAPI:
         return fd.tickets[tid]
 
     @app.get("/api/v2/tickets")
-    def list_tickets(email: str | None = None, authorization: str | None = Header(None)) -> Any:
+    def list_tickets(email: str | None = None, per_page: int = 30, order_type: str = "desc",
+                     authorization: str | None = Header(None)) -> Any:
         auth(authorization)
         if (f := failure()) is not None:
             return f
-        rows = list(fd.tickets.values())
-        return [t for t in rows if email is None or t["email"] == email]
+        rows = [t for t in fd.tickets.values() if email is None or t["email"] == email]
+        rows.sort(key=lambda t: t["id"], reverse=order_type == "desc")
+        return rows if email else rows[:per_page]
+
+    @app.post("/api/v2/tickets/{tid}/reply", status_code=201)
+    async def reply(tid: int, request: Request, authorization: str | None = Header(None)) -> Any:
+        auth(authorization)
+        if tid not in fd.tickets:
+            raise HTTPException(404, {"code": "access_denied"})
+        body = await request.json()
+        r = {"body": body.get("body", ""), "reply": True}
+        fd.notes.setdefault(tid, []).append(r)
+        fd.tickets[tid]["status"] = 3  # pending: waiting on the customer
+        return r
 
     @app.post("/api/v2/tickets/{tid}/notes", status_code=201)
     async def note(tid: int, request: Request, authorization: str | None = Header(None)) -> Any:

@@ -1,0 +1,29 @@
+id: core-ticket-reply
+version: "1.0"
+action:
+  name: reply_to_customer
+  risk_class: reversible
+  description: Send a reply the customer will read, written or reviewed by a team member in the workspace.
+  required_args: [ticket_id, body]
+default_tier: 3
+clauses:
+  - id: HR-0
+    when: "!(has(author.kind) && author.kind == 'human')"
+    tier: 3
+    reason: "Only a team member can send a workspace reply."
+  - id: HR-0b
+    when: "!(has(ticket.owned_by_customer) && ticket.owned_by_customer == true)"
+    tier: 3
+    reason: "The ticket does not belong to this customer."
+  - id: HR-1
+    when: "draft.unsupported_claims > 0"
+    tier: 2
+    reason: "The reply states something the records and help articles don't support; a second person checks it."
+  - id: HR-2
+    when: "draft.mentions_internal == true"
+    tier: 2
+    reason: "The reply quotes internal-only guidance; a second person checks it."
+  - id: HR-3
+    when: "true"
+    tier: 0
+    reason: "Reply by a team member, every factual sentence backed by a record or article."

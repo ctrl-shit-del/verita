@@ -113,6 +113,7 @@ class DecisionRequest(BaseModel):
     trust_signals: list[str] = Field(default_factory=list)
     channel: str = "api"
     subject: str = ""  # the customer or account the action is about
+    requested_by: str = ""  # the person or agent asking; they can never approve their own request
 
 
 class Decision(BaseModel):

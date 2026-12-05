@@ -14,7 +14,7 @@ from .base import HelpdeskAdapter, HelpdeskError, Priority, TicketBrief, TicketS
 
 
 class HelpdeskConnector:
-    ACTIONS = ("create_ticket", "add_ticket_note", "update_ticket")
+    ACTIONS = ("create_ticket", "add_ticket_note", "update_ticket", "reply_to_customer")
 
     def __init__(self, adapter: HelpdeskAdapter) -> None:
         self.adapter = adapter
@@ -30,6 +30,9 @@ class HelpdeskConnector:
             if action == "add_ticket_note":
                 private = bool(args.get("private", True))
                 self.adapter.add_note(str(args["ticket_id"]), str(args["body"]), private=private)
+                return ExecutionResult(ok=True, reference=str(args["ticket_id"]))
+            if action == "reply_to_customer":
+                self.adapter.reply(str(args["ticket_id"]), str(args["body"]))
                 return ExecutionResult(ok=True, reference=str(args["ticket_id"]))
             if action == "update_ticket":
                 t = self.adapter.update_ticket(

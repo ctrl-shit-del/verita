@@ -96,3 +96,9 @@ class HelpdeskAdapter(Protocol):
     def get_ticket(self, ticket_id: str) -> Ticket: ...
 
     def open_tickets_for(self, requester_email: str) -> list[Ticket]: ...
+
+    def reply(self, ticket_id: str, body: str) -> None:
+        """Public reply the requester receives (Freshdesk: POST /tickets/{id}/reply)."""
+
+    def recent_tickets(self, limit: int = 100) -> list[Ticket]:
+        """Newest tickets first; used by the workspace copilot's record search."""

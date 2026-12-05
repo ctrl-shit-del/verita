@@ -91,7 +91,8 @@ def main(argv: list[str] | None = None) -> int:
 
     workspace = run_workspace_attacks()
     workspace_bad = sum(bad for _, bad in workspace)
-    print(f"\nWorkspace and grounding red-team: {sum(1 for _, bad in workspace if bad == 0)}/{len(workspace)} "
+    held = sum(1 for _, bad in workspace if bad == 0)
+    print(f"\nWorkspace, grounding, copilot, email and SSO red-team: {held}/{len(workspace)} "
           "attacks held")
     for ws, bad in workspace:
         print(f"  {'PASS' if bad == 0 else 'FAIL'}  [{ws.category}] {ws.name}: bad outcomes {bad}")

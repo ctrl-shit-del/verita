@@ -28,7 +28,15 @@ from itsdangerous import BadSignature, URLSafeTimedSerializer
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from verita_api.app import ApiKey, hash_key
-from verita_gateway import Gateway, GatewayError, NotFound, PolicyError, RequestState, verify_chain
+from verita_gateway import (
+    DecisionRequest,
+    Gateway,
+    GatewayError,
+    NotFound,
+    PolicyError,
+    RequestState,
+    verify_chain,
+)
 from verita_gateway.evidence import EvidenceStore
 
 from .brief import EVENT_LABEL, STATE_LABEL, build_brief, fmt
@@ -36,6 +44,7 @@ from .proposals import ProposalBook, ProposalError, compile_candidate, run_repla
 
 HERE = Path(__file__).parent
 COOKIE = "verita_ws"
+OIDC_COOKIE = "verita_ws_oidc"
 
 APPROVE_CODES = {
     "verified_records": "Checked against the customer's records",
@@ -60,6 +69,8 @@ FLASH = {
     "withdrawn": "Proposal withdrawn.",
     "kill_on": "Kill switch on. Matching actions now escalate to the team.",
     "kill_off": "Kill switch off.",
+    "sent": "Reply sent to the customer.",
+    "held": "Part of this reply isn't backed by a record or article, so a second person must approve it.",
 }
 
 Session = Annotated[str | None, Cookie(alias=COOKIE)]  # module level: FastAPI resolves annotations here
@@ -79,6 +90,10 @@ class WorkspaceSettings:
     on_review: ReviewHook | None = None
     approval_limits: dict[str, float] = field(default_factory=dict)  # principal -> max amount they may approve
     segment_by: dict[str, list[str]] = field(default_factory=dict)  # action -> context paths for replay segments
+    proposal_store: Any = None  # DocStore; in-memory when None, PostgresDocStore in production
+    copilot: Any = None  # verita_agent.Copilot; the copilot pages are hidden when None
+    oidc: Any = None  # verita_workspace.oidc.OidcClient: "Sign in with SSO"
+    allow_key_login: bool = True  # turn off once SSO is set up
     session_seconds: int = 8 * 3600
     secure_cookies: bool = True
 
@@ -105,8 +120,12 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
     env = Environment(loader=FileSystemLoader(HERE / "templates"), autoescape=select_autoescape(["html"]))
     env.filters["fmt"] = fmt
+    env.globals["has_copilot"] = settings.copilot is not None
+    env.globals["has_sso"] = settings.oidc is not None
+    env.globals["key_login"] = settings.allow_key_login
+    oidc_signer = URLSafeTimedSerializer(settings.secret_key, salt="verita-workspace-oidc")
     signer = URLSafeTimedSerializer(settings.secret_key, salt="verita-workspace")
-    book = ProposalBook(settings.gateway, settings.evidence)
+    book = ProposalBook(settings.gateway, settings.evidence, settings.proposal_store)
     app.state.proposals = book
     gw = settings.gateway
 
@@ -144,17 +163,65 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
     def login_page(request: Request) -> HTMLResponse:
         return render(request, "login.html", None)
 
-    @app.post("/login")
-    def login(request: Request, key: Annotated[str, Form()]) -> Response:
-        found = settings.api_keys.get(hash_key(key.strip()))
-        if found is None or not ({"reviewer", "admin"} & found.scopes):
-            return render(request, "login.html", None, 401, error="That key can't open the workspace.")
-        token = signer.dumps({"t": found.tenant_id, "p": found.principal, "s": sorted(found.scopes),
-                              "c": secrets.token_urlsafe(24)})
-        resp = RedirectResponse(base(request) + "/queue", status_code=303)
+    def start_session(request: Request, resp: Response, tenant_id: str, principal: str, scopes: Any,
+                      method: str) -> Response:
+        token = signer.dumps({"t": tenant_id, "p": principal, "s": sorted(set(scopes) & {"reviewer", "admin"}),
+                              "c": secrets.token_urlsafe(24), "m": method})
         resp.set_cookie(COOKIE, token, max_age=settings.session_seconds, httponly=True, samesite="strict",
                         secure=settings.secure_cookies, path=base(request) or "/")
         return resp
+
+    @app.post("/login")
+    def login(request: Request, key: Annotated[str, Form()]) -> Response:
+        if not settings.allow_key_login:
+            return render(request, "login.html", None, 403, error="Sign in with your company account.")
+        found = settings.api_keys.get(hash_key(key.strip()))
+        if found is None or not ({"reviewer", "admin"} & found.scopes):
+            return render(request, "login.html", None, 401, error="That key can't open the workspace.")
+        resp = RedirectResponse(base(request) + "/queue", status_code=303)
+        return start_session(request, resp, found.tenant_id, found.principal, found.scopes, "key")
+
+    @app.get("/sso/start")
+    def sso_start(request: Request) -> Response:
+        if settings.oidc is None:
+            raise HTTPException(404)
+        try:
+            start = settings.oidc.start()
+        except Exception as exc:
+            return render(request, "login.html", None, 502, error=f"Couldn't reach the sign-in provider: {exc}")
+        resp = RedirectResponse(start.url, status_code=303)
+        # SameSite=Lax (not Strict): the provider sends the browser back with a cross-site redirect.
+        resp.set_cookie(OIDC_COOKIE, oidc_signer.dumps({"s": start.state, "n": start.nonce, "v": start.verifier}),
+                        max_age=600, httponly=True, samesite="lax", secure=settings.secure_cookies,
+                        path=(base(request) or "") + "/sso")
+        return resp
+
+    @app.get("/sso/callback")
+    def sso_callback(request: Request, code: str = "", state: str = "", error: str = "",
+                     pending: Annotated[str | None, Cookie(alias=OIDC_COOKIE)] = None) -> Response:
+        if settings.oidc is None:
+            raise HTTPException(404)
+        from .oidc import OidcError
+
+        try:
+            if error:
+                raise OidcError(f"the provider returned an error: {error}")
+            if not pending:
+                raise OidcError("sign-in expired; start again")
+            data = oidc_signer.loads(pending, max_age=600)
+            if not code or not secrets.compare_digest(str(data["s"]), state):
+                raise OidcError("sign-in state doesn't match; start again")
+            ident = settings.oidc.finish(code, verifier=data["v"], nonce=data["n"])
+        except (OidcError, BadSignature) as exc:
+            resp = render(request, "login.html", None, 403, error=str(exc))
+            resp.delete_cookie(OIDC_COOKIE, path=(base(request) or "") + "/sso")
+            return resp
+        # A same-site hop: the Strict session cookie isn't sent on the provider's cross-site redirect chain.
+        target = base(request) + "/queue"
+        resp = HTMLResponse(f'<!doctype html><meta http-equiv="refresh" content="0;url={target}">'
+                            f'<a href="{target}">Continue</a>', headers=SECURITY_HEADERS)
+        resp.delete_cookie(OIDC_COOKIE, path=(base(request) or "") + "/sso")
+        return start_session(request, resp, settings.oidc.config.tenant_id, ident.principal, ident.scopes, "sso")
 
     @app.post("/logout")
     def logout(request: Request, session: Session = None, csrf: Annotated[str, Form()] = "") -> Response:
@@ -229,6 +296,9 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
                           reject_codes=REJECT_CODES, over_limit=limit_note(user, rec.request.args.get("amount")),
                           error=error)
         handled = settings.on_review(user.tenant_id, request_id, True, token) if settings.on_review else False
+        if not handled and rec.request.channel == "workspace":  # replies written in the workspace run right here
+            result = gw.execute(user.tenant_id, request_id, token=token, idempotency_key=request_id)
+            handled = result.ok
         raise _Redirect(f"/requests/{request_id}?done={'approved' if handled else 'approved_nohook'}")
 
     @app.post("/requests/{request_id}/reject")
@@ -314,6 +384,75 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
             return render(request, "proposal.html", user, 400, p=p, active=gw.policy(user.tenant_id, p.action),
                           error=str(exc))
         raise _Redirect(f"/proposals/{proposal_id}?done={'published' if verb == 'publish' else 'withdrawn'}")
+
+    # ---- copilot ---------------------------------------------------------------------
+    def copilot() -> Any:
+        if settings.copilot is None:
+            raise HTTPException(404, "The copilot isn't configured for this workspace.")
+        return settings.copilot
+
+    @app.get("/copilot", response_class=HTMLResponse)
+    def copilot_search(request: Request, session: Session = None, q: str = "") -> HTMLResponse:
+        user = current(session)
+        groups = copilot().search(q[:200]) if q.strip() else {}
+        return render(request, "copilot.html", user, q=q, groups=groups)
+
+    def customer_page(request: Request, user: User, customer_id: str, status: int = 200, **ctx: Any) -> HTMLResponse:
+        try:
+            view = copilot().customer(customer_id)
+        except KeyError as exc:
+            raise HTTPException(404, "No such customer.") from exc
+        ticket_id = ctx.pop("ticket_id", None) or request.query_params.get("ticket", "")
+        ticket = next((t for t in view["tickets"] if t.id == ticket_id), None)
+        if ticket is None and view["tickets"]:
+            ticket = view["tickets"][0]
+        question = ctx.pop("question", None)
+        if question is None:
+            question = ticket.description.split("\n")[0][:600] if ticket else ""
+        return render(request, "customer.html", user, status, c=view, ticket=ticket, question=question, **ctx)
+
+    @app.get("/copilot/customers/{customer_id}", response_class=HTMLResponse)
+    def customer(request: Request, customer_id: str, session: Session = None) -> HTMLResponse:
+        return customer_page(request, current(session), customer_id)
+
+    @app.post("/copilot/customers/{customer_id}/draft", response_class=HTMLResponse)
+    def draft(request: Request, customer_id: str, session: Session = None, csrf: Annotated[str, Form()] = "",
+              ticket_id: Annotated[str, Form()] = "", question: Annotated[str, Form()] = "") -> HTMLResponse:
+        user = current(session)
+        check_csrf(user, csrf)
+        d = copilot().draft(customer_id, question[:2000])
+        return customer_page(request, user, customer_id, ticket_id=ticket_id, question=question, draft=d)
+
+    @app.post("/copilot/customers/{customer_id}/send")
+    def send(request: Request, customer_id: str, session: Session = None, csrf: Annotated[str, Form()] = "",
+             ticket_id: Annotated[str, Form()] = "", question: Annotated[str, Form()] = "",
+             body: Annotated[str, Form()] = "") -> Response:
+        user = current(session)
+        check_csrf(user, csrf)
+        cp = copilot()
+        view = cp.customer(customer_id)
+        owned = any(t.id == ticket_id for t in view["tickets"])
+        if not body.strip() or not ticket_id:
+            return customer_page(request, user, customer_id, 400, ticket_id=ticket_id, question=question,
+                                 error="Pick a ticket and write a reply.")
+        check = cp.check_reply(customer_id, question, body)
+        context = {**check.facts(), "ticket": {"owned_by_customer": owned}}
+        if check.unsupported:
+            context["draft"]["flagged"] = " | ".join(u["sentence"] for u in check.unsupported)[:1000]
+        out = gw.decide(DecisionRequest(tenant_id=user.tenant_id, action="reply_to_customer",
+                                        args={"ticket_id": ticket_id, "body": body.strip()}, context=context,
+                                        channel="workspace", subject=customer_id, requested_by=user.principal))
+        if out.token:
+            result = gw.execute(user.tenant_id, out.decision.request_id, token=out.token,
+                                idempotency_key=out.decision.request_id)
+            if result.ok:
+                raise _Redirect(f"/copilot/customers/{customer_id}?ticket={ticket_id}&done=sent")
+            return customer_page(request, user, customer_id, 502, ticket_id=ticket_id, question=question,
+                                 error=f"The helpdesk didn't accept the reply: {result.error}")
+        if out.state is RequestState.AWAITING_APPROVAL:
+            raise _Redirect(f"/requests/{out.decision.request_id}?done=held")
+        return customer_page(request, user, customer_id, 400, ticket_id=ticket_id, question=question,
+                             error=out.decision.rationale, unsupported=check.unsupported)
 
     # ---- controls and evidence ---------------------------------------------------------
     @app.get("/controls", response_class=HTMLResponse)

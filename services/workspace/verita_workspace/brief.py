@@ -85,6 +85,7 @@ class CaseBrief:
     warnings: list[str]
     policy: str
     approver: str | None
+    requested_by: str
     approval_reason: str | None
     result: str | None
     timeline: list[TimelineItem] = field(default_factory=list)
@@ -190,6 +191,7 @@ def build_brief(rec: RequestRecord, policy: CompiledPolicy | None, records: list
         clause_id=d.matched_clause, clause_when=clause.when if clause else None,
         clause_reason=clause.reason if clause else None, rationale=d.rationale, raised_by=raised,
         warnings=warnings, policy=f"{d.policy_id}@{d.policy_version}", approver=rec.approver,
+        requested_by=req.requested_by,
         approval_reason=rec.approval_reason, result=result,
         timeline=timeline(records, payloads, req.request_id, refs),
         related=[{"request_id": r.request.request_id, "action": r.request.action,

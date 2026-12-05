@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from .evidence import EvidenceStore
+from .governance import GovernanceStore, InMemoryGovernanceStore, PublishedPolicy
 from .models import (
     Decision,
     DecisionRequest,
@@ -31,7 +32,7 @@ from .models import (
     args_hash,
     utcnow,
 )
-from .policy import CompiledPolicy, PolicyRegistry
+from .policy import CompiledPolicy, PolicyRegistry, load_policy_text
 from .tiers import combine
 from .tokens import TokenError, TokenSigner, TokenVerifier
 
@@ -153,35 +154,71 @@ class Gateway:
         verifier: TokenVerifier,
         connectors: dict[str, Connector] | None = None,
         context_provider: ContextProvider | None = None,
+        governance: GovernanceStore | None = None,
     ) -> None:
-        self._registries = registries
+        self._base = registries  # policies loaded from files at startup
+        self._governance = governance or InMemoryGovernanceStore()
+        self._overlay: dict[str, tuple[int, PolicyRegistry]] = {}  # tenant -> (epoch, merged registry)
+        self._overlay_lock = threading.Lock()
         self._store = store
         self._evidence = evidence
         self._signer = signer
         self._verifier = verifier
         self._connectors = connectors or {}
         self._context = context_provider
-        self._killed: set[tuple[str, str]] = set()  # (tenant, action or "*")
 
     # ---- kill switch -------------------------------------------------------------
     def kill(self, tenant_id: str, action: str = "*", *, by: str, reason: str) -> None:
-        self._killed.add((tenant_id, action))
+        self._governance.set_killed(tenant_id, action, True, by)
         self._evidence.append(tenant_id, "kill_switch_on", "-", {"action": action, "by": by, "reason": reason})
 
     def revive(self, tenant_id: str, action: str = "*", *, by: str, reason: str) -> None:
-        self._killed.discard((tenant_id, action))
+        self._governance.set_killed(tenant_id, action, False, by)
         self._evidence.append(tenant_id, "kill_switch_off", "-", {"action": action, "by": by, "reason": reason})
 
     def killed(self, tenant_id: str) -> set[str]:
-        return {a for t, a in self._killed if t == tenant_id}
+        return set(self._governance.state(tenant_id).killed)
 
     def _is_killed(self, tenant_id: str, action: str) -> bool:
-        return (tenant_id, "*") in self._killed or (tenant_id, action) in self._killed
+        try:
+            killed = self._governance.state(tenant_id).killed
+        except Exception:
+            return True
+        return "*" in killed or action in killed
+
+    def _registry(self, tenant_id: str) -> PolicyRegistry | None:
+        """File policies with published versions layered on top; reloads when another node publishes."""
+        epoch = self._governance.state(tenant_id).epoch
+        if epoch == 0:
+            return self._base.get(tenant_id)
+        with self._overlay_lock:
+            cached = self._overlay.get(tenant_id)
+            if cached and cached[0] == epoch:
+                return cached[1]
+            merged = PolicyRegistry()
+            base = self._base.get(tenant_id)
+            if base:
+                for spec in base.actions():
+                    if (p := base.get(spec.name)) is not None:
+                        merged.add(p)
+            for pub in self._governance.published(tenant_id):
+                compiled = load_policy_text(pub.source, f"published {pub.action}@{pub.version}")
+                if compiled.policy.content_hash != pub.content_hash:
+                    raise GatewayError(f"stored policy {pub.action}@{pub.version} does not match its hash")
+                merged.add(compiled)
+            self._overlay[tenant_id] = (epoch, merged)
+            return merged
+
+    def _compiled(self, tenant_id: str, action: str) -> CompiledPolicy | None:
+        registry = self._registry(tenant_id)
+        return registry.get(action) if registry else None
 
     # ---- decide ------------------------------------------------------------------
     def decide(self, req: DecisionRequest) -> DecisionOutcome:
-        registry = self._registries.get(req.tenant_id)
-        compiled = registry.get(req.action) if registry else None
+        try:
+            compiled = self._compiled(req.tenant_id, req.action)
+        except Exception:
+            compiled = None
         ahash = args_hash(req.args)
 
         if compiled is None:
@@ -254,6 +291,9 @@ class Gateway:
     def approve(self, tenant_id: str, request_id: str, *, approver: str, reason: str) -> str:
         if not approver or not reason.strip():
             raise GatewayError("approval needs a named approver and a reason")
+        current = self._store.get(tenant_id, request_id)
+        if current.request.requested_by and current.request.requested_by == approver:
+            raise GatewayError("you made this request, so someone else has to approve it")
         rec = self._store.transition(tenant_id, request_id, {RequestState.AWAITING_APPROVAL},
                                      RequestState.AUTHORIZED, approver=approver, approval_reason=reason)
         self._evidence.append(tenant_id, "approved", request_id, {"approver": approver, "reason": reason})
@@ -341,8 +381,10 @@ class Gateway:
         return self._finish(rec, state, key, result, "execution")
 
     def recheck(self, req: DecisionRequest, fresh_context: dict[str, Any]) -> Tier:
-        registry = self._registries.get(req.tenant_id)
-        compiled = registry.get(req.action) if registry else None
+        try:
+            compiled = self._compiled(req.tenant_id, req.action)
+        except Exception:
+            return Tier.ESCALATE
         if compiled is None:
             return Tier.ESCALATE
         result = compiled.evaluate(req.args, fresh_context)
@@ -364,11 +406,10 @@ class Gateway:
 
     # ---- policies ------------------------------------------------------------------
     def policy(self, tenant_id: str, action: str) -> CompiledPolicy | None:
-        registry = self._registries.get(tenant_id)
-        return registry.get(action) if registry else None
+        return self._compiled(tenant_id, action)
 
     def policies(self, tenant_id: str) -> list[CompiledPolicy]:
-        registry = self._registries.get(tenant_id)
+        registry = self._registry(tenant_id)
         return [p for a in registry.actions() if (p := registry.get(a.name))] if registry else []
 
     def publish_policy(self, tenant_id: str, candidate: CompiledPolicy, *, proposer: str, approver: str,
@@ -386,8 +427,12 @@ class Gateway:
             raise GatewayError("candidate is identical to the active policy")
         if current and current.policy.version == candidate.policy.version:
             raise GatewayError(f"bump the version: {current.policy.version} is already active")
-        self._registries.setdefault(tenant_id, PolicyRegistry()).add(candidate)
         p = candidate.policy
+        source = candidate.source or ""
+        if not source.strip():
+            raise GatewayError("publishing needs the policy text so every instance can load it")
+        self._governance.publish(tenant_id, PublishedPolicy(p.action.name, p.version, p.content_hash, source,
+                                                            approver))
         self._evidence.append(tenant_id, "policy_published", "-", {
             "policy_id": p.id, "version": p.version, "hash": p.content_hash, "action": p.action.name,
             "previous_version": current.policy.version if current else None,

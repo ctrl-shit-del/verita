@@ -8,11 +8,12 @@ enforces the same rule again, so the workspace is not the only line of defence.
 from __future__ import annotations
 
 import hashlib
+import secrets
 import threading
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Protocol
 
 from verita_gateway import Gateway, PolicyError, load_policy_text
 from verita_gateway.evidence import EvidenceStore
@@ -67,6 +68,42 @@ class Proposal:
     decided_reason: str | None = None
 
 
+def proposal_to_dict(p: Proposal) -> dict[str, Any]:
+    d = asdict(p)
+    d["created_at"] = p.created_at.isoformat()
+    return d
+
+
+def proposal_from_dict(d: dict[str, Any]) -> Proposal:
+    d = dict(d)
+    d["replay"] = ReplayView(**d["replay"])
+    d["created_at"] = datetime.fromisoformat(d["created_at"])
+    return Proposal(**d)
+
+
+class DocStore(Protocol):
+    def put(self, tenant_id: str, doc_id: str, status: str, doc: dict[str, Any]) -> None: ...
+
+    def get(self, tenant_id: str, doc_id: str) -> dict[str, Any] | None: ...
+
+    def for_tenant(self, tenant_id: str) -> list[dict[str, Any]]: ...
+
+
+class InMemoryDocStore:
+    def __init__(self) -> None:
+        self._docs: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def put(self, tenant_id: str, doc_id: str, status: str, doc: dict[str, Any]) -> None:
+        self._docs[(tenant_id, doc_id)] = doc
+
+    def get(self, tenant_id: str, doc_id: str) -> dict[str, Any] | None:
+        return self._docs.get((tenant_id, doc_id))
+
+    def for_tenant(self, tenant_id: str) -> list[dict[str, Any]]:
+        return sorted((d for (t, _), d in self._docs.items() if t == tenant_id), key=lambda d: d["created_at"],
+                      reverse=True)
+
+
 def _hash(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
@@ -86,20 +123,22 @@ def run_replay(gateway: Gateway, evidence: EvidenceStore, tenant_id: str, candid
 
 
 class ProposalBook:
-    def __init__(self, gateway: Gateway, evidence: EvidenceStore) -> None:
+    def __init__(self, gateway: Gateway, evidence: EvidenceStore, store: DocStore | None = None) -> None:
         self.gateway, self.evidence = gateway, evidence
-        self._items: dict[str, Proposal] = {}
+        self.store = store or InMemoryDocStore()
         self._lock = threading.Lock()
 
     def for_tenant(self, tenant_id: str) -> list[Proposal]:
-        return sorted((p for p in self._items.values() if p.tenant_id == tenant_id),
-                      key=lambda p: p.created_at, reverse=True)
+        return [proposal_from_dict(d) for d in self.store.for_tenant(tenant_id)]
 
     def get(self, tenant_id: str, proposal_id: str) -> Proposal:
-        p = self._items.get(proposal_id)
-        if p is None or p.tenant_id != tenant_id:
+        d = self.store.get(tenant_id, proposal_id)
+        if d is None or d.get("tenant_id") != tenant_id:
             raise ProposalError("no such proposal")
-        return p
+        return proposal_from_dict(d)
+
+    def _save(self, p: Proposal) -> None:
+        self.store.put(p.tenant_id, p.id, p.status, proposal_to_dict(p))
 
     def propose(self, tenant_id: str, action: str, text: str, *, proposer: str, note: str,
                 segment_by: list[str] | None = None) -> Proposal:
@@ -111,11 +150,10 @@ class ProposalBook:
             raise ProposalError(f"bump the version: {current.policy.version} is already active")
         view = run_replay(self.gateway, self.evidence, tenant_id, candidate, segment_by)
         h = _hash(text)
-        pid = f"pp_{h[:10]}_{len(self._items) + 1}"
+        pid = f"pp_{h[:10]}_{secrets.token_hex(3)}"
         proposal = Proposal(pid, tenant_id, action, candidate.policy.version,
                             current.policy.version if current else None, text, h, proposer, note, view)
-        with self._lock:
-            self._items[pid] = proposal
+        self._save(proposal)
         self.evidence.append(tenant_id, "policy_proposed", "-", {
             "proposal_id": pid, "action": action, "version": candidate.policy.version, "text_hash": h,
             "proposer": proposer, "note": note, "replay": view.summary,
@@ -138,6 +176,7 @@ class ProposalBook:
             self.gateway.publish_policy(tenant_id, candidate, proposer=p.proposer, approver=approver,
                                         reason=reason, replay_summary=p.replay.summary)
             p.status, p.decided_by, p.decided_reason = "published", approver, reason
+            self._save(p)
             return p
 
     def withdraw(self, tenant_id: str, proposal_id: str, *, by: str, reason: str) -> Proposal:
@@ -146,6 +185,7 @@ class ProposalBook:
             if p.status != "open":
                 raise ProposalError(f"proposal is already {p.status}")
             p.status, p.decided_by, p.decided_reason = "withdrawn", by, reason
+            self._save(p)
         self.evidence.append(tenant_id, "policy_withdrawn", "-", {"proposal_id": proposal_id, "by": by,
                                                                    "reason": reason})
         return p

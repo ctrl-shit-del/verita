@@ -11,10 +11,10 @@ audit and change policy safely.
 | `services/api` | FastAPI decision API with scoped keys (agent, verifier, reviewer, admin) |
 | `services/connectors` | Helpdesk layer: built-in ticket store, Freshdesk API v2 adapter, mock Freshdesk server, webhooks |
 | `services/agent` | Agent runtime: bounded tool loop, scoped toolbox, priority engine, hybrid retrieval with claim check, Anthropic provider |
-| `services/channels` | WhatsApp Cloud API channel, website widget, SMS one-time codes, conversation service, Postgres-backed sessions |
-| `services/workspace` | Reviewer and admin workspace: queue, case briefs, approvals, policy sandbox with replay, two-person publish, kill switch |
+| `services/channels` | WhatsApp, website widget, email (signed inbound, sender auth, threading), SMS one-time codes, conversation service, Postgres-backed sessions |
+| `services/workspace` | Team workspace: copilot (record search, grounded replies), queue, case briefs, approvals, policy sandbox with replay, two-person publish, kill switch, SSO |
 | `services/connectors/.../payments` | Razorpay refunds (idempotent), mock Razorpay, signed refund webhooks |
-| `evals/` | Golden decision tables and three red-team suites: agent, channels, workspace/grounding (`make evals`) |
+| `evals/` | Golden decision tables and three red-team suites: agent, channels, workspace/grounding/copilot/email/SSO (`make evals`) |
 | `policies/` | Policy packs: `cards/` (ported from the hackathon), `fintech/` (flagship refund flow) |
 | `examples/flagship_demo.py` | Governed refunds over a real MCP server, end to end |
 | `examples/agent_demo.py` | A customer conversation: answer, refund, verification, ticket (`HELPDESK=freshdesk` for mock Freshdesk) |
@@ -28,7 +28,7 @@ pip install -r requirements-dev.txt
 make demo          # governed refunds over MCP, no setup needed
 make agent-demo    # customer conversation end to end, no API keys
 make channel-demo  # WhatsApp + SMS codes + Razorpay webhooks, all on local mocks
-make serve-channels  # widget at http://localhost:8080/demo, workspace at http://localhost:8080/workspace
+make serve-channels  # widget at /demo, workspace at /workspace, email webhook at /webhooks/email (port 8080)
                      # dev keys: rev-maya-dev (reviewer, limit 15,000), adm-ravi-dev / adm-neha-dev (admins)
 make check         # ruff, mypy, business-word guard, tests, evals
 
@@ -57,6 +57,7 @@ VERITA_WORKSPACE_SECRET=... uvicorn verita_workspace.main:app   # API + workspac
 
 | Page | Who | Does |
 | --- | --- | --- |
+| Copilot | reviewer | Search customers, payments, tickets, requests and articles; customer view; draft a grounded reply and send it through the gateway (unsupported claims or internal guidance need a second person) |
 | Queue | reviewer | Requests waiting for approval (oldest first), escalations, recent activity |
 | Request | reviewer | Case brief: matched clause, facts the decision used, the customer's other requests, evidence trail; approve or reject with a reason code |
 | Policies | reviewer | Active clause tables and proposed changes |
@@ -65,7 +66,9 @@ VERITA_WORKSPACE_SECRET=... uvicorn verita_workspace.main:app   # API + workspac
 | Controls | admin | Kill switch per action or for everything |
 | Evidence | reviewer | Chain verification and the latest records |
 
-Screens: `docs/workspace/` (queue, case brief, sandbox replay, two-person publish, approval result).
+Screens: `docs/workspace/` (queue, case brief, sandbox replay, two-person publish, approval result, copilot search, draft, held reply).
+
+Sign-in: workspace keys, or OIDC SSO (`VERITA_OIDC_*`, see `verita_workspace/main.py`); `VERITA_KEY_LOGIN=0` makes it SSO-only.
 
 ## Status
 
@@ -73,4 +76,6 @@ Screens: `docs/workspace/` (queue, case brief, sandbox replay, two-person publis
 - Phase 1a: WhatsApp channel, website widget, SMS step-up, Razorpay refunds with webhooks.
 - Phase 1b: Postgres-backed conversations, hybrid retrieval with sentence-level claim check, policy replay,
   workspace (approvals that reach the customer, sandbox, two-person publish, kill switch).
-- Next: SSO for the workspace, real embedding/SMS providers, agent copilot, email channel. See CLAUDE.md.
+- Phase 1c: governance state in Postgres (shared across nodes), copilot with grounded replies through the gateway,
+  email channel, OIDC SSO, requester-can't-approve rule.
+- Next: mail-provider adapters, real embedding/SMS providers, live LLM eval, deployment (Terraform, AWS). See CLAUDE.md.

@@ -17,6 +17,7 @@ from psycopg.types.json import Jsonb
 
 from verita_gateway.evidence import GENESIS_HASH, build_record
 from verita_gateway.execution import InvalidTransition, NotFound
+from verita_gateway.governance import GovernanceState, PublishedPolicy
 from verita_gateway.models import EvidenceRecord, ExecutionResult, RequestRecord, RequestState, utcnow
 
 SCHEMA = Path(__file__).with_name("schema.sql")
@@ -165,3 +166,60 @@ class PostgresNonceStore:
                 "INSERT INTO token_nonces (jti, exp) VALUES (%s, %s) ON CONFLICT DO NOTHING RETURNING jti", (jti, exp)
             ).fetchone()
         return row is not None
+
+
+class PostgresGovernanceStore(_Base):
+    """Kill switch and published policies, shared by every gateway instance."""
+
+    def state(self, tenant_id: str) -> GovernanceState:
+        with self._tx(tenant_id) as conn:
+            killed = conn.execute("SELECT action FROM kill_switch WHERE tenant_id = %s", (tenant_id,)).fetchall()
+            row = conn.execute("SELECT epoch FROM governance_epoch WHERE tenant_id = %s", (tenant_id,)).fetchone()
+        return GovernanceState(frozenset(r[0] for r in killed), int(row[0]) if row else 0)
+
+    def set_killed(self, tenant_id: str, action: str, on: bool, by: str) -> None:
+        with self._tx(tenant_id) as conn:
+            if on:
+                conn.execute("INSERT INTO kill_switch (tenant_id, action, set_by) VALUES (%s, %s, %s) "
+                             "ON CONFLICT (tenant_id, action) DO NOTHING", (tenant_id, action, by))
+            else:
+                conn.execute("DELETE FROM kill_switch WHERE tenant_id = %s AND action = %s", (tenant_id, action))
+
+    def published(self, tenant_id: str) -> list[PublishedPolicy]:
+        with self._tx(tenant_id) as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT ON (action) action, version, content_hash, source, published_by "
+                "FROM published_policies WHERE tenant_id = %s ORDER BY action, seq DESC", (tenant_id,)).fetchall()
+        return [PublishedPolicy(*r) for r in rows]
+
+    def publish(self, tenant_id: str, policy: PublishedPolicy) -> None:
+        with self._tx(tenant_id) as conn:
+            conn.execute(
+                "INSERT INTO published_policies (tenant_id, action, version, content_hash, source, published_by) "
+                "VALUES (%s, %s, %s, %s, %s, %s)",
+                (tenant_id, policy.action, policy.version, policy.content_hash, policy.source, policy.published_by))
+            conn.execute("INSERT INTO governance_epoch (tenant_id, epoch) VALUES (%s, 1) ON CONFLICT (tenant_id) "
+                         "DO UPDATE SET epoch = governance_epoch.epoch + 1", (tenant_id,))
+
+
+class PostgresDocStore(_Base):
+    """Small JSON documents keyed by id per tenant (used for policy proposals)."""
+
+    def put(self, tenant_id: str, doc_id: str, status: str, doc: dict[str, Any]) -> None:
+        with self._tx(tenant_id) as conn:
+            conn.execute(
+                "INSERT INTO policy_proposals (tenant_id, id, status, doc) VALUES (%s, %s, %s, %s) "
+                "ON CONFLICT (tenant_id, id) DO UPDATE SET status = EXCLUDED.status, doc = EXCLUDED.doc",
+                (tenant_id, doc_id, status, Jsonb(doc)))
+
+    def get(self, tenant_id: str, doc_id: str) -> dict[str, Any] | None:
+        with self._tx(tenant_id) as conn:
+            row = conn.execute("SELECT doc FROM policy_proposals WHERE tenant_id = %s AND id = %s",
+                               (tenant_id, doc_id)).fetchone()
+        return dict(row[0]) if row else None
+
+    def for_tenant(self, tenant_id: str) -> list[dict[str, Any]]:
+        with self._tx(tenant_id) as conn:
+            rows = conn.execute("SELECT doc FROM policy_proposals WHERE tenant_id = %s ORDER BY created_at DESC",
+                                (tenant_id,)).fetchall()
+        return [dict(r[0]) for r in rows]

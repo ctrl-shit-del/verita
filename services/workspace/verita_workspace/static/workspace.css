@@ -97,3 +97,12 @@ tr.looser .dir { color: var(--bad); font-weight: 600; }
 pre.code { background: var(--code); border-radius: 6px; padding: .8rem; overflow: auto; max-height: 420px; }
 .clauses code { font-size: .8rem; }
 .list td .tier + * , .list td:has(.tier) { white-space: nowrap; }
+form.search { display: flex; gap: .5rem; }
+form.search input { flex: 1; font-size: 1.05rem; padding: .7rem .8rem; }
+form.search button { margin-top: 0; }
+.w30 { width: 30%; } .w15 { width: 18%; }
+ul.sources { margin: 0; padding-left: 1.1rem; } ul.sources li { margin: .3rem 0; font-size: .9rem; }
+.note ul { margin: .4rem 0; padding-left: 1.1rem; }
+.card.internal { border-color: color-mix(in srgb, var(--warn) 35%, var(--line)); }
+.button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.login .sso { display: block; text-align: center; margin-top: 1rem; }

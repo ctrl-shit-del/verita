@@ -99,6 +99,16 @@ class FreshdeskAdapter:
         tickets = [self._ticket(r) for r in rows]
         return [t for t in tickets if t.status in OPEN_STATUSES]
 
+    def reply(self, ticket_id: str, body: str) -> None:
+        self._request("POST", f"/api/v2/tickets/{ticket_id}/reply", json={"body": body.replace("\n", "<br>")},
+                      expect=201)
+
+    def recent_tickets(self, limit: int = 100) -> list[Ticket]:
+        rows = self._request("GET", "/api/v2/tickets", expect=200, params={
+            "per_page": max(1, min(limit, 100)), "order_by": "created_at", "order_type": "desc",
+            "include": "description"})
+        return [self._ticket(r) for r in rows][:limit]
+
     # ---- internals -----------------------------------------------------------------
     def _find_by_tag(self, email: str, tag: str) -> Ticket | None:
         rows = self._request("GET", "/api/v2/tickets", params={"email": email}, expect=200)

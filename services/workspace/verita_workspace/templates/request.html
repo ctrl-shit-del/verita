@@ -7,7 +7,7 @@
   <h1>{{ b.action }}{% if b.amount %} <span class="amount">{{ b.amount }}</span>{% endif %}</h1>
   <span class="state s-{{ b.state }}">{{ b.state_label }}</span>
 </div>
-<p class="muted">{{ b.action_description }} · customer <strong>{{ b.customer }}</strong> via {{ b.channel }} · {{ b.age }}</p>
+<p class="muted">{{ b.action_description }}{% if b.requested_by %} · by <strong>{{ b.requested_by }}</strong>{% endif %} · customer <strong>{{ b.customer }}</strong> via {{ b.channel }} · {{ b.age }}</p>
 
 <div class="grid">
   <div>
@@ -47,7 +47,8 @@
     <div class="card decide">
       <h2>Decide</h2>
       {% if over_limit %}<p class="note warn">{{ over_limit }}</p>{% endif %}
-      {% if b.needs_approval and not over_limit %}
+      {% if b.needs_approval and b.requested_by == user.principal %}<p class="note warn">You wrote this, so someone else has to approve it. You can still withdraw it below.</p>{% endif %}
+      {% if b.needs_approval and not over_limit and b.requested_by != user.principal %}
       <form method="post" action="{{ base }}/requests/{{ b.request_id }}/approve">
         <input type="hidden" name="csrf" value="{{ user.csrf }}">
         <label for="acode">Approve because</label>

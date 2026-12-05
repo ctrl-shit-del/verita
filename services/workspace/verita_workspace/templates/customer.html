@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% set nav = 'copilot' %}
+{% block title %}{{ c.profile.name }}{% endblock %}
+{% block body %}
+<p class="crumb"><a href="{{ base }}/copilot">Copilot</a> / {{ c.id }}</p>
+<div class="head"><h1>{{ c.profile.name }}</h1><span class="pill">{{ c.profile.plan }} · {{ c.profile.standing }} standing</span></div>
+<p class="muted">{{ c.profile.email }} · customer since {{ c.profile.member_since }} · {{ c.id }}</p>
+<div class="grid">
+  <div>
+    <div class="card">
+      <h2>Reply to the customer</h2>
+      {% if c.tickets %}
+      <form method="post" action="{{ base }}/copilot/customers/{{ c.id }}/draft">
+        <input type="hidden" name="csrf" value="{{ user.csrf }}">
+        <label for="ticket_id">Ticket</label>
+        <select id="ticket_id" name="ticket_id">{% for t in c.tickets %}<option value="{{ t.id }}" {{ 'selected' if ticket and t.id == ticket.id }}>{{ t.id }} · {{ t.subject }} ({{ t.status.value }})</option>{% endfor %}</select>
+        <label for="question">What the customer asked</label>
+        <textarea id="question" name="question" rows="3">{{ question }}</textarea>
+        <button>Draft a reply</button>
+      </form>
+      {% if draft %}
+      <form method="post" action="{{ base }}/copilot/customers/{{ c.id }}/send" class="sep">
+        <input type="hidden" name="csrf" value="{{ user.csrf }}">
+        <input type="hidden" name="ticket_id" value="{{ ticket.id if ticket }}">
+        <input type="hidden" name="question" value="{{ question }}">
+        <label for="body">Draft <span class="muted">({{ 'written by the model' if draft.generated_by == 'model' else 'assembled from articles and records' }}; edit freely)</span></label>
+        <textarea id="body" name="body" rows="11">{{ draft.text }}</textarea>
+        {% if draft.flagged %}
+        <div class="note warn"><strong>Not backed by a record or article:</strong>
+          <ul>{% for f in draft.flagged %}<li>{{ f.sentence }} <span class="muted">({{ f.reason }})</span></li>{% endfor %}</ul>
+          Remove or fix these, or the reply will need a second person to approve it.</div>
+        {% else %}<p class="note">Every factual sentence is backed by a record or article below.</p>{% endif %}
+        <button class="primary">Send reply</button>
+      </form>
+      {% elif unsupported %}
+      <div class="note warn"><ul>{% for f in unsupported %}<li>{{ f.sentence }}</li>{% endfor %}</ul></div>
+      {% endif %}
+      <p class="fine">Sending goes through the policy gateway and is recorded in the evidence chain under your name. The text is re-checked when you send.</p>
+      {% else %}
+      <p class="empty">No tickets for this customer.</p>
+      {% endif %}
+    </div>
+    {% if draft %}
+    <div class="card">
+      <h2>What the draft may rely on</h2>
+      <ul class="sources">{% for s in draft.sources %}<li><span class="clause">{{ s.id }}</span> {{ s.text }}</li>{% endfor %}</ul>
+    </div>
+    {% if draft.agent_notes %}
+    <div class="card internal">
+      <h2>For you only <span class="state s-open">internal</span></h2>
+      <ul class="sources">{% for s in draft.agent_notes %}<li><span class="clause">{{ s.id }}</span> {{ s.text }}</li>{% endfor %}</ul>
+      <p class="fine">Never quoted to the customer. A reply that repeats this needs a second person.</p>
+    </div>
+    {% endif %}
+    {% endif %}
+  </div>
+  <div>
+    <div class="card">
+      <h2>Records</h2>
+      <table class="list compact"><tbody>
+      {% for r in c.records %}<tr><td class="mono">{{ r.payment_id or r.id }}</td><td class="num">{{ r.amount | fmt }}</td><td>{{ r.status }}</td><td class="muted">{{ r.note }}</td></tr>{% endfor %}
+      </tbody></table>
+    </div>
+    <div class="card">
+      <h2>Tickets</h2>
+      <table class="list compact"><tbody>
+      {% for t in c.tickets %}<tr><td><a href="{{ base }}/copilot/customers/{{ c.id }}?ticket={{ t.id }}">{{ t.id }}</a></td><td>{{ t.subject }}</td><td><span class="pill">P{{ t.priority | int }}</span></td><td>{{ t.status.value }}</td></tr>
+      {% else %}<tr><td class="muted">None</td></tr>{% endfor %}
+      </tbody></table>
+      {% if ticket and ticket.notes %}<h3>{{ ticket.id }} activity</h3><ul class="sources">{% for n in ticket.notes %}<li>{{ n }}</li>{% endfor %}</ul>{% endif %}
+    </div>
+    <div class="card">
+      <h2>Assistant requests</h2>
+      <table class="list compact"><tbody>
+      {% for r in c.requests %}<tr><td><a href="{{ base }}/requests/{{ r.request.request_id }}">{{ r.request.request_id }}</a></td><td>{{ r.request.action }}</td><td class="num">{{ r.request.args.get('amount') | fmt }}</td><td><span class="state s-{{ r.state.value }}">{{ state_label.get(r.state, r.state.value) }}</span></td></tr>
+      {% else %}<tr><td class="muted">None</td></tr>{% endfor %}
+      </tbody></table>
+    </div>
+  </div>
+</div>
+{% endblock %}

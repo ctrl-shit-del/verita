@@ -19,6 +19,8 @@ from typing import Any, Protocol, TypeVar
 
 from verita_agent import Session
 
+from .mail import Thread
+
 SCHEMA = Path(__file__).with_name("schema.sql")
 T = TypeVar("T")
 
@@ -238,3 +240,29 @@ class PostgresOutboxStore(_Pg):
             rows = conn.execute("DELETE FROM widget_outbox WHERE tenant_id = %s AND user_key = %s "
                                 "RETURNING id, message", (self.tenant_id, user_key)).fetchall()
         return [m for _, m in sorted(rows, key=lambda r: r[0])]
+
+
+class PostgresThreadStore(_Pg):
+    """Email threads and the ids of inbound messages already handled (survives provider retries and restarts)."""
+
+    def get(self, address: str) -> Thread:
+        with self._tx() as conn:
+            row = conn.execute("SELECT subject, last_message_id, refs FROM email_threads "
+                               "WHERE tenant_id = %s AND address = %s", (self.tenant_id, address)).fetchone()
+        return Thread(row[0], row[1], list(row[2])) if row else Thread()
+
+    def put(self, address: str, thread: Thread) -> None:
+        from psycopg.types.json import Jsonb
+
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT INTO email_threads (tenant_id, address, subject, last_message_id, refs) "
+                "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (tenant_id, address) DO UPDATE SET "
+                "subject = EXCLUDED.subject, last_message_id = EXCLUDED.last_message_id, refs = EXCLUDED.refs",
+                (self.tenant_id, address, thread.subject, thread.last_message_id, Jsonb(thread.references[-20:])))
+
+    def seen(self, message_id: str) -> bool:
+        with self._tx() as conn:
+            row = conn.execute("INSERT INTO email_seen (tenant_id, message_id) VALUES (%s, %s) "
+                               "ON CONFLICT DO NOTHING RETURNING 1", (self.tenant_id, message_id)).fetchone()
+        return row is None

@@ -256,3 +256,58 @@ def test_queue_and_approval_work_on_postgres() -> None:
                                                   "code": "documents_checked"})
     assert len(restarted.world.razorpay.refunds) == 1
     assert "our team approved" in restarted.whatsapp.texts_to(ASHA)[-1]
+
+
+def _pg_dsns() -> tuple[str, str]:
+    import os
+
+    import psycopg
+
+    from verita_channels.stores import migrate as migrate_channels
+    from verita_ledger import migrate as migrate_ledger
+
+    admin = os.environ.get("VERITA_TEST_ADMIN_DSN", "postgresql://verita@/verita?host=/tmp&port=5433")
+    app_dsn = os.environ.get("VERITA_TEST_APP_DSN", "postgresql://verita_app:verita_app@/verita?host=/tmp&port=5433")
+    try:
+        psycopg.connect(admin, connect_timeout=2).close()
+    except psycopg.OperationalError:
+        pytest.skip("no Postgres available")
+    migrate_ledger(admin)
+    migrate_channels(admin)
+    return admin, app_dsn
+
+
+def test_published_policy_kill_switch_and_proposals_survive_restart_and_reach_other_nodes() -> None:
+    import uuid
+
+    _, app_dsn = _pg_dsns()
+    tenant = f"t_{uuid.uuid4().hex[:8]}"
+    node_a = build_stack(tenant=tenant, pg_dsn=app_dsn)
+    node_b = build_stack(tenant=tenant, pg_dsn=app_dsn, reuse=node_a)  # second instance, same database
+    ravi, neha = login(node_a, "adm-ravi-dev"), login(node_b, "adm-neha-dev")
+    page = ravi.get(f"{WS}/policies/refund_payment/sandbox").text
+    r = ravi.post(f"{WS}/policies/refund_payment/sandbox", data={
+        "csrf": csrf(page), "text": loosened(), "intent": "propose", "note": "raise self-service limit"})
+    pid = re.search(r"/proposals/(pp_[a-z0-9_]+)", str(r.url)).group(1)  # type: ignore[union-attr]
+    npage = neha.get(f"{WS}/proposals/{pid}")  # proposal written on node A, read on node B
+    assert npage.status_code == 200
+    neha.post(f"{WS}/proposals/{pid}/publish", data={"csrf": csrf(npage.text), "reason": "ok"})
+    assert node_a.world.gateway.policy(tenant, "refund_payment").policy.version == "1.2"  # published on B
+    node_b.world.gateway.kill(tenant, "refund_payment", by="neha@acme", reason="incident")
+    assert node_a.world.gateway.killed(tenant) == {"refund_payment"}
+
+    restarted = build_stack(tenant=tenant, pg_dsn=app_dsn, reuse=node_a)
+    assert restarted.world.gateway.policy(tenant, "refund_payment").policy.version == "1.2"
+    assert restarted.world.gateway.killed(tenant) == {"refund_payment"}
+    assert "published" in login(restarted, "rev-maya-dev").get(f"{WS}/policies").text
+
+
+def test_unreadable_governance_state_fails_closed(st: Stack) -> None:
+    class Broken:
+        def state(self, tenant_id: str) -> None:
+            raise ConnectionError("db down")
+
+    st.world.gateway._governance = Broken()  # type: ignore[assignment]
+    wa(st, "please refund the late fee")
+    assert st.world.razorpay.refunds == {}
+    assert st.world.gateway.list_requests(TENANT, {RequestState.ESCALATED})

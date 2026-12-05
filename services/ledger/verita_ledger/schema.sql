@@ -74,3 +74,52 @@ GRANT SELECT, INSERT, DELETE ON evidence_payload TO verita_app;
 GRANT DELETE ON token_nonces TO verita_app;
 -- Evidence rows are append-only for the application: no UPDATE or DELETE on evidence.
 REVOKE UPDATE, DELETE ON evidence FROM verita_app;
+
+-- Governance: kill switch, published policy versions, policy proposals (Phase 1c).
+CREATE TABLE IF NOT EXISTS kill_switch (
+    tenant_id  text NOT NULL,
+    action     text NOT NULL,
+    set_by     text NOT NULL,
+    set_at     timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, action)
+);
+CREATE TABLE IF NOT EXISTS governance_epoch (
+    tenant_id  text PRIMARY KEY,
+    epoch      bigint NOT NULL
+);
+CREATE TABLE IF NOT EXISTS published_policies (
+    seq           bigserial PRIMARY KEY,
+    tenant_id     text NOT NULL,
+    action        text NOT NULL,
+    version       text NOT NULL,
+    content_hash  text NOT NULL,
+    source        text NOT NULL,
+    published_by  text NOT NULL,
+    published_at  timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (tenant_id, action, version)
+);
+CREATE TABLE IF NOT EXISTS policy_proposals (
+    tenant_id   text NOT NULL,
+    id          text NOT NULL,
+    status      text NOT NULL,
+    doc         jsonb NOT NULL,
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, id)
+);
+
+DO $$
+DECLARE t text;
+BEGIN
+    FOREACH t IN ARRAY ARRAY['kill_switch', 'governance_epoch', 'published_policies', 'policy_proposals'] LOOP
+        EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
+        EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON %I', t);
+        EXECUTE format(
+            'CREATE POLICY tenant_isolation ON %I USING (tenant_id = current_setting(''verita.tenant_id'', true)) '
+            'WITH CHECK (tenant_id = current_setting(''verita.tenant_id'', true))', t);
+    END LOOP;
+END $$;
+
+GRANT SELECT, INSERT, DELETE ON kill_switch TO verita_app;
+GRANT SELECT, INSERT, UPDATE ON governance_epoch, policy_proposals TO verita_app;
+GRANT SELECT, INSERT ON published_policies TO verita_app;  -- history is append-only
+GRANT USAGE ON SEQUENCE published_policies_seq_seq TO verita_app;

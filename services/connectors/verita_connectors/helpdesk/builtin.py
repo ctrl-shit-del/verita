@@ -53,6 +53,18 @@ class BuiltinHelpdesk:
             return [t.model_copy() for t in self._tickets.values()
                     if t.requester_email == requester_email and t.status in OPEN_STATUSES]
 
+    def reply(self, ticket_id: str, body: str) -> None:
+        with self._lock:
+            t = self._get(ticket_id)
+            t.notes.append("[reply] " + body)
+            if t.status in OPEN_STATUSES:
+                t.status = TicketStatus.PENDING
+
+    def recent_tickets(self, limit: int = 100) -> list[Ticket]:
+        with self._lock:
+            rows = sorted(self._tickets.values(), key=lambda t: t.created_at, reverse=True)
+            return [t.model_copy() for t in rows[:limit]]
+
     def _get(self, ticket_id: str) -> Ticket:
         try:
             return self._tickets[ticket_id]

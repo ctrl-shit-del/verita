@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% set nav = 'copilot' %}
+{% block title %}Copilot{% endblock %}
+{% block body %}
+<div class="head"><h1>Find anything</h1></div>
+<form method="get" action="{{ base }}/copilot" class="search">
+  <input name="q" value="{{ q }}" placeholder="Customer name or email, payment ID, ticket, request, or a question" autofocus>
+  <button class="primary">Search</button>
+</form>
+<p class="fine">Searches customers, payments, tickets, the assistant's requests and every help article, including internal ones.</p>
+{% if q and not groups %}<p class="empty">Nothing matched “{{ q }}”.</p>{% endif %}
+{% set labels = {'customer': 'Customers', 'payment': 'Payments', 'ticket': 'Tickets', 'request': 'Assistant requests', 'article': 'Help articles'} %}
+{% for kind, hits in groups.items() %}
+<section>
+  <h2>{{ labels.get(kind, kind) }}</h2>
+  <table class="list compact"><tbody>
+  {% for h in hits %}
+    <tr>
+      <td class="w30">
+        {% if kind == 'customer' %}<a href="{{ base }}/copilot/customers/{{ h.id }}">{{ h.title }}</a>
+        {% elif kind == 'request' %}<a href="{{ base }}/requests/{{ h.id }}">{{ h.id }}</a>
+        {% elif kind == 'ticket' and h.customer_id %}<a href="{{ base }}/copilot/customers/{{ h.customer_id }}?ticket={{ h.id }}">{{ h.id }}</a> {{ h.title }}
+        {% else %}<strong>{{ h.title }}</strong>{% endif %}
+        {% if h.internal %} <span class="state s-open">internal</span>{% endif %}
+      </td>
+      <td class="muted">{{ h.snippet }}</td>
+      <td class="w15">{% if h.customer_id and kind != 'customer' %}<a href="{{ base }}/copilot/customers/{{ h.customer_id }}">{{ h.customer_id }}</a>{% endif %}
+        {% if h.fields.state %}<span class="state s-{{ h.fields.state }}">{{ h.fields.state }}</span>{% endif %}
+        {% if h.fields.status %}<span class="pill">{{ h.fields.status }}</span>{% endif %}</td>
+    </tr>
+  {% endfor %}
+  </tbody></table>
+</section>
+{% endfor %}
+{% endblock %}

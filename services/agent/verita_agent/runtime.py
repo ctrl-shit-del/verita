@@ -67,8 +67,10 @@ class AgentRuntime:
                  system_prompt: str = DEFAULT_SYSTEM, max_steps: int = 8, max_tool_calls: int = 12,
                  time_budget_s: float = 30.0, token_budget: int = 60_000,
                  outcome_claims: re.Pattern[str] = DEFAULT_OUTCOME_CLAIMS,
+                 commitments: tuple[str, ...] = (),
                  clock: Callable[[], float] = time.monotonic) -> None:
         self.provider = provider
+        self.commitments = claimcheck.DEFAULT_COMMITMENTS + tuple(commitments)
         self.toolbox = toolbox
         self.system = system_prompt.format(company=company)
         self.max_steps = max_steps
@@ -145,7 +147,7 @@ class AgentRuntime:
 
     def _grounded(self, model_text: str, events: TurnEvents) -> str:
         """Keep only sentences the retrieved passages support; never relay an unbacked policy claim."""
-        report = claimcheck.check(model_text, events.sources)
+        report = claimcheck.check(model_text, events.sources, self.commitments)
         events.dropped_claims += [{"sentence": v.sentence, "reason": v.reason, "source": v.source_id or ""}
                                   for v in report.dropped]
         if not report.dropped:
