@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% set nav = 'autonomy' %}
+{% block title %}Autonomy{% endblock %}
+{% block body %}
+<div class="head"><h1>Earned autonomy</h1></div>
+<p class="muted">Every decision a person makes on a case is compared with the engine's recommendation. A slice of cases can run without a person only after {{ t.min_samples }} decisions with at least {{ (t.min_agreement * 100) | round(1) }}% agreement, {{ t.max_costly_errors }} costly errors, and at least two reviewers. Promotion is a policy change: replayed, and published by a second admin.</p>
+<table class="list">
+  <thead><tr><th>Recommended</th><th>Rail · scenario</th><th>Amount</th><th class="num">Decisions</th><th class="num">Agreement</th><th class="num">Would have paid wrongly</th><th class="num">Would have rejected wrongly</th><th class="num">Unsure</th><th class="num">Reviewers</th><th>Status</th></tr></thead>
+  <tbody>
+  {% for s, ok, why, cid in rows %}
+    <tr>
+      <td>{{ s.action | replace('_', ' ') }}</td>
+      <td>{{ s.rail }} · {{ s.scenario | replace('_', ' ') }}</td>
+      <td>{{ s.band }}</td>
+      <td class="num">{{ s.samples }}</td>
+      <td class="num">{{ (s.agreement * 100) | round(1) }}%</td>
+      <td class="num {{ 'badtxt' if s.errors.get('would_have_paid_wrongly') }}">{{ s.errors.get('would_have_paid_wrongly', 0) }}</td>
+      <td class="num {{ 'badtxt' if s.errors.get('would_have_rejected_wrongly') }}">{{ s.errors.get('would_have_rejected_wrongly', 0) }}</td>
+      <td class="num">{{ s.errors.get('unsure', 0) }}</td>
+      <td class="num">{{ s.reviewers | length }}</td>
+      <td>{% if ok and user.admin %}
+        <form method="post" action="{{ base }}/autonomy/propose"><input type="hidden" name="csrf" value="{{ user.csrf }}"><input type="hidden" name="key" value="{{ s.key }}"><button class="primary small">Propose autonomy</button></form>
+        {% elif ok %}<span class="state s-executed">eligible</span>{% else %}<span class="muted">{{ why }}</span>{% endif %}</td>
+    </tr>
+  {% else %}<tr><td class="empty" colspan="10">No shadow decisions yet. Decide some cases first.</td></tr>{% endfor %}
+  </tbody>
+</table>
+<div class="head spaced"><h2>Running without a person</h2></div>
+{% if earned %}
+<table class="list compact"><tbody>
+{% for action, c in earned %}<tr><td><span class="clause">{{ c.id }}</span></td><td>{{ action }}</td><td class="muted"><code>{{ c.when }}</code></td><td>{{ c.reason }}</td>
+<td>{% if user.admin %}<form method="post" action="{{ base }}/autonomy/propose"><input type="hidden" name="csrf" value="{{ user.csrf }}"><input type="hidden" name="withdraw" value="{{ c.id }}"><button class="small">Propose withdrawal</button></form>{% endif %}</td></tr>{% endfor %}
+</tbody></table>
+<p class="fine">To stop everything at once, use the kill switch on Controls.</p>
+{% else %}<p class="empty">Nothing yet. Every money action waits for a person.</p>{% endif %}
+{% endblock %}

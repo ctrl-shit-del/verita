@@ -1,8 +1,10 @@
 # Verita
 
-AI service assistant for regulated businesses: it answers from your help content, takes governed
-actions (refunds, tickets) through a policy gateway, and hands humans a workspace to approve,
-audit and change policy safely.
+Dispute operations for failed digital payments, built for the RBI Digital Payments – Customer
+Protection Directions, 2026: it reconciles what really happened across ledger, gateway, switch and
+settlement files, runs the turnaround clock, recommends the action with the rule that allows it,
+and moves money only through a policy gateway, shadow mode first, autonomy earned per slice.
+Chat, WhatsApp, email and dispute portals are intake channels.
 
 | Path | What |
 | --- | --- |
@@ -11,6 +13,7 @@ audit and change policy safely.
 | `services/api` | FastAPI decision API with scoped keys (agent, verifier, reviewer, admin) |
 | `services/connectors` | Helpdesk layer: built-in ticket store, Freshdesk API v2 adapter, mock Freshdesk server, webhooks |
 | `services/agent` | Agent runtime: bounded tool loop, scoped toolbox, priority engine, hybrid retrieval with claim check, Anthropic provider |
+| `services/disputes` | Cases by UTR, reconciliation engine, regulation-as-data clocks, governed dispute actions, evidence packs, earned autonomy |
 | `services/channels` | WhatsApp, website widget, email (signed inbound, sender auth, threading), SMS one-time codes, conversation service, Postgres-backed sessions |
 | `services/workspace` | Team workspace: copilot (record search, grounded replies), queue, case briefs, approvals, policy sandbox with replay, two-person publish, kill switch, SSO |
 | `services/connectors/.../payments` | Razorpay refunds (idempotent), mock Razorpay, signed refund webhooks |
@@ -57,6 +60,8 @@ VERITA_WORKSPACE_SECRET=... uvicorn verita_workspace.main:app   # API + workspac
 
 | Page | Who | Does |
 | --- | --- | --- |
+| Cases | reviewer | Failed-payment cases sorted by deadline: what each source says, the clock and compensation, the recommendation with its citations; agree or override (every decision is a shadow sample); evidence pack PDF |
+| Autonomy | reviewer / admin | Agreement per slice, errors by direction; admins propose autonomy for eligible slices (replay + second admin publishes) or withdraw it |
 | Copilot | reviewer | Search customers, payments, tickets, requests and articles; customer view; draft a grounded reply and send it through the gateway (unsupported claims or internal guidance need a second person) |
 | Queue | reviewer | Requests waiting for approval (oldest first), escalations, recent activity |
 | Request | reviewer | Case brief: matched clause, facts the decision used, the customer's other requests, evidence trail; approve or reject with a reason code |
@@ -78,4 +83,6 @@ Sign-in: workspace keys, or OIDC SSO (`VERITA_OIDC_*`, see `verita_workspace/mai
   workspace (approvals that reach the customer, sandbox, two-person publish, kill switch).
 - Phase 1c: governance state in Postgres (shared across nodes), copilot with grounded replies through the gateway,
   email channel, OIDC SSO, requester-can't-approve rule.
-- Next: mail-provider adapters, real embedding/SMS providers, live LLM eval, deployment (Terraform, AWS). See CLAUDE.md.
+- Phase 2a: pivot to dispute operations: reconciliation, RBI clocks, governed reversals and compensation,
+  shadow mode and earned autonomy, evidence packs, dispute red-team.
+- Next: real settlement-file formats from a design partner, UDIR adapter, mail-provider adapters, real embedding/SMS providers, live LLM eval, deployment (Terraform, AWS). See CLAUDE.md.

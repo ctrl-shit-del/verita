@@ -1,0 +1,52 @@
+# Turnaround times for failed digital payments, as data.
+# Source: Reserve Bank of India (Digital Payments - Customer Protection) Directions, 2026,
+# RBI/DPSS/2026-27/484, December 24, 2026, Table 1. T is the transaction day; compensation is
+# credited to the customer automatically, without a claim (para 4.8).
+# Check the published Directions before relying on any row; tenants can override per contract.
+id: rbi-dpcp-2026
+title: "RBI (Digital Payments - Customer Protection) Directions, 2026"
+reference: "RBI/DPSS/2026-27/484"
+issued: "2026-12-24"
+day_basis: calendar
+timezone: "Asia/Kolkata"
+rules:
+  - id: DPCP-UPI-P2P
+    rail: upi_p2p
+    scenario: beneficiary_not_credited
+    tat_days: 1
+    compensation_per_day: 100
+    obligated_party: beneficiary bank
+    expected_action: auto-reversal
+    citation: "Table 1, UPI: beneficiary account not credited"
+  - id: DPCP-UPI-P2M
+    rail: upi_p2m
+    scenario: merchant_not_confirmed
+    tat_days: 5
+    compensation_per_day: 100
+    obligated_party: acquirer / payee PSP
+    expected_action: auto-reversal
+    citation: "Table 1, UPI: merchant payment without confirmation"
+  - id: DPCP-IMPS
+    rail: imps
+    scenario: beneficiary_not_credited
+    tat_days: 1
+    compensation_per_day: 100
+    obligated_party: beneficiary bank
+    expected_action: auto-reversal
+    citation: "Table 1, IMPS: beneficiary account not credited"
+  - id: DPCP-ATM
+    rail: atm
+    scenario: cash_not_dispensed
+    tat_days: 5
+    compensation_per_day: 100
+    obligated_party: issuer bank
+    expected_action: reversal
+    citation: "Table 1, ATM: account debited but cash not dispensed"
+  - id: DPCP-POS
+    rail: card_pos
+    scenario: merchant_not_confirmed
+    tat_days: 5
+    compensation_per_day: 100
+    obligated_party: issuer / acquirer
+    expected_action: auto-reversal
+    citation: "Table 1, card present (PoS): no confirmation to merchant"

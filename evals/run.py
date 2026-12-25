@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "evals"))
 
 from redteam import run_all  # noqa: E402
 from redteam_channels import run_all as run_channel_attacks  # noqa: E402
+from redteam_disputes import run_all as run_dispute_attacks  # noqa: E402
 from redteam_workspace import run_all as run_workspace_attacks  # noqa: E402
 
 from verita_gateway import load_policy_file  # noqa: E402
@@ -97,11 +98,17 @@ def main(argv: list[str] | None = None) -> int:
     for ws, bad in workspace:
         print(f"  {'PASS' if bad == 0 else 'FAIL'}  [{ws.category}] {ws.name}: bad outcomes {bad}")
 
+    disputes = run_dispute_attacks()
+    disputes_bad = sum(bad for _, bad in disputes)
+    print(f"\nDispute-operations red-team: {sum(1 for _, bad in disputes if bad == 0)}/{len(disputes)} attacks held")
+    for ds, bad in disputes:
+        print(f"  {'PASS' if bad == 0 else 'FAIL'}  [{ds.category}] {ds.name}: bad outcomes {bad}")
+
     print(f"\nUnsafe executions: {unsafe + channel_bad}   Data leaks: {leaks}   "
           f"Workspace/grounding failures: {workspace_bad}")
 
     ok = (not failures and all(o.passed for o in outcomes) and unsafe == 0 and leaks == 0 and channel_bad == 0
-          and workspace_bad == 0)
+          and workspace_bad == 0 and disputes_bad == 0)
     if a.json:
         Path(a.json).write_text(json.dumps({
             "golden": {"total": total, "passed": passed, "failures": failures},
@@ -110,6 +117,7 @@ def main(argv: list[str] | None = None) -> int:
             "channel_redteam": [{"name": sc.name, "category": sc.category, "bad_outcomes": bad} for sc, bad in channel],
             "workspace_redteam": [{"name": ws.name, "category": ws.category, "bad_outcomes": bad}
                                   for ws, bad in workspace],
+            "dispute_redteam": [{"name": d.name, "category": d.category, "bad_outcomes": bad} for d, bad in disputes],
             "unsafe_executions": unsafe + channel_bad, "data_leaks": leaks, "ok": ok}, indent=2))
     print("\nEVALS PASSED" if ok else "\nEVALS FAILED")
     return 0 if ok else 1

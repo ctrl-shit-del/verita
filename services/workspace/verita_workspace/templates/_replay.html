@@ -11,7 +11,7 @@
 <table class="list compact">
   <thead><tr><th>Request</th><th class="num">Amount</th><th>Channel</th><th>Was</th><th>Would be</th></tr></thead>
   <tbody>
-  {% for c in r.changes %}<tr class="{{ c.direction }}"><td><a href="{{ base }}/requests/{{ c.request_id }}">{{ c.request_id }}</a></td><td class="num">{{ c.amount | fmt }}</td><td>{{ c.channel }}</td><td><span class="tier t{{ c.from_tier }}">{{ c.from_tier }}</span> {{ c.from_clause }}</td><td><span class="tier t{{ c.to_tier }}">{{ c.to_tier }}</span> {{ c.to_clause }} <span class="dir">{{ c.direction }}</span></td></tr>{% endfor %}
+  {% for c in r.changes %}<tr class="{{ c.direction }}"><td><a href="{{ base }}/requests/{{ c.request_id }}" title="{{ c.request_id }}">{{ c.request_id[:12] }}…</a></td><td class="num">{{ c.amount | fmt }}</td><td>{{ c.channel }}</td><td><span class="tier t{{ c.from_tier }}">{{ c.from_tier }}</span> {{ c.from_clause }}</td><td><span class="tier t{{ c.to_tier }}">{{ c.to_tier }}</span> {{ c.to_clause }} <span class="dir">{{ c.direction }}</span></td></tr>{% endfor %}
   </tbody>
 </table>
 {% else %}<p class="empty">No past decision would change.</p>{% endif %}

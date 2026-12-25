@@ -1,0 +1,102 @@
+{% extends "base.html" %}
+{% set nav = 'cases' %}
+{% block title %}{{ c.case_id }}{% endblock %}
+{% block body %}
+<p class="crumb"><a href="{{ base }}/cases">Cases</a> / {{ c.case_id }}</p>
+<div class="head">
+  <h1>{{ c.utr }} <span class="amount">₹{{ ((c.amount_paise or 0) / 100) | fmt }}</span></h1>
+  <span class="state s-{{ c.status.value }}">{{ c.status.value | replace('_', ' ') }}</span>
+</div>
+<p class="muted">{{ c.rail.value }} · {{ c.scenario.value | replace('_', ' ') }} · customer {{ c.customer_id or '—' }} · paid {{ c.txn_date or '—' }} · {{ c.complaints | length }} complaint{{ 's' if c.complaints | length != 1 }}</p>
+
+<div class="grid">
+  <div>
+    {% if c.reconciliation %}{% set r = c.reconciliation %}
+    <div class="card">
+      <h2>What happened <span class="outcome o-{{ r.outcome.value }}">{{ r.outcome.value | replace('_', ' ') }}</span></h2>
+      {% for f in r.findings %}<div class="rule"><span class="clause">{{ f.rule }}</span> {{ f.text }}</div>{% endfor %}
+      <table class="list compact matrix">
+        <thead><tr><th>Source</th><th>Status</th><th class="num">Amount</th><th>Line</th></tr></thead>
+        <tbody>
+        {% for src in ['ledger', 'gateway', 'switch', 'settlement'] %}
+          {% set lines = r.records | selectattr('source', 'equalto', src) | list %}
+          {% if lines %}{% for ln in lines %}
+          <tr><td>{{ src }}</td><td><span class="st st-{{ ln.status }}">{{ ln.status | replace('_', ' ') }}</span></td><td class="num">{{ (ln.amount_paise / 100) | fmt }}</td><td class="mono">{{ ln.file }}#{{ ln.line }}</td></tr>
+          {% endfor %}{% else %}
+          <tr class="muted"><td>{{ src }}</td><td>missing</td><td></td><td></td></tr>
+          {% endif %}
+        {% endfor %}
+        </tbody>
+      </table>
+      <p class="fine">{{ r.sources_agree }} of {{ r.sources_seen }} sources support this outcome. Each line links to its file and the file's SHA-256 in the evidence pack.</p>
+    </div>
+    {% endif %}
+
+    {% if c.recommendation %}
+    <div class="card">
+      <h2>Recommended: {{ c.recommendation.action.value | replace('_', ' ') }}</h2>
+      <p>{{ c.recommendation.because }}</p>
+      <p class="fine">Cites {% for x in c.recommendation.cites %}<span class="clause">{{ x }}</span>{% endfor %}</p>
+      {% if req %}<p class="note">Gateway: tier {{ req.decision.tier | int }} via <span class="clause">{{ req.decision.matched_clause or 'default' }}</span> — {{ req.decision.rationale }} <a href="{{ base }}/requests/{{ req.request.request_id }}">request</a></p>{% endif %}
+    </div>
+    {% endif %}
+
+    <div class="card">
+      <h2>Complaints</h2>
+      <table class="list compact"><tbody>
+      {% for x in c.complaints %}<tr><td>{{ x.channel }}</td><td class="mono">{{ x.reference }}</td><td class="muted">{{ x.received_at.strftime('%d %b %H:%M') }}</td></tr>{% endfor %}
+      </tbody></table>
+    </div>
+  </div>
+
+  <div>
+    {% if c.deadline %}{% set d = c.deadline %}
+    <div class="card clock {{ 'late' if d.days_late > 0 else ('today' if d.days_left == 0 else '') }}">
+      <h2>Deadline</h2>
+      <p class="big">{% if d.days_late > 0 %}{{ d.days_late }} day{{ 's' if d.days_late != 1 }} late{% elif d.days_left == 0 %}Due today{% else %}{{ d.days_left }} day{{ 's' if d.days_left != 1 }} left{% endif %}</p>
+      <p>Due {{ d.due.strftime('%d %b %Y') }} · ₹{{ d.compensation_per_day }}/day after · owed now ₹{{ d.compensation_due }}</p>
+      <p class="fine"><span class="clause">{{ d.rule_id }}</span> {{ d.citation }} ({{ d.reference }}). Obligated: {{ d.obligated_party }}.</p>
+    </div>
+    {% endif %}
+
+    <div class="card decide">
+      <h2>Act</h2>
+      {% if c.status.value == 'recommended' and c.recommendation and c.recommendation.action.value not in ['wait_for_data'] %}
+      <form method="post" action="{{ base }}/cases/{{ c.case_id }}/submit">
+        <input type="hidden" name="csrf" value="{{ user.csrf }}">
+        <button class="primary">Send “{{ c.recommendation.action.value | replace('_', ' ') }}” to the gateway</button>
+      </form>
+      {% elif c.status.value == 'awaiting_decision' %}
+        {% if req and req.request.requested_by == user.principal %}<p class="note warn">You requested this, so someone else must decide it.</p>
+        {% else %}
+        <form method="post" action="{{ base }}/cases/{{ c.case_id }}/decide">
+          <input type="hidden" name="csrf" value="{{ user.csrf }}"><input type="hidden" name="verdict" value="accept">
+          <label for="ar">Agree because</label><input id="ar" name="reason" required placeholder="e.g. settlement file shows R">
+          <button class="primary">Agree and run</button>
+        </form>
+        <form method="post" action="{{ base }}/cases/{{ c.case_id }}/decide" class="sep">
+          <input type="hidden" name="csrf" value="{{ user.csrf }}"><input type="hidden" name="verdict" value="override">
+          <label for="alt">I'd do something else</label>
+          <select id="alt" name="alternative" required><option value="">Choose</option>{% for a in alternatives %}<option value="{{ a.value }}">{{ a.value | replace('_', ' ') }}</option>{% endfor %}</select>
+          <label for="or">Why</label><input id="or" name="reason" required>
+          <button>Override</button>
+        </form>
+        <p class="fine">Agree or override, your decision is a shadow-mode sample that earns (or blocks) autonomy for this kind of case. Overrides go through policy too.</p>
+        {% endif %}
+      {% elif c.status.value == 'waiting_on_partner' %}
+        <p>Raised with the partner: <span class="mono">{{ c.partner_reference }}</span></p>
+      {% elif c.resolution %}
+        <p><strong>{{ c.status.value | capitalize }}</strong>: {{ c.resolution }}</p>
+      {% else %}
+        <p class="muted">{{ c.recommendation.because if c.recommendation }}</p>
+      {% endif %}
+      <p class="fine"><a href="{{ base }}/cases/{{ c.case_id }}/evidence.pdf">Evidence pack (PDF)</a> · <a href="{{ base }}/cases/{{ c.case_id }}/evidence.json">JSON</a></p>
+    </div>
+
+    <div class="card">
+      <h2>History</h2>
+      <ol class="timeline">{% for h in c.history | reverse %}<li><strong>{{ h.event | replace('_', ' ') }}</strong><span class="muted">{{ h.at[11:19] }}</span><div>{% for k, v in h.items() if k not in ['at', 'event'] %}{{ k }}={{ v }} {% endfor %}</div></li>{% endfor %}</ol>
+    </div>
+  </div>
+</div>
+{% endblock %}

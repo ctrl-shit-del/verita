@@ -1,0 +1,13 @@
+id: disputes-raise-partner
+version: "1.0"
+action:
+  name: raise_partner_dispute
+  risk_class: reversible
+  description: Raise or chase the case with the partner bank or network dispute portal.
+  required_args: [case_id, utr, rail]
+default_tier: 2
+clauses:
+  - id: DP-0
+    when: "recon.outcome == 'pending' || recon.outcome == 'conflict'"
+    tier: 0
+    reason: "Raising a partner query only asks for information; it moves no money."

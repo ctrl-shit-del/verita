@@ -30,6 +30,7 @@ from verita_channels.whatsapp_mock import MockWhatsApp
 from verita_channels.whatsapp_mock import build_app as build_wa
 from verita_connectors.payments import RefundEvent, customer_message
 from verita_connectors.payments.webhook_router import build_razorpay_router
+from verita_disputes.autonomy import Thresholds
 from verita_workspace import WorkspaceSettings, create_workspace_app
 
 from . import TENANT, World, build_world
@@ -85,11 +86,12 @@ def _doc_store(pg_dsn: str | None) -> Any:
 
 def build_stack(provider: ModelProvider | None = None, *, tenant: str = TENANT, pg_dsn: str | None = None,
                 reuse: Stack | None = None, copilot_provider: ModelProvider | None = None,
-                sso: bool = False, key_login: bool = True) -> Stack:
+                sso: bool = False, key_login: bool = True, dispute_clock: Any = None,
+                autonomy_samples: int = 200) -> Stack:
     """The full channel stack. With `pg_dsn`, all state lives in Postgres; `reuse` keeps the previous stack's
     mock providers (WhatsApp, SMS, Razorpay, directory, helpdesk) to simulate restarting the servers."""
     world = build_world(provider or FunctionProvider(SimulatedModel()), payments="razorpay", tenant=tenant,
-                        pg_dsn=pg_dsn, reuse=reuse.world if reuse else None)
+                        pg_dsn=pg_dsn, reuse=reuse.world if reuse else None, dispute_clock=dispute_clock)
     wa_state = reuse.whatsapp if reuse else MockWhatsApp()
     window = reuse.window if reuse else ServiceWindow()
     wa = WhatsAppClient("PNID", wa_state.token, base_url="http://testserver",
@@ -157,7 +159,8 @@ def build_stack(provider: ModelProvider | None = None, *, tenant: str = TENANT, 
             role_map={"verita-reviewers": {"reviewer"}, "verita-admins": {"reviewer", "admin"}}),
             http=TestClient(build_idp(idp)))
     workspace = create_workspace_app(WorkspaceSettings(
-        copilot=copilot, oidc=oidc, allow_key_login=key_login,
+        copilot=copilot, oidc=oidc, allow_key_login=key_login, disputes=world.disputes,
+        autonomy_thresholds=Thresholds(min_samples=autonomy_samples),
         gateway=world.gateway, evidence=world.evidence, secret_key="workspace-secret-dev-only",
         api_keys={hash_key(k): ApiKey(tenant, who, frozenset(scopes)) for k, (who, scopes) in WORKSPACE_KEYS.items()},
         proposal_store=_doc_store(pg_dsn), on_review=on_review,

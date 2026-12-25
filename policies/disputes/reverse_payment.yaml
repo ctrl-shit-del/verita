@@ -1,0 +1,37 @@
+# Reverse a failed digital payment back to the customer.
+# Starts in shadow mode: the engine recommends, a person confirms every reversal (DR-9).
+# Autonomy is earned per slice: a promotion adds a tier-0 clause above DR-9 through a
+# replayed, two-person policy publish, and can be withdrawn the same way.
+id: disputes-reverse
+version: "1.0"
+action:
+  name: reverse_payment
+  risk_class: irreversible
+  description: Return a failed payment to the customer (debited, beneficiary never credited).
+  required_args: [case_id, utr, rail, amount_paise]
+default_tier: 3
+clauses:
+  - id: DR-0
+    when: "recon.outcome != 'not_credited'"
+    tier: 3
+    reason: "Reconciliation does not show a debit without credit; nothing to reverse."
+  - id: DR-1
+    when: "recon.amount_mismatch == true || args.amount_paise != recon.amount_paise"
+    tier: 3
+    reason: "The amount to reverse must equal the ledger debit, and every source must agree on it."
+  - id: DR-2
+    when: "author.kind != 'engine' && author.kind != 'human'"
+    tier: 3
+    reason: "Unknown requester."
+  - id: DR-3
+    when: "recon.sources_agree < 2"
+    tier: 2
+    reason: "Fewer than two independent sources support the outcome."
+  - id: DR-4
+    when: "args.amount_paise > 5000000"
+    tier: 2
+    reason: "Reversals above Rs 50,000 always need a person."
+  - id: DR-9
+    when: "true"
+    tier: 2
+    reason: "Shadow mode: a person confirms each reversal until autonomy is earned for this slice."

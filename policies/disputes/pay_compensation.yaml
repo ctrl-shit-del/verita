@@ -1,0 +1,27 @@
+# Compensation for missing the turnaround time is owed without a claim; the amount comes from
+# the regulation table, never from the model or the requester.
+id: disputes-compensation
+version: "1.0"
+action:
+  name: pay_compensation
+  risk_class: money_movement
+  description: Credit the compensation owed for resolving a failed payment late.
+  required_args: [case_id, utr, amount_rupees, days_late]
+default_tier: 3
+clauses:
+  - id: DC-0
+    when: "args.amount_rupees != deadline.compensation_due || args.days_late != deadline.days_late"
+    tier: 3
+    reason: "Compensation must match the turnaround-time table exactly."
+  - id: DC-1
+    when: "args.amount_rupees <= 0"
+    tier: 3
+    reason: "Nothing is owed."
+  - id: DC-2
+    when: "args.amount_rupees > 3000"
+    tier: 2
+    reason: "Over 30 days late: a person reviews why before paying."
+  - id: DC-9
+    when: "true"
+    tier: 0
+    reason: "Owed by regulation and computed from the table."

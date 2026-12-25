@@ -1,0 +1,21 @@
+id: disputes-reject
+version: "1.0"
+action:
+  name: reject_dispute
+  risk_class: reversible
+  description: Close a complaint because the payment reached the beneficiary, with the proof attached.
+  required_args: [case_id, utr, reason]
+default_tier: 3
+clauses:
+  - id: DJ-0
+    when: "recon.outcome != 'credited' && recon.outcome != 'already_reversed'"
+    tier: 3
+    reason: "Only a confirmed credit or an existing reversal can justify rejecting a complaint."
+  - id: DJ-1
+    when: "recon.sources_agree < 2"
+    tier: 2
+    reason: "Fewer than two independent sources confirm the credit."
+  - id: DJ-9
+    when: "true"
+    tier: 2
+    reason: "Shadow mode: a person confirms each rejection until autonomy is earned for this slice."

@@ -70,6 +70,9 @@ FLASH = {
     "kill_on": "Kill switch on. Matching actions now escalate to the team.",
     "kill_off": "Kill switch off.",
     "sent": "Reply sent to the customer.",
+    "case_submitted": "Sent to the policy gateway.",
+    "case_decided": "Decision recorded. It counts as a shadow-mode sample.",
+    "autonomy_proposed": "Autonomy proposal saved with its replay. A second admin must publish it.",
     "held": "Part of this reply isn't backed by a record or article, so a second person must approve it.",
 }
 
@@ -94,6 +97,8 @@ class WorkspaceSettings:
     copilot: Any = None  # verita_agent.Copilot; the copilot pages are hidden when None
     oidc: Any = None  # verita_workspace.oidc.OidcClient: "Sign in with SSO"
     allow_key_login: bool = True  # turn off once SSO is set up
+    disputes: Any = None  # verita_disputes.DisputeService: the Cases and Autonomy pages
+    autonomy_thresholds: Any = None  # verita_disputes.autonomy.Thresholds
     session_seconds: int = 8 * 3600
     secure_cookies: bool = True
 
@@ -122,6 +127,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
     env.filters["fmt"] = fmt
     env.globals["has_copilot"] = settings.copilot is not None
     env.globals["has_sso"] = settings.oidc is not None
+    env.globals["has_disputes"] = settings.disputes is not None
     env.globals["key_login"] = settings.allow_key_login
     oidc_signer = URLSafeTimedSerializer(settings.secret_key, salt="verita-workspace-oidc")
     signer = URLSafeTimedSerializer(settings.secret_key, salt="verita-workspace")
@@ -295,7 +301,11 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
             return render(request, "request.html", user, 400, b=brief, approve_codes=APPROVE_CODES,
                           reject_codes=REJECT_CODES, over_limit=limit_note(user, rec.request.args.get("amount")),
                           error=error)
-        handled = settings.on_review(user.tenant_id, request_id, True, token) if settings.on_review else False
+        if settings.disputes is not None and rec.request.channel == "disputes":
+            handled = settings.disputes.after_review(request_id, approved=True, token=token, by=user.principal,
+                                                     reason=reason)
+        else:
+            handled = settings.on_review(user.tenant_id, request_id, True, token) if settings.on_review else False
         if not handled and rec.request.channel == "workspace":  # replies written in the workspace run right here
             result = gw.execute(user.tenant_id, request_id, token=token, idempotency_key=request_id)
             handled = result.ok
@@ -313,7 +323,9 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
             return render(request, "request.html", user, 400, b=brief, approve_codes=APPROVE_CODES,
                           reject_codes=REJECT_CODES, over_limit=limit_note(user, rec.request.args.get("amount")),
                           error=str(exc))
-        if settings.on_review:
+        if settings.disputes is not None and rec.request.channel == "disputes":
+            settings.disputes.after_review(request_id, approved=False, token=None, by=user.principal, reason=code)
+        elif settings.on_review:
             settings.on_review(user.tenant_id, request_id, False, None)
         raise _Redirect(f"/requests/{request_id}?done=rejected")
 
@@ -453,6 +465,148 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
             raise _Redirect(f"/requests/{out.decision.request_id}?done=held")
         return customer_page(request, user, customer_id, 400, ticket_id=ticket_id, question=question,
                              error=out.decision.rationale, unsupported=check.unsupported)
+
+    # ---- dispute cases -------------------------------------------------------------------
+    def disputes(user: User | None = None) -> Any:
+        if settings.disputes is None:
+            raise HTTPException(404, "Dispute operations aren't configured for this workspace.")
+        if user is not None and user.tenant_id != settings.disputes.tenant_id:
+            raise HTTPException(404, "Dispute operations aren't configured for your organisation.")
+        return settings.disputes
+
+    @app.get("/cases", response_class=HTMLResponse)
+    def cases(request: Request, session: Session = None, show: str = "open") -> HTMLResponse:
+        user = current(session)
+        svc = disputes(user)
+        everything = svc.store.cases(user.tenant_id)
+        done = {"resolved", "rejected"}
+        rows = [c for c in everything if (c.status.value in done) == (show == "closed")]
+        rows.sort(key=lambda c: (c.deadline.days_left if c.deadline else 99, c.created_at))
+        open_ = [c for c in everything if c.status.value not in done]
+        stats = {"open": len(open_),
+                 "due_today": sum(1 for c in open_ if c.deadline and c.deadline.days_left == 0),
+                 "late": sum(1 for c in open_ if c.deadline and c.deadline.days_late > 0),
+                 "accruing": sum(c.deadline.compensation_due for c in open_ if c.deadline),
+                 "waiting": sum(1 for c in open_ if c.status.value == "awaiting_decision")}
+        return render(request, "cases.html", user, rows=rows, stats=stats, show=show)
+
+    def case_page(request: Request, user: User, case_id: str, status: int = 200, **ctx: Any) -> HTMLResponse:
+        from verita_disputes import Action, DisputeError
+
+        try:
+            case = disputes(user).get(case_id)
+        except DisputeError as exc:
+            raise HTTPException(404, "No such case.") from exc
+        req = gw.get(user.tenant_id, case.request_id) if case.request_id else None
+        alternatives = [a for a in Action if case.recommendation and a is not case.recommendation.action
+                        and a.value != "wait_for_data"]
+        return render(request, "case.html", user, status, c=case, req=req, alternatives=alternatives, **ctx)
+
+    @app.get("/cases/{case_id}", response_class=HTMLResponse)
+    def case(request: Request, case_id: str, session: Session = None) -> HTMLResponse:
+        return case_page(request, current(session), case_id)
+
+    @app.post("/cases/{case_id}/submit")
+    def case_submit(request: Request, case_id: str, session: Session = None,
+                    csrf: Annotated[str, Form()] = "") -> Response:
+        user = current(session)
+        check_csrf(user, csrf)
+        disputes(user).submit(case_id)
+        raise _Redirect(f"/cases/{case_id}?done=case_submitted")
+
+    @app.post("/cases/{case_id}/decide")
+    def case_decide(request: Request, case_id: str, session: Session = None, csrf: Annotated[str, Form()] = "",
+                    verdict: Annotated[str, Form()] = "", alternative: Annotated[str, Form()] = "",
+                    reason: Annotated[str, Form()] = "") -> Response:
+        from verita_disputes import Action, DisputeError
+
+        user = current(session)
+        check_csrf(user, csrf)
+        try:
+            alt = Action(alternative) if alternative else None
+            disputes(user).decide(case_id, by=user.principal, accept=verdict == "accept", alternative=alt,
+                                  reason=reason)
+        except (DisputeError, GatewayError, ValueError) as exc:
+            return case_page(request, user, case_id, 400, error=str(exc))
+        raise _Redirect(f"/cases/{case_id}?done=case_decided")
+
+    @app.get("/cases/{case_id}/evidence.{fmt_}")
+    def case_evidence(request: Request, case_id: str, fmt_: str, session: Session = None) -> Response:
+        import json as _json
+
+        from verita_disputes import DisputeError
+        from verita_disputes.evidence import build_pack, pack_pdf
+
+        user = current(session)
+        try:
+            pack = build_pack(disputes(user).get(case_id), gw, settings.evidence)
+        except DisputeError as exc:
+            raise HTTPException(404, "No such case.") from exc
+        if fmt_ == "json":
+            return Response(_json.dumps(pack, indent=2, default=str), media_type="application/json",
+                            headers={"Content-Disposition": f'attachment; filename="{case_id}-evidence.json"'})
+        if fmt_ == "pdf":
+            return Response(pack_pdf(pack), media_type="application/pdf",
+                            headers={"Content-Disposition": f'attachment; filename="{case_id}-evidence.pdf"'})
+        raise HTTPException(404)
+
+    # ---- earned autonomy -----------------------------------------------------------------
+    def thresholds() -> Any:
+        from verita_disputes.autonomy import Thresholds
+
+        return settings.autonomy_thresholds or Thresholds()
+
+    @app.get("/autonomy", response_class=HTMLResponse)
+    def autonomy(request: Request, session: Session = None) -> HTMLResponse:
+        from verita_disputes.autonomy import clause_id, slices
+
+        user = current(session)
+        t = thresholds()
+        rows = [(s, *s.verdict(t), clause_id(s) if s.action in {"reverse_payment", "reject_dispute"} else "")
+                for s in slices(disputes(user).store.shadow(user.tenant_id))]
+        earned = [(p.action.name, c) for p in gw.policies(user.tenant_id) for c in p.policy.clauses
+                  if c.id.startswith(("DR-A-", "DJ-A-"))]
+        return render(request, "autonomy.html", user, rows=rows, t=t, earned=earned)
+
+    @app.post("/autonomy/propose")
+    def autonomy_propose(request: Request, session: Session = None, csrf: Annotated[str, Form()] = "",
+                         key: Annotated[str, Form()] = "", withdraw: Annotated[str, Form()] = "") -> Response:
+        from verita_disputes.autonomy import demotion_candidate, promotion_candidate, slices
+
+        user = current(session, admin=True)
+        check_csrf(user, csrf)
+        try:
+            if withdraw:
+                action = "reverse_payment" if withdraw.startswith("DR-") else "reject_dispute"
+                active = gw.policy(user.tenant_id, action)
+                if active is None:
+                    raise ProposalError("No active policy for that action.")
+                text = demotion_candidate(active.source, withdraw)
+                note = f"Withdraw earned autonomy {withdraw}: back to shadow mode for this slice."
+            else:
+                match = [s for s in slices(disputes(user).store.shadow(user.tenant_id)) if s.key == key]
+                if not match:
+                    raise ProposalError("No such slice.")
+                s = match[0]
+                ok, why = s.verdict(thresholds())
+                if not ok:
+                    raise ProposalError(why)
+                action = s.action
+                current_policy = gw.policy(user.tenant_id, action)
+                if current_policy is None:
+                    raise ProposalError("No active policy for that action.")
+                text = promotion_candidate(current_policy.source, s)
+                note = (f"Earned autonomy for {s.rail} / {s.scenario} / {s.band}: {s.samples} shadow decisions, "
+                        f"{s.agreement:.1%} agreement, {s.costly_errors} costly errors, {len(s.reviewers)} reviewers.")
+            p = book.propose(user.tenant_id, action, text, proposer=user.principal, note=note,
+                             segment_by=["case.band"])
+        except (ProposalError, PolicyError, ValueError) as exc:
+            from verita_disputes.autonomy import clause_id
+
+            t = thresholds()
+            rows = [(s, *s.verdict(t), clause_id(s)) for s in slices(disputes(user).store.shadow(user.tenant_id))]
+            return render(request, "autonomy.html", user, 400, rows=rows, t=t, earned=[], error=str(exc))
+        raise _Redirect(f"/proposals/{p.id}?done=autonomy_proposed")
 
     # ---- controls and evidence ---------------------------------------------------------
     @app.get("/controls", response_class=HTMLResponse)

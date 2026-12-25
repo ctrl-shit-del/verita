@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% set nav = 'cases' %}
+{% block title %}Cases{% endblock %}
+{% block body %}
+<div class="head"><h1>Failed-payment cases</h1>
+  <div><a class="button {{ 'primary' if show == 'open' }}" href="{{ base }}/cases">Open</a><a class="button {{ 'primary' if show == 'closed' }}" href="{{ base }}/cases?show=closed">Closed</a></div></div>
+<div class="stats five">
+  <div><span>{{ stats.open }}</span>open cases</div>
+  <div class="{{ 'warnbox' if stats.due_today }}"><span>{{ stats.due_today }}</span>due today</div>
+  <div class="{{ 'bad' if stats.late }}"><span>{{ stats.late }}</span>past the deadline</div>
+  <div class="{{ 'bad' if stats.accruing }}"><span>₹{{ stats.accruing | fmt }}</span>compensation accrued</div>
+  <div><span>{{ stats.waiting }}</span>waiting for a person</div>
+</div>
+{% if rows %}
+<table class="list">
+  <thead><tr><th>Case</th><th>UTR</th><th>Rail</th><th class="num">Amount</th><th>What happened</th><th>Recommended</th><th>Deadline</th><th>Status</th></tr></thead>
+  <tbody>
+  {% for c in rows %}
+    <tr>
+      <td><a href="{{ base }}/cases/{{ c.case_id }}">{{ c.case_id }}</a>{% if c.complaints | length > 1 %} <span class="pill">{{ c.complaints | length }} complaints</span>{% endif %}</td>
+      <td class="mono">{{ c.utr }}</td>
+      <td>{{ c.rail.value }}</td>
+      <td class="num">{{ ((c.amount_paise or 0) / 100) | fmt }}</td>
+      <td>{% if c.reconciliation %}<span class="outcome o-{{ c.reconciliation.outcome.value }}">{{ c.reconciliation.outcome.value | replace('_', ' ') }}</span>{% endif %}</td>
+      <td>{{ c.recommendation.action.value | replace('_', ' ') if c.recommendation }}</td>
+      <td>{% if c.deadline %}{% if c.deadline.days_late > 0 %}<span class="state s-failed">{{ c.deadline.days_late }}d late · ₹{{ c.deadline.compensation_due }}</span>{% elif c.deadline.days_left == 0 %}<span class="state s-awaiting_approval">due today</span>{% else %}{{ c.deadline.due.strftime('%d %b') }} <span class="muted">({{ c.deadline.days_left }}d)</span>{% endif %}{% else %}<span class="muted">—</span>{% endif %}</td>
+      <td><span class="state s-{{ c.status.value }}">{{ c.status.value | replace('_', ' ') }}</span></td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}<p class="empty">No {{ show }} cases.</p>{% endif %}
+<p class="fine">Sorted by deadline. Clocks follow the RBI Digital Payments – Customer Protection Directions, 2026 (stored as data in policies/regulatory).</p>
+{% endblock %}

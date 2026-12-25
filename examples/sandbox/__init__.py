@@ -12,7 +12,16 @@ from typing import Any
 
 from verita_agent import AgentRuntime, Chunk, DirectoryContextProvider, HybridRetriever, ModelProvider, Toolbox
 from verita_connectors.helpdesk import BuiltinHelpdesk, HelpdeskAdapter, HelpdeskConnector
+from verita_disputes import (
+    DisputeConnector,
+    DisputeContextProvider,
+    DisputeService,
+    MockDisputePortal,
+    MockPaymentOps,
+    TatTable,
+)
 from verita_gateway import (
+    ChainedContextProvider,
     ExecutionResult,
     Gateway,
     InMemoryEvidenceStore,
@@ -22,6 +31,8 @@ from verita_gateway import (
     TokenSigner,
     TokenVerifier,
 )
+
+from .disputes_data import _post_reversal, dispute_sources
 
 ROOT = Path(__file__).resolve().parents[2]
 TENANT = "acme-lending"
@@ -155,19 +166,23 @@ class World:
     directory: Directory
     toolbox: Toolbox
     razorpay: Any = None  # MockRazorpay when payments="razorpay"
+    disputes: Any = None  # verita_disputes.DisputeService
+    dispute_ops: Any = None  # MockPaymentOps
+    dispute_portal: Any = None  # MockDisputePortal
 
 
 def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None, payments: str = "sandbox", *,
                 tenant: str = TENANT, pg_dsn: str | None = None, reuse: World | None = None,
-                **runtime_kw: Any) -> World:
+                dispute_clock: Any = None, **runtime_kw: Any) -> World:
     """Build the sandbox. `pg_dsn` puts the gateway's state in Postgres; `reuse` keeps the previous world's
     directory, helpdesk and mock providers, which is how tests simulate a server restart."""
     reg = PolicyRegistry.from_directory(ROOT / "policies" / "fintech")
-    core = PolicyRegistry.from_directory(ROOT / "policies" / "core")
-    for action in core.actions():
-        compiled = core.get(action.name)
-        assert compiled is not None
-        reg.add(compiled)
+    for folder in ("core", "disputes"):
+        extra = PolicyRegistry.from_directory(ROOT / "policies" / folder)
+        for action in extra.actions():
+            compiled = extra.get(action.name)
+            assert compiled is not None
+            reg.add(compiled)
     directory = reuse.directory if reuse else Directory()
     desk = reuse.helpdesk if reuse else (helpdesk or BuiltinHelpdesk())
     hconn = HelpdeskConnector(desk)
@@ -207,17 +222,34 @@ def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None
     else:
         store, evidence, nonces = InMemoryRequestStore(), InMemoryEvidenceStore(), InMemoryNonceStore()
         governance = None
+    # disputes: sample settlement files, mock back office and dispute portal
+    sources = reuse.disputes.sources if reuse and reuse.disputes else dispute_sources(clock=dispute_clock)
+    ops = reuse.dispute_ops if reuse and reuse.dispute_ops else MockPaymentOps(on_reversal=_post_reversal(sources))
+    portal = reuse.dispute_portal if reuse and reuse.dispute_portal else MockDisputePortal()
+    holder: dict[str, Any] = {}
     gateway = Gateway(
         registries={tenant: reg}, store=store, evidence=evidence, signer=signer,
         verifier=TokenVerifier(signer.public_key, nonces),
-        connectors={"refund_payment": refund_connector, **dict.fromkeys(HelpdeskConnector.ACTIONS, hconn)},
-        context_provider=DirectoryContextProvider(directory, skip_actions=set(HelpdeskConnector.ACTIONS)),
+        connectors={"refund_payment": refund_connector, **dict.fromkeys(HelpdeskConnector.ACTIONS, hconn),
+                    **dict.fromkeys(DisputeConnector.ACTIONS, DisputeConnector(ops, portal))},
+        context_provider=ChainedContextProvider(
+            DisputeContextProvider(lambda t: holder.get(t)),
+            DirectoryContextProvider(directory, skip_actions=set(HelpdeskConnector.ACTIONS))),
         governance=governance,
     )
+    case_store: Any = None
+    if pg_dsn:
+        from verita_disputes import PostgresCaseStore
+
+        case_store = PostgresCaseStore(pg_dsn)
+    disputes = DisputeService(tenant_id=tenant, gateway=gateway, sources=sources,
+                              tat=TatTable.load(ROOT / "policies" / "regulatory" / "rbi-dpcp-2026.yaml"),
+                              store=case_store, clock=dispute_clock)
+    holder[tenant] = disputes
     toolbox = Toolbox(gateway=gateway, directory=directory, helpdesk=hconn, knowledge=HybridRetriever.build(ARTICLES),
                       allowed_actions={"refund_payment"}, connectors={"refund_payment": refund_connector})
     runtime = AgentRuntime(provider, toolbox, company="Acme Lending", commitments=("refund", "prepay"), **runtime_kw)
-    return World(runtime, gateway, evidence, desk, sandbox_payments, directory, toolbox, rz)
+    return World(runtime, gateway, evidence, desk, sandbox_payments, directory, toolbox, rz, disputes, ops, portal)
 
 
 def payments_kind(name: str) -> bool:

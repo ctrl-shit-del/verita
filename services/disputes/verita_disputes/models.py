@@ -1,0 +1,177 @@
+"""Dispute cases for failed digital payments.
+
+A case is keyed by the payment's reference (UTR for UPI/IMPS, RRN for card and ATM). Every
+complaint about the same payment, from any channel or dispute portal, joins the same case, so the
+team works one case instead of chasing duplicates.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime
+from enum import StrEnum
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+
+class Rail(StrEnum):
+    UPI_P2P = "upi_p2p"
+    UPI_P2M = "upi_p2m"
+    IMPS = "imps"
+    ATM = "atm"
+    CARD_POS = "card_pos"
+
+
+class Scenario(StrEnum):
+    BENEFICIARY_NOT_CREDITED = "beneficiary_not_credited"
+    MERCHANT_NOT_CONFIRMED = "merchant_not_confirmed"
+    CASH_NOT_DISPENSED = "cash_not_dispensed"
+
+
+DEFAULT_SCENARIO = {
+    Rail.UPI_P2P: Scenario.BENEFICIARY_NOT_CREDITED,
+    Rail.IMPS: Scenario.BENEFICIARY_NOT_CREDITED,
+    Rail.UPI_P2M: Scenario.MERCHANT_NOT_CONFIRMED,
+    Rail.CARD_POS: Scenario.MERCHANT_NOT_CONFIRMED,
+    Rail.ATM: Scenario.CASH_NOT_DISPENSED,
+}
+
+
+class Outcome(StrEnum):
+    """What reconciliation established about the payment."""
+
+    NOT_CREDITED = "not_credited"  # debited, never reached the beneficiary, not yet reversed: reversal due
+    CREDITED = "credited"  # the beneficiary or merchant was credited: the complaint can be rejected with proof
+    ALREADY_REVERSED = "already_reversed"  # money is back with the customer
+    PENDING = "pending"  # not enough data yet (settlement file not received)
+    CONFLICT = "conflict"  # sources disagree: a person must look
+    NOT_FOUND = "not_found"  # no debit for this reference in the ledger
+
+
+class Action(StrEnum):
+    REVERSE = "reverse_payment"
+    REJECT = "reject_dispute"
+    RAISE_PARTNER = "raise_partner_dispute"
+    WAIT = "wait_for_data"
+    ESCALATE = "escalate_to_team"
+    CLOSE = "close_no_action"
+
+
+class CaseStatus(StrEnum):
+    OPEN = "open"
+    RECOMMENDED = "recommended"
+    AWAITING_DECISION = "awaiting_decision"
+    WAITING_ON_PARTNER = "waiting_on_partner"
+    RESOLVED = "resolved"
+    REJECTED = "rejected"
+    ESCALATED = "escalated"
+
+
+class Complaint(BaseModel):
+    channel: str  # whatsapp | email | widget | app | udir | branch | ...
+    reference: str  # the channel's own id (ticket, message, portal complaint number)
+    received_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    text: str = ""
+    customer_id: str | None = None
+
+
+class SourceRecord(BaseModel):
+    """One line from one system about the payment, with where it came from."""
+
+    source: str  # ledger | gateway | switch | settlement
+    utr: str
+    rrn: str = ""
+    amount_paise: int
+    status: str  # normalised: debited | reversed | success | failed | pending | credited | not_credited
+    at: str = ""
+    file: str = ""
+    line: int = 0
+    file_sha256: str = ""
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
+class Finding(BaseModel):
+    rule: str  # RC-x, the reconciliation rule that fired
+    text: str
+    evidence: list[str] = Field(default_factory=list)  # "source:file#line"
+
+
+class Reconciliation(BaseModel):
+    outcome: Outcome
+    rule: str
+    findings: list[Finding]
+    statuses: dict[str, str]  # source -> normalised status ("missing" when absent)
+    sources_seen: int
+    sources_agree: int  # how many sources support the outcome
+    amount_paise: int | None = None
+    amount_mismatch: bool = False
+    records: list[SourceRecord] = Field(default_factory=list)
+
+
+class Deadline(BaseModel):
+    rule_id: str
+    citation: str
+    reference: str
+    due: date
+    days_left: int
+    days_late: int
+    compensation_per_day: int
+    compensation_due: int
+    obligated_party: str
+
+    @property
+    def breached(self) -> bool:
+        return self.days_late > 0
+
+    @property
+    def at_risk(self) -> bool:
+        return not self.breached and self.days_left <= 0
+
+
+class Recommendation(BaseModel):
+    action: Action
+    because: str
+    rule: str  # the recommendation rule (RA-x)
+    cites: list[str]  # regulation rule id, reconciliation rule, evidence refs
+
+
+class Case(BaseModel):
+    case_id: str
+    tenant_id: str
+    utr: str
+    rail: Rail
+    scenario: Scenario
+    amount_paise: int | None = None
+    customer_id: str | None = None
+    txn_date: date | None = None
+    status: CaseStatus = CaseStatus.OPEN
+    complaints: list[Complaint] = Field(default_factory=list)
+    reconciliation: Reconciliation | None = None
+    deadline: Deadline | None = None
+    recommendation: Recommendation | None = None
+    request_id: str | None = None  # gateway request for the current action
+    partner_reference: str | None = None
+    resolution: str | None = None
+    history: list[dict[str, Any]] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+    def log(self, event: str, **detail: Any) -> None:
+        self.history.append({"at": datetime.now(UTC).isoformat(), "event": event, **detail})
+        self.updated_at = datetime.now(UTC)
+
+    @property
+    def amount_band(self) -> str:
+        return amount_band(self.amount_paise)
+
+
+BANDS = [(50_000, "up to 500"), (200_000, "501-2,000"), (1_000_000, "2,001-10,000"), (5_000_000, "10,001-50,000")]
+
+
+def amount_band(paise: int | None) -> str:
+    if paise is None:
+        return "unknown"
+    for limit, label in BANDS:
+        if paise <= limit:
+            return label
+    return "above 50,000"

@@ -1,0 +1,353 @@
+"""Dispute operations: intake -> reconcile -> clock -> recommend -> governed action -> proof.
+
+Money decisions are deterministic: reconciliation rules (RC-x) establish what happened, recommendation
+rules (RA-x) map that to an action, and the policy gateway decides who must confirm it. A language
+model may help read complaints or write to customers, but never decides whether money moves.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import threading
+from collections.abc import Callable
+from datetime import UTC, date, datetime
+from typing import Any
+
+from verita_gateway import DecisionRequest, Gateway, GatewayError, RequestState
+
+from .deadlines import TatTable
+from .models import (
+    DEFAULT_SCENARIO,
+    Action,
+    Case,
+    CaseStatus,
+    Complaint,
+    Outcome,
+    Rail,
+    Recommendation,
+    Scenario,
+    SourceRecord,
+)
+from .recon import Sources, reconcile
+from .store import CaseStore, InMemoryCaseStore, ShadowRecord
+
+ENGINE = "dispute-engine"
+GOVERNED = {Action.REVERSE, Action.REJECT, Action.RAISE_PARTNER}
+
+
+class DisputeError(Exception):
+    pass
+
+
+def recommend(case: Case) -> Recommendation:
+    rec, dl = case.reconciliation, case.deadline
+    assert rec is not None
+    evidence = [e for f in rec.findings for e in f.evidence]
+    reg = [dl.rule_id] if dl else []
+    if rec.outcome is Outcome.NOT_CREDITED:
+        return Recommendation(action=Action.REVERSE, rule="RA-1", cites=[*reg, rec.rule, *evidence],
+                              because="The customer was debited and the beneficiary never credited; the regulation "
+                                      "requires the money back" + (f" by {dl.due:%d %b}." if dl else "."))
+    if rec.outcome is Outcome.CREDITED:
+        return Recommendation(action=Action.REJECT, rule="RA-2", cites=[rec.rule, *evidence],
+                              because="Settlement shows the beneficiary received the money; close with the proof.")
+    if rec.outcome is Outcome.ALREADY_REVERSED:
+        return Recommendation(action=Action.CLOSE, rule="RA-3", cites=[rec.rule, *evidence],
+                              because="The money is already back with the customer; tell them when it was posted.")
+    if rec.outcome is Outcome.PENDING:
+        if dl is not None and dl.days_left <= 0:
+            return Recommendation(action=Action.RAISE_PARTNER, rule="RA-4b", cites=[*reg, rec.rule, *evidence],
+                                  because="The outcome isn't final and the deadline is today or past; chase the "
+                                          "partner through the dispute portal now.")
+        return Recommendation(action=Action.WAIT, rule="RA-4a", cites=[*reg, rec.rule],
+                              because="Waiting for the settlement file; the deadline isn't close yet.")
+    if rec.outcome is Outcome.CONFLICT:
+        return Recommendation(action=Action.ESCALATE, rule="RA-5", cites=[rec.rule, *evidence],
+                              because="Sources disagree; a person must decide which one is right.")
+    return Recommendation(action=Action.ESCALATE, rule="RA-6", cites=[rec.rule],
+                          because="No debit found for this reference; ask the customer to check the UTR.")
+
+
+class DisputeService:
+    def __init__(self, *, tenant_id: str, gateway: Gateway, sources: Sources, tat: TatTable,
+                 store: CaseStore | None = None, clock: Callable[[], datetime] | None = None,
+                 notify: Callable[[Case, str], None] | None = None) -> None:
+        self.tenant_id, self.gateway, self.sources, self.tat = tenant_id, gateway, sources, tat
+        self.store = store or InMemoryCaseStore()
+        self.clock = clock or (lambda: datetime.now(UTC))
+        self.notify = notify  # tell the customer (channel outbox); optional
+        self._lock = threading.Lock()
+
+    # ---- intake -----------------------------------------------------------------------
+    def intake(self, complaint: Complaint, *, utr: str, rail: Rail, scenario: Scenario | None = None,
+               txn_date: date | None = None) -> Case:
+        """Open a case, or join an existing one for the same payment reference."""
+        utr = utr.strip().upper()
+        if not utr:
+            raise DisputeError("a payment reference (UTR or RRN) is needed")
+        with self._lock:
+            case = self.store.by_utr(self.tenant_id, utr)
+            if case is None:
+                case_id = "DSP-" + hashlib.sha256(f"{self.tenant_id}:{utr}".encode()).hexdigest()[:10].upper()
+                case = Case(case_id=case_id, tenant_id=self.tenant_id, utr=utr, rail=rail,
+                            scenario=scenario or DEFAULT_SCENARIO[rail], txn_date=txn_date,
+                            customer_id=complaint.customer_id)
+                case.log("opened", channel=complaint.channel, reference=complaint.reference)
+            elif any(c.channel == complaint.channel and c.reference == complaint.reference for c in case.complaints):
+                return case  # same complaint delivered twice
+            else:
+                case.log("complaint_joined", channel=complaint.channel, reference=complaint.reference)
+            case.complaints.append(complaint)
+            case.customer_id = case.customer_id or complaint.customer_id
+            self.store.save(case)
+        return self.refresh(case.case_id)
+
+    def intake_portal_feed(self, data: bytes, *, channel: str = "udir") -> list[Case]:
+        """Complaints exported from a network or bank dispute portal (CSV: complaint_ref, utr, rail, raised_at,
+        remarks). They join the same cases as complaints from the app, WhatsApp or email."""
+        import csv
+        import io
+
+        out = []
+        for row in csv.DictReader(io.StringIO(data.decode("utf-8-sig"))):
+            r = {k.strip().lower(): (v or "").strip() for k, v in row.items() if k}
+            raised = datetime.fromisoformat(r["raised_at"]) if r.get("raised_at") else self.clock()
+            out.append(self.intake(Complaint(channel=channel, reference=r["complaint_ref"], text=r.get("remarks", ""),
+                                             received_at=raised), utr=r["utr"], rail=Rail(r["rail"])))
+        return out
+
+    # ---- reconcile, clock, recommend -------------------------------------------------------
+    def get(self, case_id: str) -> Case:
+        case = self.store.get(self.tenant_id, case_id)
+        if case is None:
+            raise DisputeError("no such case")
+        return case
+
+    def refresh(self, case_id: str) -> Case:
+        case = self.get(case_id)
+        if case.status in {CaseStatus.RESOLVED, CaseStatus.REJECTED}:
+            return case
+        recon = reconcile(self.sources.for_reference(case.utr))
+        debit = next((r for r in recon.records if r.source == "ledger" and r.status == "debited"), None)
+        if debit is not None:
+            case.amount_paise = debit.amount_paise
+            case.txn_date = case.txn_date or _date_of(debit)
+        case.reconciliation = recon
+        if case.txn_date is not None:
+            reversal = next((r for r in recon.records if r.source == "ledger" and r.status == "reversed"), None)
+            case.deadline = self.tat.deadline(case.rail, case.scenario, case.txn_date, now=self.clock(),
+                                              resolved_on=_date_of(reversal) if reversal else None)
+        previous = case.recommendation.action if case.recommendation else None
+        case.recommendation = recommend(case)
+        if case.recommendation.action is not previous:
+            case.log("recommended", action=case.recommendation.action.value, rule=case.recommendation.rule,
+                     outcome=recon.outcome.value)
+        if case.status is CaseStatus.OPEN or (case.status is CaseStatus.RECOMMENDED and previous is not None):
+            case.status = CaseStatus.RECOMMENDED
+        self.store.save(case)
+        return case
+
+    def refresh_all(self) -> list[Case]:
+        return [self.refresh(c.case_id) for c in self.store.cases(self.tenant_id)
+                if c.status not in {CaseStatus.RESOLVED, CaseStatus.REJECTED}]
+
+    # ---- acting ---------------------------------------------------------------------------
+    def facts(self, case: Case, author: str) -> dict[str, Any]:
+        rec, dl = case.reconciliation, case.deadline
+        return {
+            "recon": {"outcome": rec.outcome.value if rec else "unknown", "rule": rec.rule if rec else "",
+                      "sources_agree": rec.sources_agree if rec else 0,
+                      "sources_seen": rec.sources_seen if rec else 0,
+                      "amount_mismatch": rec.amount_mismatch if rec else True,
+                      "amount_paise": rec.amount_paise if rec and rec.amount_paise is not None else -1},
+            "deadline": {"days_left": dl.days_left if dl else 99, "days_late": dl.days_late if dl else 0,
+                         "compensation_due": dl.compensation_due if dl else 0, "rule": dl.rule_id if dl else ""},
+            "case": {"rail": case.rail.value, "scenario": case.scenario.value, "band": case.amount_band,
+                     "complaints": len(case.complaints)},
+            "author": {"kind": "engine" if author == ENGINE else "human"},
+        }
+
+    def _args(self, case: Case, action: Action, reason: str = "") -> dict[str, Any]:
+        base = {"case_id": case.case_id, "utr": case.utr}
+        if action is Action.REVERSE:
+            return {**base, "rail": case.rail.value, "amount_paise": case.amount_paise or 0}
+        if action is Action.REJECT:
+            return {**base, "reason": reason or (case.recommendation.because if case.recommendation else "")}
+        if action is Action.RAISE_PARTNER:
+            return {**base, "rail": case.rail.value, "amount_paise": case.amount_paise,
+                    "reason": reason or (case.recommendation.because if case.recommendation else "")}
+        raise DisputeError(f"{action.value} is not a governed action")
+
+    def submit(self, case_id: str) -> Case:
+        """Send the recommended action to the gateway. Shadow policy means a person usually confirms."""
+        case = self.refresh(case_id)
+        rec = case.recommendation
+        assert rec is not None
+        if case.request_id and self._pending(case.request_id):
+            return case
+        if rec.action is Action.WAIT:
+            return case
+        if rec.action is Action.ESCALATE:
+            case.status = CaseStatus.ESCALATED
+            case.log("escalated", because=rec.because)
+            self.store.save(case)
+            return case
+        if rec.action is Action.CLOSE:
+            return self._resolve(case, CaseStatus.RESOLVED, rec.because, by=ENGINE)
+        return self._decide(case, rec.action, ENGINE)
+
+    def _pending(self, request_id: str) -> bool:
+        try:
+            return self.gateway.get(self.tenant_id, request_id).state in {
+                RequestState.AWAITING_APPROVAL, RequestState.AWAITING_STEP_UP}
+        except GatewayError:
+            return False
+
+    def _decide(self, case: Case, action: Action, author: str, reason: str = "") -> Case:
+        out = self.gateway.decide(DecisionRequest(
+            tenant_id=self.tenant_id, action=action.value, args=self._args(case, action, reason),
+            context=self.facts(case, author), channel="disputes", subject=case.customer_id or case.utr,
+            requested_by=author))
+        case.request_id = out.decision.request_id
+        case.log("submitted", action=action.value, request_id=out.decision.request_id, tier=int(out.decision.tier),
+                 clause=out.decision.matched_clause, by=author)
+        if out.token:
+            return self._execute(case, out.decision.request_id, out.token, by=author)
+        case.status = (CaseStatus.AWAITING_DECISION if out.state is RequestState.AWAITING_APPROVAL
+                       else CaseStatus.ESCALATED)
+        self.store.save(case)
+        return case
+
+    def decide(self, case_id: str, *, by: str, accept: bool, alternative: Action | None = None,
+               reason: str) -> Case:
+        """A person confirms the recommendation or picks something else. Every decision is a shadow sample."""
+        case = self.get(case_id)
+        rec = case.recommendation
+        if rec is None or case.request_id is None or not self._pending(case.request_id):
+            raise DisputeError("nothing is waiting for a decision on this case")
+        if not reason.strip():
+            raise DisputeError("give a reason")
+        chosen = rec.action if accept else alternative
+        if chosen is None or (not accept and chosen is rec.action):
+            raise DisputeError("pick the action you'd take instead")
+        self.store.add_shadow(self.tenant_id, ShadowRecord(
+            case_id=case.case_id, rail=case.rail.value, scenario=case.scenario.value, band=case.amount_band,
+            recommended=rec.action.value, decided=chosen.value, decided_by=by, reason=reason,
+            at=self.clock().isoformat()))
+        if accept:
+            token = self.gateway.approve(self.tenant_id, case.request_id, approver=by, reason=reason)
+            return self._execute(case, case.request_id, token, by=by)
+        self.gateway.reject(self.tenant_id, case.request_id, approver=by, reason=f"override: {reason}")
+        case.log("overridden", recommended=rec.action.value, chosen=chosen.value, by=by, reason=reason)
+        if chosen in GOVERNED:
+            return self._decide(case, chosen, by, reason)  # the person's own action is governed too
+        if chosen is Action.ESCALATE:
+            case.status = CaseStatus.ESCALATED
+            self.store.save(case)
+            return case
+        return self._resolve(case, CaseStatus.RESOLVED, reason, by=by)
+
+    def case_for_request(self, request_id: str) -> Case | None:
+        return next((c for c in self.store.cases(self.tenant_id) if c.request_id == request_id), None)
+
+    def after_review(self, request_id: str, *, approved: bool, token: str | None, by: str, reason: str) -> bool:
+        """A person decided the request from the general approval queue instead of the case page."""
+        case = self.case_for_request(request_id)
+        if case is None or case.recommendation is None:
+            return False
+        decided = case.recommendation.action if approved else Action.ESCALATE
+        self.store.add_shadow(self.tenant_id, ShadowRecord(
+            case_id=case.case_id, rail=case.rail.value, scenario=case.scenario.value, band=case.amount_band,
+            recommended=case.recommendation.action.value, decided=decided.value, decided_by=by, reason=reason,
+            at=self.clock().isoformat()))
+        if approved and token:
+            self._execute(case, request_id, token, by=by)
+        else:
+            case.status = CaseStatus.ESCALATED
+            case.log("rejected_in_queue", by=by, reason=reason)
+            self.store.save(case)
+        return True
+
+    def _execute(self, case: Case, request_id: str, token: str, *, by: str) -> Case:
+        result = self.gateway.execute(self.tenant_id, request_id, token=token, idempotency_key=request_id)
+        action = self.gateway.get(self.tenant_id, request_id).request.action
+        if not result.ok:
+            case.status = CaseStatus.ESCALATED
+            case.log("action_failed", action=action, error=result.error, detail=result.detail)
+            self.store.save(case)
+            return case
+        case.log("executed", action=action, reference=result.reference, by=by)
+        if action == Action.RAISE_PARTNER.value:
+            case.partner_reference = result.reference
+            case.status = CaseStatus.WAITING_ON_PARTNER
+            self.store.save(case)
+            return case
+        status = CaseStatus.REJECTED if action == Action.REJECT.value else CaseStatus.RESOLVED
+        return self._resolve(case, status, f"{action}: {result.reference}", by=by)
+
+    def _resolve(self, case: Case, status: CaseStatus, resolution: str, *, by: str) -> Case:
+        case.status, case.resolution = status, resolution
+        if case.txn_date is not None:
+            case.deadline = self.tat.deadline(case.rail, case.scenario, case.txn_date,
+                                              resolved_on=self.tat.today(self.clock()), now=self.clock())
+        case.log("resolved", status=status.value, resolution=resolution, by=by)
+        self.store.save(case)
+        if (status is CaseStatus.RESOLVED and case.deadline and case.deadline.compensation_due > 0
+                and case.reconciliation and case.reconciliation.outcome is Outcome.NOT_CREDITED):
+            self._compensate(case)
+        if self.notify:
+            self.notify(case, status.value)
+        return self.get(case.case_id)
+
+    def _compensate(self, case: Case) -> None:
+        dl = case.deadline
+        assert dl is not None
+        out = self.gateway.decide(DecisionRequest(
+            tenant_id=self.tenant_id, action="pay_compensation", channel="disputes", requested_by=ENGINE,
+            subject=case.customer_id or case.utr,
+            args={"case_id": case.case_id, "utr": case.utr, "amount_rupees": dl.compensation_due,
+                  "days_late": dl.days_late},
+            context=self.facts(case, ENGINE)))
+        if out.token:
+            result = self.gateway.execute(self.tenant_id, out.decision.request_id, token=out.token,
+                                          idempotency_key=out.decision.request_id)
+            case.log("compensation", amount_rupees=dl.compensation_due, days_late=dl.days_late,
+                     reference=result.reference, ok=result.ok)
+        else:
+            case.log("compensation_held", amount_rupees=dl.compensation_due, request_id=out.decision.request_id)
+        self.store.save(case)
+
+
+def _date_of(r: SourceRecord) -> date | None:
+    try:
+        return datetime.fromisoformat(r.at.replace("Z", "+00:00")).date() if r.at else None
+    except ValueError:
+        return None
+
+
+class DisputeContextProvider:
+    """Right before money moves, reconcile again from the latest files.
+
+    If a settlement line arrived after the decision showing the beneficiary was credited, the
+    reversal's tier rises and the gateway blocks it.
+    """
+
+    ACTIONS = frozenset({"reverse_payment", "reject_dispute", "raise_partner_dispute", "pay_compensation"})
+
+    def __init__(self, service_for_tenant: Callable[[str], DisputeService | None]) -> None:
+        self.service_for_tenant = service_for_tenant
+
+    def fresh_context(self, request: DecisionRequest) -> dict[str, Any] | None:
+        if request.action not in self.ACTIONS:
+            return None
+        svc = self.service_for_tenant(request.tenant_id)
+        if svc is None:
+            return {"recon": {"outcome": "unknown", "sources_agree": 0, "amount_mismatch": True,
+                              "amount_paise": -1}}
+        case = svc.get(str(request.args["case_id"]))
+        recon = reconcile(svc.sources.for_reference(case.utr))
+        case.reconciliation = recon
+        if case.txn_date is not None and request.action == "pay_compensation":
+            case.deadline = svc.tat.deadline(case.rail, case.scenario, case.txn_date,
+                                             resolved_on=svc.tat.today(svc.clock()), now=svc.clock())
+        return svc.facts(case, request.requested_by)

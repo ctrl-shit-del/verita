@@ -66,6 +66,20 @@ class ContextProvider(Protocol):
         """
 
 
+class ChainedContextProvider:
+    """Ask several providers in order; the first one that knows the action answers."""
+
+    def __init__(self, *providers: ContextProvider) -> None:
+        self.providers = providers
+
+    def fresh_context(self, request: DecisionRequest) -> dict[str, Any] | None:
+        for provider in self.providers:
+            fresh = provider.fresh_context(request)
+            if fresh is not None:
+                return fresh
+        return None
+
+
 class RequestStore(Protocol):
     def put(self, record: RequestRecord) -> None: ...
 

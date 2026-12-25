@@ -1,5 +1,5 @@
 PY ?= python3
-export PYTHONPATH := packages/gateway:services/ledger:services/api:services/connectors:services/agent:services/channels:services/workspace:examples
+export PYTHONPATH := packages/gateway:services/ledger:services/api:services/connectors:services/agent:services/channels:services/workspace:services/disputes:examples
 
 .PHONY: check lint type test evals up down demo agent-demo channel-demo serve serve-channels guard
 
@@ -11,7 +11,7 @@ lint:
 type:
 	$(PY) -m mypy packages/gateway/verita_gateway services/ledger/verita_ledger services/api/verita_api \
 		services/connectors/verita_connectors services/agent/verita_agent services/channels/verita_channels \
-		services/workspace/verita_workspace
+		services/workspace/verita_workspace services/disputes/verita_disputes
 
 test:
 	$(PY) -m pytest -q

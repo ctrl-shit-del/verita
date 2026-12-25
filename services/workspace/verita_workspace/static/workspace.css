@@ -106,3 +106,21 @@ ul.sources { margin: 0; padding-left: 1.1rem; } ul.sources li { margin: .3rem 0;
 .card.internal { border-color: color-mix(in srgb, var(--warn) 35%, var(--line)); }
 .button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 .login .sso { display: block; text-align: center; margin-top: 1rem; }
+.stats.five { grid-template-columns: repeat(5, 1fr); margin-bottom: 1.2rem; }
+.stats .warnbox { background: var(--warn-bg); } .stats .warnbox span { color: var(--warn); }
+.outcome { border-radius: 4px; padding: .05rem .45rem; font-size: .8rem; font-weight: 600; background: var(--code); white-space: nowrap; }
+.o-not_credited { background: #e9f0fb; color: #2a5291; } .o-credited, .o-already_reversed { background: var(--ok-bg); color: var(--ok); }
+.o-conflict, .o-not_found { background: var(--bad-bg); color: var(--bad); } .o-pending { background: var(--warn-bg); color: var(--warn); }
+.st { font-weight: 600; font-size: .82rem; } .st-failed, .st-not_credited { color: var(--bad); } .st-success, .st-credited { color: var(--ok); } .st-pending { color: var(--warn); } .st-reversed { color: #2a5291; }
+.card.clock .big { font-size: 1.6rem; font-weight: 700; margin: .2rem 0; }
+.card.clock.late { border-color: color-mix(in srgb, var(--bad) 40%, var(--line)); } .card.clock.late .big { color: var(--bad); }
+.card.clock.today .big { color: var(--warn); }
+.s-resolved { background: var(--ok-bg); color: var(--ok); } .s-recommended, .s-awaiting_decision, .s-waiting_on_partner { background: var(--warn-bg); color: var(--warn); }
+.clause + .clause { margin-left: .15rem; }
+button.small { padding: .25rem .6rem; margin-top: 0; font-size: .82rem; }
+.badtxt { color: var(--bad); font-weight: 700; }
+.head .button + .button { margin-left: .3rem; }
+.head.spaced { margin-top: 2rem; }
+.grid > * { min-width: 0; }
+.card { overflow-x: auto; }
+.list td a { white-space: nowrap; }

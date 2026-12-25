@@ -39,7 +39,8 @@ class ReplayView:
 
     @classmethod
     def of(cls, report: ReplayReport, limit: int = 50) -> ReplayView:
-        changes = [{"request_id": r.case.request_id, "amount": r.case.args.get("amount"),
+        changes = [{"request_id": r.case.request_id,
+                    "amount": r.case.args.get("amount", r.case.args.get("amount_paise")),
                     "channel": r.case.channel, "from_tier": int(r.case.original_tier),
                     "from_clause": r.case.original_clause or "default", "to_tier": int(r.new_tier),
                     "to_clause": r.new_clause or "default", "direction": r.direction}
@@ -119,7 +120,14 @@ def run_replay(gateway: Gateway, evidence: EvidenceStore, tenant_id: str, candid
                segment_by: list[str] | None = None) -> ReplayView:
     cases, erased = cases_from_evidence(evidence.records(tenant_id), evidence.payloads(tenant_id),
                                         candidate.action.name)
-    return ReplayView.of(replay(candidate, cases, skipped_erased=erased, segment_by=segment_by))
+    paise = "amount_paise" in candidate.action.required_args
+    view = ReplayView.of(replay(candidate, cases, skipped_erased=erased, segment_by=segment_by,
+                                amount_arg="amount_paise" if paise else "amount"))
+    if paise:  # show rupees
+        view.newly_automatic_amount /= 100
+        for c in view.changes:
+            c["amount"] = (c["amount"] or 0) / 100
+    return view
 
 
 class ProposalBook:
