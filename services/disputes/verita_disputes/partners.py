@@ -14,7 +14,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from verita_gateway import ExecutionResult, ProviderCheck
+from verita_gateway import ExecutionResult, NotSent, ProviderCheck
 
 
 class DisputePortal(Protocol):
@@ -28,6 +28,7 @@ class PaymentOps(Protocol):
 
     def credit_compensation(self, *, utr: str, amount_rupees: int, idempotency_key: str) -> str: ...
 
+    # Raise verita_gateway.NotSent when nothing reached the back office. Any other error counts as "it may have posted".
     # Optional: `find_posting(idempotency_key) -> str | None`, the posting made for that key. With it, the workspace
     # can check an unclear outcome with the back office.
 
@@ -102,7 +103,7 @@ class DisputeConnector:
             rail = str(args["rail"]) if action == "raise_partner_dispute" else ""
             case_id = str(args["case_id"]) if action == "reject_dispute" else ""
         except (KeyError, TypeError, ValueError) as exc:
-            return ExecutionResult(ok=False, error=f"bad arguments: {type(exc).__name__}")
+            raise NotSent(f"bad arguments: {type(exc).__name__}") from exc
         if action == "reverse_payment":
             ref = self.ops.reverse(utr=utr, amount_paise=paise, idempotency_key=idempotency_key)
         elif action == "pay_compensation":

@@ -18,6 +18,7 @@ from .execution import (
     InMemoryRequestStore,
     InvalidTransition,
     NotFound,
+    NotSent,
 )
 from .governance import GovernanceStore, InMemoryGovernanceStore, PublishedPolicy
 from .models import (
@@ -60,6 +61,7 @@ __all__ = [
     "InMemoryRequestStore",
     "InvalidTransition",
     "NotFound",
+    "NotSent",
     "Policy",
     "PolicyError",
     "PolicyRegistry",

@@ -174,3 +174,11 @@ def test_the_api_sweeps_while_it_runs(env, monkeypatch) -> None:  # type: ignore
     with client:  # entering the client starts the app the way a server does
         assert swept.wait(5)
     assert not any(t.name == "verita-sweeper" for t in threading.enumerate())
+
+
+def test_a_caller_can_report_an_unknown_outcome(env) -> None:  # type: ignore[no-untyped-def]
+    client, _ = env
+    d = decide(client, 300)
+    r = client.post(f"/v1/executions/{d['request_id']}/result", headers=h("agent-key", "k"),
+                    json={"token": d["token"], "ok": False, "error": "timeout", "outcome_unknown": True})
+    assert r.json()["state"] == "needs_reconciliation" and decide(client, 300)["repeat"]

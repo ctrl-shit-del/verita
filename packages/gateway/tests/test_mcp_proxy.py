@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -127,3 +128,17 @@ def test_injected_arguments_cannot_raise_autonomy() -> None:
 
     res = run(go())
     assert res.status == "awaiting_approval" and calls == []
+
+
+@pytest.mark.parametrize("flag", ["is_error", "isError"])  # SDK versions spell it differently
+def test_a_tool_error_is_unknown_not_a_plain_failure(flag: str) -> None:
+    class Breaks:
+        async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
+            return SimpleNamespace(content=[], **{flag: True})
+
+    g, _, _ = make_gateway()
+    proxy = GovernedToolProxy(g, "t1", Breaks())
+    res = run(proxy.call("refund_payment", {"payment_id": "pay_1", "amount": 300}, context=ctx()))
+    assert res.status == "needs_reconciliation"
+    again = run(proxy.call("refund_payment", {"payment_id": "pay_1", "amount": 300}, context=ctx()))
+    assert again.status == "already_open"

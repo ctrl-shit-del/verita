@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from typing import Any
+
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -12,6 +15,7 @@ from verita_connectors.payments import (
     verify_webhook,
 )
 from verita_connectors.payments.razorpay_mock import MockRazorpay, build_app
+from verita_gateway import NotSent
 
 KEY = "req_0123456789abcdef"
 
@@ -139,3 +143,59 @@ def test_check_admits_when_it_cannot_tell() -> None:
     full = conn.check("refund_payment", {"payment_id": "pay_A1"}, KEY)
     assert full is not None and full.found is None
     assert conn.check("something_else", {}, KEY) is None
+
+
+# ---- not sent, refused, or unknown -------------------------------------------------------------
+class Wire:
+    """Answers each POST with the next scripted error or response; GET goes to the mock."""
+
+    def __init__(self, rz: MockRazorpay, *script: Any) -> None:
+        self.real, self.script, self.posts = TestClient(build_app(rz)), list(script), 0
+
+    def post(self, url: str, **kw: Any) -> Any:
+        self.posts += 1
+        step = self.script.pop(0) if self.script else None
+        if step == "lost":  # it arrives, the answer doesn't
+            self.real.post(url, **kw)
+            raise httpx.ReadTimeout("slow")
+        if isinstance(step, Exception):
+            raise step
+        return httpx.Response(step, json={"error": {"description": "no"}}) if step else self.real.post(url, **kw)
+
+    def get(self, url: str, **kw: Any) -> Any:
+        return self.real.get(url, **kw)
+
+
+def wired(*script: Any) -> tuple[Any, MockRazorpay, Wire]:
+    rz = MockRazorpay()
+    rz.add_payment("pay_A1", 1500)
+    wire = Wire(rz, *script)
+    conn = RazorpayRefundConnector(rz.key_id, rz.key_secret, base_url="http://testserver", client=wire,  # type: ignore[arg-type]
+                                   sleep=lambda _s: None)
+    return conn.execute("refund_payment", {"payment_id": "pay_A1", "amount": 400}, KEY), rz, wire
+
+
+@pytest.mark.parametrize("script", [
+    [httpx.ConnectError("refused")] * 3, [httpx.ConnectTimeout("slow")] * 3, [429] * 3, [400], [401], [403]])
+def test_nothing_was_refunded_so_it_fails(script: list[Any]) -> None:
+    r, rz, _ = wired(*script)
+    assert not r.ok and not r.outcome_unknown and not rz.refunds
+
+
+@pytest.mark.parametrize("script", [
+    [httpx.ReadTimeout("slow")] * 3, [httpx.ReadError("reset")] * 3, [httpx.WriteError("reset")] * 3, [502] * 3,
+    [408] * 3, [409] * 3, [httpx.ReadTimeout("slow"), 400], [500, httpx.ConnectError("refused"), 401]])
+def test_it_may_have_been_refunded_so_it_is_unknown(script: list[Any]) -> None:
+    r, _, wire = wired(*script)
+    assert not r.ok and r.outcome_unknown and wire.posts == len(script)
+
+
+def test_the_status_check_settles_an_unclear_refund() -> None:
+    r, rz, _ = wired("lost", 503, 503)
+    assert r.ok and r.reference in rz.refunds and r.detail["confirmed_by"] == "status check"
+    assert len(rz.refunds) == 1
+
+
+def test_missing_keys_fail_before_anything_is_sent() -> None:
+    with pytest.raises(NotSent, match="not configured"):
+        RazorpayRefundConnector("", "").execute("refund_payment", {"payment_id": "pay_A1", "amount": 1}, KEY)

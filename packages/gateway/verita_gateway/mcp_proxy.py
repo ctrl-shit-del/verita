@@ -29,7 +29,7 @@ class ToolCaller(Protocol):
 
 
 def _to_result(raw: Any) -> ExecutionResult:
-    is_error = bool(getattr(raw, "is_error", False))
+    is_error = bool(getattr(raw, "is_error", False) or getattr(raw, "isError", False))  # SDK versions differ
     structured = getattr(raw, "structured_content", None)
     texts = [getattr(c, "text", "") for c in getattr(raw, "content", []) or [] if getattr(c, "type", "") == "text"]
     detail: dict[str, Any] = {"text": "\n".join(t for t in texts if t)}
@@ -45,7 +45,9 @@ class McpToolConnector:
         self._downstream = downstream
 
     async def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult:
-        return _to_result(await self._downstream.call_tool(action, args))
+        result = _to_result(await self._downstream.call_tool(action, args))
+        # A tool error doesn't say how far the tool got, so it can't count as "nothing happened".
+        return result if result.ok else result.model_copy(update={"outcome_unknown": True})
 
 
 @dataclass

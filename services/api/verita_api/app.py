@@ -103,6 +103,7 @@ class ReportIn(BaseModel):
     reference: str | None = None
     detail: dict[str, Any] = Field(default_factory=dict)
     error: str | None = None
+    outcome_unknown: bool = False  # not ok, but it may have gone through: a person has to check
 
 
 class KillIn(BaseModel):
@@ -195,7 +196,8 @@ def create_app(settings: Settings) -> FastAPI:
     def report(request_id: str, body: ReportIn, idempotency_key: Annotated[str, Header()],
                key: ApiKey = auth("agent")) -> dict[str, Any]:
         reported: Connector = ReportedResult(ExecutionResult(ok=body.ok, reference=body.reference,
-                                                             detail=body.detail, error=body.error))
+                                                             detail=body.detail, error=body.error,
+                                                             outcome_unknown=body.outcome_unknown and not body.ok))
         result = gw.execute(key.tenant_id, request_id, token=body.token, idempotency_key=idempotency_key,
                             connector=reported)
         state = gw.get(key.tenant_id, request_id).state.value

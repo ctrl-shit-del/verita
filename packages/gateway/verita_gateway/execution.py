@@ -57,6 +57,13 @@ class InvalidTransition(GatewayError):
     pass
 
 
+class NotSent(Exception):
+    """A connector raises this when it is certain nothing reached the provider: bad arguments, missing
+    configuration, no connection. The request fails and its target is free again. The message goes into evidence.
+
+    Any other exception means the action may have happened, and the request waits for a person."""
+
+
 class Connector(Protocol):
     """May also offer `check(action, args, idempotency_key) -> ProviderCheck | None`: a read that says whether that
     attempt happened, or None if there is nothing to ask. Closing a reconciliation uses it."""
@@ -184,7 +191,9 @@ _STATE_FOR_TIER = {
 }
 
 
-def _unknown(exc: BaseException) -> ExecutionResult:
+def _outcome_of(exc: BaseException) -> ExecutionResult:
+    if isinstance(exc, NotSent):
+        return ExecutionResult(ok=False, error=f"not_sent: {exc}")
     return ExecutionResult(ok=False, error=f"connector_error: {type(exc).__name__}", outcome_unknown=True)
 
 
@@ -460,7 +469,7 @@ class Gateway:
         try:
             result = conn.execute(rec.decision.action, rec.request.args, idempotency_key)
         except BaseException as exc:  # also interrupts: the call may have gone through
-            result = self._complete(rec, idempotency_key, _unknown(exc))
+            result = self._complete(rec, idempotency_key, _outcome_of(exc))
             if not isinstance(exc, Exception):
                 raise
             return result
@@ -475,7 +484,7 @@ class Gateway:
         try:
             result = await connector.execute(rec.decision.action, rec.request.args, idempotency_key)
         except BaseException as exc:  # also cancellation: the call may have gone through
-            result = self._complete(rec, idempotency_key, _unknown(exc))
+            result = self._complete(rec, idempotency_key, _outcome_of(exc))
             if not isinstance(exc, Exception):
                 raise
             return result

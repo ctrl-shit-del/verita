@@ -25,14 +25,9 @@ from typing import Any
 
 import httpx
 
-from verita_gateway import ExecutionResult, ProviderCheck
+from verita_gateway import ExecutionResult, NotSent, ProviderCheck
 
-try:  # Starlette's TestClient is built on httpx2; production uses httpx.
-    import httpx2
-
-    _TRANSPORT_ERRORS: tuple[type[Exception], ...] = (httpx.TransportError, httpx2.TransportError)
-except ImportError:  # pragma: no cover
-    _TRANSPORT_ERRORS = (httpx.TransportError,)
+from ..transport import NOT_SENT_ERRORS, TRANSPORT_ERRORS, refused
 
 API_BASE = "https://api.razorpay.com"
 _PAGE = 100  # the most Razorpay returns at once
@@ -58,6 +53,13 @@ def from_paise(paise: int) -> float:
     return paise / 100
 
 
+def _reason(resp: httpx.Response) -> str:
+    try:
+        return str(resp.json()["error"]["description"])
+    except (ValueError, KeyError, TypeError):
+        return resp.text[:200]
+
+
 class RazorpayRefundConnector:
     """Gateway connector for the `refund_payment` action."""
 
@@ -68,11 +70,14 @@ class RazorpayRefundConnector:
         self._client = client or httpx.Client(timeout=timeout)
         token = base64.b64encode(f"{key_id}:{key_secret}".encode()).decode()
         self._auth = f"Basic {token}"
+        self._configured = bool(key_id and key_secret)
         self._speed = speed
         self._max_attempts = max_attempts
         self._sleep = sleep
 
     def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult:
+        if not self._configured:
+            raise NotSent("razorpay keys are not configured")
         if action != "refund_payment":
             return ExecutionResult(ok=False, error=f"unsupported action {action}")
         if not _IDEMPOTENCY_KEY.match(idempotency_key):
@@ -90,31 +95,42 @@ class RazorpayRefundConnector:
                    "X-Refund-Idempotency": idempotency_key}
         url = f"{self._base}/v1/payments/{payment_id}/refund"
         last, unsure = "", False  # unsure: an attempt may have created the refund
-        for attempt in range(1, self._max_attempts + 1):
+        for attempt in range(1, self._max_attempts + 1):  # safe to repeat: same idempotency key
             try:
                 resp = self._client.post(url, json=body, headers=headers)
-            except _TRANSPORT_ERRORS as exc:
-                last = f"network: {type(exc).__name__}"  # safe to retry: same idempotency key
-                unsure = True
-                self._sleep(min(2 ** attempt, 20))
-                continue
-            if resp.status_code == 200:
-                r = resp.json()
-                return ExecutionResult(ok=True, reference=str(r["id"]), detail={
-                    "status": r.get("status"), "amount": from_paise(int(r.get("amount", 0))),
-                    "speed_requested": r.get("speed_requested"), "payment_id": r.get("payment_id")})
-            if resp.status_code >= 500 or resp.status_code == 429:
-                unsure = unsure or resp.status_code >= 500
+            except NOT_SENT_ERRORS as exc:
+                last = f"no connection: {type(exc).__name__}"
+            except TRANSPORT_ERRORS as exc:
+                last, unsure = f"network: {type(exc).__name__}", True
+            else:
+                if resp.status_code == 200:
+                    r = resp.json()
+                    return ExecutionResult(ok=True, reference=str(r["id"]), detail={
+                        "status": r.get("status"), "amount": from_paise(int(r.get("amount", 0))),
+                        "speed_requested": r.get("speed_requested"), "payment_id": r.get("payment_id")})
                 last = f"http {resp.status_code}"
-                self._sleep(min(2 ** attempt, 20))
-                continue
+                if resp.status_code != 429 and refused(resp.status_code):
+                    return self._unclear(action, args, idempotency_key, f"razorpay_rejected: {_reason(resp)}", unsure)
+                unsure = unsure or resp.status_code != 429
+            self._sleep(min(2 ** attempt, 20))
+        return self._unclear(action, args, idempotency_key,
+                             f"razorpay_unavailable after {self._max_attempts} attempts: {last}", unsure)
+
+    def _unclear(self, action: str, args: dict[str, Any], idempotency_key: str, error: str,
+                 unsure: bool) -> ExecutionResult:
+        """No attempt was confirmed. If one may have worked, ask Razorpay before calling the outcome unknown."""
+        found = None
+        if unsure:
             try:
-                desc = resp.json().get("error", {}).get("description", "")
-            except ValueError:
-                desc = resp.text[:200]
-            return ExecutionResult(ok=False, error=f"razorpay_rejected: {desc}", outcome_unknown=unsure)
-        return ExecutionResult(ok=False, error=f"razorpay_unavailable after {self._max_attempts} attempts: {last}",
-                               outcome_unknown=unsure)
+                found = self.check(action, args, idempotency_key)
+            except Exception:  # an unreadable answer is no answer
+                found = None
+        if found is not None and found.reference:  # the refund exists, so its own status decides
+            return ExecutionResult(ok=bool(found.found), reference=found.reference if found.found else None,
+                                   error=None if found.found else f"razorpay refund {found.reference} failed",
+                                   detail={"status": found.detail, "confirmed_by": "status check"})
+        # "No refund yet" isn't proof: an attempt that timed out can still be on its way.
+        return ExecutionResult(ok=False, error=error, outcome_unknown=unsure)
 
     def check(self, action: str, args: dict[str, Any], idempotency_key: str) -> ProviderCheck | None:
         """Look for the refund this attempt would have created, by the key stored in its notes. Read only."""
@@ -124,7 +140,7 @@ class RazorpayRefundConnector:
         try:
             resp = self._client.get(f"{self._base}/v1/payments/{payment_id}/refunds", params={"count": _PAGE},
                                     headers={"Authorization": self._auth})
-        except _TRANSPORT_ERRORS as exc:
+        except TRANSPORT_ERRORS as exc:
             return ProviderCheck(found=None, detail=f"network: {type(exc).__name__}")
         if resp.status_code != 200:
             return ProviderCheck(found=None, detail=f"http {resp.status_code}")
