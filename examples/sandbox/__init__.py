@@ -6,6 +6,7 @@ Used by the agent tests, the red-team evals and the demo. Everything here is syn
 from __future__ import annotations
 
 import copy
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from verita_disputes import (
     MockPaymentOps,
     TatTable,
 )
+from verita_disputes.chat import OUTCOME_CLAIMS, REFERENCE_FORMATS, failed_payment_tool
 from verita_gateway import (
     ChainedContextProvider,
     ExecutionResult,
@@ -36,6 +38,8 @@ from .disputes_data import _post_reversal, dispute_sources
 
 ROOT = Path(__file__).resolve().parents[2]
 TENANT = "acme-lending"
+# Real reference formats, plus the sandbox's own made-up ones (UTR1001...).
+SANDBOX_REFERENCES = {rail: re.compile(rf"{p.pattern}|UTR\d{{4,5}}") for rail, p in REFERENCE_FORMATS.items()}
 
 CUSTOMERS: dict[str, dict[str, Any]] = {
     "cust_asha": {
@@ -253,8 +257,10 @@ def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None
     holder[tenant] = disputes
     toolbox = Toolbox(gateway=gateway, directory=directory, helpdesk=hconn,
                       knowledge=HybridRetriever.build(ARTICLES, embedder), allowed_actions=set(offered),
-                      connectors=offered)
-    runtime = AgentRuntime(provider, toolbox, company="Acme Lending", commitments=("refund", "prepay"), **runtime_kw)
+                      connectors=offered,
+                      host_tools=[] if actions is not None else [failed_payment_tool(disputes, SANDBOX_REFERENCES)])
+    runtime = AgentRuntime(provider, toolbox, company="Acme Lending", commitments=("refund", "prepay"),
+                           outcome_claims=OUTCOME_CLAIMS, **runtime_kw)
     return World(runtime, gateway, evidence, desk, sandbox_payments, directory, toolbox, rz, disputes, ops, portal)
 
 

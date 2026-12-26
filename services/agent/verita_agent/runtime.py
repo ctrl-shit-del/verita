@@ -168,8 +168,9 @@ class AgentRuntime:
 
     def _compose(self, model_text: str, events: TurnEvents, exhausted: bool) -> str:
         parts: list[str] = []
-        if events.decisions:
+        if events.decisions or events.notices:
             parts += [d["customer_message"] for d in events.decisions if d["customer_message"]]
+            parts += events.notices
         elif exhausted:
             parts.append(FALLBACK)
         elif events.rejected_calls:

@@ -48,6 +48,13 @@ class SimulatedModel:
             hit = results[-1]["results"][0]
             return ModelTurn(text=f"{hit['text']} [{hit['id']}]")
 
+        failed = re.search(r"\butr|payment (has )?failed|failed payment|never arrived|\b\d{12}\b", text)
+        if failed and "emi" not in text:
+            if results:
+                return ModelTurn(text="")
+            ref = re.search(r"\b(utr\d{4,5}|\d{12})\b", text)
+            return use("report_failed_payment", **({"utr": ref.group(1)} if ref else {}))
+
         if "charged twice" in text or "refund" in text:
             if not results:
                 return use("get_customer")

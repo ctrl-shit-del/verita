@@ -26,10 +26,11 @@ from .retrieval import (
     chunk_document,
     embedder_from_env,
 )
-from .runtime import AgentReply, AgentRuntime
-from .toolbox import Session, Toolbox
+from .runtime import DEFAULT_OUTCOME_CLAIMS, AgentReply, AgentRuntime
+from .toolbox import HostTool, Session, Toolbox, ToolError, ToolReply
 
 __all__ = [
+    "DEFAULT_OUTCOME_CLAIMS",
     "AgentReply",
     "AgentRuntime",
     "Chunk",
@@ -44,6 +45,7 @@ __all__ = [
     "FunctionProvider",
     "GeminiProvider",
     "HashingEmbedder",
+    "HostTool",
     "HybridRetriever",
     "InMemoryVectorIndex",
     "KnowledgeBase",
@@ -62,6 +64,8 @@ __all__ = [
     "SimulatedProvider",
     "TicketSource",
     "ToolCall",
+    "ToolError",
+    "ToolReply",
     "ToolSpec",
     "Toolbox",
     "Usage",
