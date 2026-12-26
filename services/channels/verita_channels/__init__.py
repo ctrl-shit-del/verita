@@ -19,7 +19,8 @@ from .mail import (
 from .mail import (
     sign_inbound as sign_email,
 )
-from .otp import OtpService, RecordingSms, VerifyResult
+from .otp import OtpService, RecordingSms, SmsError, VerifyResult
+from .twilio import TwilioSmsSender
 from .whatsapp import ServiceWindow, WhatsAppClient, parse_inbound, verify_handshake, verify_signature
 
 __all__ = [
@@ -32,7 +33,9 @@ __all__ = [
     "OutMessage",
     "RecordingSms",
     "ServiceWindow",
+    "SmsError",
     "SmtpEmailSender",
+    "TwilioSmsSender",
     "VerifyResult",
     "WhatsAppClient",
     "WhatsAppOutbox",

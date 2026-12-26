@@ -25,7 +25,7 @@ from typing import Any, Protocol
 from verita_agent import AgentReply, AgentRuntime, Session
 from verita_gateway import RequestState
 
-from .otp import OtpService, VerifyResult
+from .otp import OtpService, SmsError, VerifyResult
 from .stores import ConversationStore, InMemoryConversationStore, InMemoryOutboxStore, OutboxStore
 
 CODE = re.compile(r"^\s*(\d{6})\s*$")
@@ -274,8 +274,12 @@ class ConversationService:
         phone = self.phone_of(conv.session.customer_id)
         if not phone:
             return [OutMessage("I can't verify you on this channel, so I've passed this to our team.")]
-        self.otp.issue(request_id, phone)
         conv.awaiting_code_for = request_id
+        try:
+            self.otp.issue(request_id, phone)
+        except SmsError:  # nothing has run; the request keeps waiting and the customer can ask again
+            return [OutMessage("I couldn't send your verification code just now. Please try again in a minute.",
+                               buttons=[("resend_otp", "Resend code")])]
         lead = "I've sent a new code" if resent else "I've sent a 6-digit code"
         return [OutMessage(f"{lead} by SMS to your phone ending {phone[-4:]}. Reply here with the code to continue. "
                            "Our team will never ask you for it.", buttons=[("resend_otp", "Resend code")])]

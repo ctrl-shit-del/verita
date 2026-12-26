@@ -20,8 +20,13 @@ CODE_TTL_SECONDS = 300
 MAX_ATTEMPTS = 3
 
 
+class SmsError(Exception):
+    """The message was not accepted. Never carries the message text or the phone number."""
+
+
 class SmsSender(Protocol):
-    def send(self, phone: str, text: str) -> None: ...
+    def send(self, phone: str, text: str) -> None:
+        """Raises SmsError when the provider doesn't accept the message."""
 
 
 class RecordingSms:
