@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import uuid
 from datetime import UTC, datetime
 from enum import IntEnum, StrEnum
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 def utcnow() -> datetime:
@@ -75,6 +76,35 @@ class ActionSpec(BaseModel):
     risk_class: RiskClass
     description: str = ""
     required_args: tuple[str, ...] = ()
+    exclusive_on: tuple[str, ...] = ()  # args naming the target; only one open request per target at a time
+    amount_arg: str | None = None  # the argument that holds the money at stake; policy loading says who needs one
+    amount_unit: Literal["rupees", "paise"] = "rupees"
+
+    @model_validator(mode="after")
+    def _named_args_are_required(self) -> ActionSpec:
+        if extra := set(self.exclusive_on) - set(self.required_args):
+            raise ValueError(f"exclusive_on must also be in required_args: {', '.join(sorted(extra))}")
+        if self.amount_arg is not None and self.amount_arg not in self.required_args:
+            raise ValueError(f"amount_arg must also be in required_args: {self.amount_arg}")
+        return self
+
+    @property
+    def moves_money(self) -> bool:
+        return self.risk_class in {RiskClass.MONEY_MOVEMENT, RiskClass.IRREVERSIBLE}
+
+    def rupees(self, args: dict[str, Any]) -> float | None:
+        """The amount in rupees, or None when it can't be read. None never means "small"."""
+        value = args.get(self.amount_arg) if self.amount_arg else None
+        if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) or value < 0:
+            return None
+        return value / 100 if self.amount_unit == "paise" else float(value)
+
+    def exclusive_key(self, args: dict[str, Any]) -> str | None:
+        """Hash of the target, ignoring case and surrounding spaces: 'utr1 ' and 'UTR1' are the same payment."""
+        if not self.exclusive_on:
+            return None
+        target = [str(args.get(a)).strip().casefold() for a in self.exclusive_on]
+        return sha256_hex(canonical_json([self.name, *target]))
 
     @property
     def is_write(self) -> bool:
@@ -147,9 +177,25 @@ class RequestState(StrEnum):
     EXECUTING = "executing"
     EXECUTED = "executed"
     FAILED = "failed"
-    BLOCKED = "blocked"  # fresh-state check made the action stricter than authorized
+    BLOCKED = "blocked"  # stopped before the connector: stricter on fresh facts, kill switch, or facts unreadable
     REJECTED = "rejected"
     COMPENSATED = "compensated"
+    # The connector was called but nobody knows whether it worked: a person has to check the system of record.
+    NEEDS_RECONCILIATION = "needs_reconciliation"
+
+
+# While a request is in one of these, its action may still happen (or may have happened), so its target stays
+# taken. The Postgres index requests_one_open_per_target lists the same states.
+HOLDING_STATES = frozenset({RequestState.AWAITING_STEP_UP, RequestState.AWAITING_APPROVAL, RequestState.AUTHORIZED,
+                            RequestState.EXECUTING, RequestState.NEEDS_RECONCILIATION})
+
+
+class ProviderCheck(BaseModel):
+    """What the provider says about an attempt. `found` is None when it can't tell."""
+
+    found: bool | None
+    reference: str | None = None
+    detail: str = ""
 
 
 class ExecutionResult(BaseModel):
@@ -157,6 +203,7 @@ class ExecutionResult(BaseModel):
     reference: str | None = None  # system-of-record id from the connector
     detail: dict[str, Any] = Field(default_factory=dict)
     error: str | None = None
+    outcome_unknown: bool = False  # set by a connector whose call may or may not have taken effect (e.g. a timeout)
 
 
 class RequestRecord(BaseModel):
@@ -167,6 +214,13 @@ class RequestRecord(BaseModel):
     approval_reason: str | None = None
     result: ExecutionResult | None = None
     updated_at: datetime = Field(default_factory=utcnow)
+    # Sections of the facts only the caller knew when it was decided. `request.context` holds all facts used.
+    caller_facts: dict[str, Any] = Field(default_factory=dict)
+    idempotency_key: str | None = None  # of the execution attempt; a request only ever has one
+    exclusive_key: str | None = None  # the target this request holds while it is open (ActionSpec.exclusive_on)
+    reconcile_first_by: str | None = None  # said "it did not happen"; a second person has to confirm
+    reconcile_first_reason: str | None = None
+    connector_called_at: datetime | None = None  # stored just before the call, so a crash can be told apart
 
 
 class EvidenceRecord(BaseModel):

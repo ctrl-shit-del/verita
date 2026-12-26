@@ -3,6 +3,9 @@
 Configuration (environment variables):
     VERITA_CONFIG        path to a JSON file: {"tenants": {"acme": "policies/fintech"},
                          "keys": [{"key": "...", "tenant": "acme", "principal": "support-bot", "scopes": ["agent"]}]}
+                         A reviewer's key can also have "approval_limit": 15000 (rupees)
+    VERITA_APPROVAL_LIMITS  optional JSON {"maya@lender": 50000}: limits by person, for keys and SSO alike. With both,
+                         the lower one counts. The gateway enforces them on every route
     VERITA_DSN           Postgres DSN for the verita_app role (omit for in-memory, dev only)
     VERITA_ADMIN_DSN     optional; if set, the schema is applied at startup
     VERITA_SIGNING_KEY   hex Ed25519 private key (32 bytes). Omit only in dev: tokens die on restart.
@@ -14,6 +17,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -35,6 +39,16 @@ from verita_gateway.tokens import NonceStore
 from .app import ApiKey, Settings, hash_key
 
 log = logging.getLogger("verita")
+
+
+def approval_limits(keys: list[dict[str, Any]], env: str) -> dict[str, float]:
+    """A limit belongs to the person, so it holds whichever key or sign-in they use. The lowest one wins."""
+    found = [(k["principal"], k["approval_limit"]) for k in keys if k.get("approval_limit") is not None]
+    out: dict[str, float] = {}
+    for who, cap in [*found, *json.loads(env or "{}").items()]:
+        who = who.strip().casefold()
+        out[who] = min(float(cap), out.get(who, float("inf")))
+    return out
 
 
 def build_settings() -> Settings:
@@ -74,5 +88,6 @@ def build_settings() -> Settings:
         governance = InMemoryGovernanceStore()
 
     gateway = Gateway(registries=registries, store=store, evidence=evidence, signer=signer,
-                      verifier=TokenVerifier(signer.public_key, nonces), governance=governance)
+                      verifier=TokenVerifier(signer.public_key, nonces), governance=governance,
+                      approval_limits=approval_limits(cfg["keys"], os.environ.get("VERITA_APPROVAL_LIMITS", "")))
     return Settings(gateway=gateway, evidence=evidence, api_keys=keys, token_ttl_seconds=signer.ttl_seconds)

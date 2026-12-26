@@ -9,6 +9,9 @@ action:
   risk_class: irreversible
   description: Return a failed payment to the customer (debited, beneficiary never credited).
   required_args: [case_id, utr, rail, amount_paise]
+  exclusive_on: [utr]
+  amount_arg: amount_paise
+  amount_unit: paise
 default_tier: 3
 clauses:
   - id: DR-0

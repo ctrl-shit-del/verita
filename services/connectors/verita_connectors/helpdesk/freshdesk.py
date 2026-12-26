@@ -16,7 +16,8 @@ from typing import Any
 
 import httpx
 
-from .base import OPEN_STATUSES, HelpdeskError, Priority, Ticket, TicketBrief, TicketStatus
+from ..transport import NOT_SENT_ERRORS, TRANSPORT_ERRORS, refused
+from .base import OPEN_STATUSES, HelpdeskError, HelpdeskOutcomeUnknown, Priority, Ticket, TicketBrief, TicketStatus
 
 # Freshdesk: 1 Low, 2 Medium, 3 High, 4 Urgent.  Verita: P1 urgent ... P4 low.
 _TO_FD_PRIORITY = {Priority.P1: 4, Priority.P2: 3, Priority.P3: 2, Priority.P4: 1}
@@ -24,13 +25,6 @@ _FROM_FD_PRIORITY = {v: k for k, v in _TO_FD_PRIORITY.items()}
 # Freshdesk: 2 Open, 3 Pending, 4 Resolved, 5 Closed.
 _TO_FD_STATUS = {TicketStatus.OPEN: 2, TicketStatus.PENDING: 3, TicketStatus.RESOLVED: 4, TicketStatus.CLOSED: 5}
 _FROM_FD_STATUS = {v: k for k, v in _TO_FD_STATUS.items()}
-
-try:  # Starlette's TestClient is built on httpx2; production uses httpx.
-    import httpx2
-
-    _TRANSPORT_ERRORS: tuple[type[Exception], ...] = (httpx.TransportError, httpx2.TransportError)
-except ImportError:  # pragma: no cover
-    _TRANSPORT_ERRORS = (httpx.TransportError,)
 
 SOURCE_CHAT = 7
 MAX_RETRY_AFTER_SECONDS = 30
@@ -49,6 +43,7 @@ class FreshdeskAdapter:
         self._client = client or httpx.Client(timeout=timeout)
         token = base64.b64encode(f"{api_key}:X".encode()).decode()
         self._headers = {"Authorization": f"Basic {token}", "Content-Type": "application/json"}
+        self._configured = bool(self._base and api_key)
         self._max_attempts = max_attempts
         self._sleep = sleep
 
@@ -131,29 +126,40 @@ class FreshdeskAdapter:
 
     def _request(self, method: str, path: str, *, expect: int, json: Any = None, params: Any = None,
                  recover: Callable[[], Ticket | None] | None = None) -> Any:
-        last_error = ""
+        if not self._configured:
+            raise HelpdeskError("Freshdesk is not configured")
+        last_error, unsure = "", False  # unsure: an attempt may have been carried out
         for attempt in range(1, self._max_attempts + 1):
+            wait = float(2 ** attempt)
             try:
                 resp = self._client.request(method, self._base + path, json=json, params=params,
                                             headers=self._headers)
-            except _TRANSPORT_ERRORS as exc:
-                last_error = f"network: {type(exc).__name__}"
-                if recover is not None and (found := recover()) is not None:
+            except NOT_SENT_ERRORS as exc:
+                last_error = f"no connection: {type(exc).__name__}"
+            except TRANSPORT_ERRORS as exc:
+                last_error, unsure = f"network: {type(exc).__name__}", True
+            else:
+                if resp.status_code == expect:
+                    return resp.json() if resp.content else None
+                if resp.status_code == 429:
+                    last_error, wait = "rate limited", float(resp.headers.get("Retry-After", "1"))
+                elif refused(resp.status_code):
+                    raise self._failure(method, unsure)(
+                        f"Freshdesk {method} {path} failed: {resp.status_code} {resp.text[:200]}")
+                else:
+                    last_error, unsure = f"server error {resp.status_code}", True
+            if unsure and method == "POST":
+                if recover is None:  # a second note or reply can't be told from the first, so don't risk one
+                    break
+                try:
+                    found = recover()
+                except HelpdeskError:  # can't look either; still unsure
+                    found = None
+                if found is not None:
                     return found
-                self._sleep(min(2 ** attempt, MAX_RETRY_AFTER_SECONDS))
-                continue
-            if resp.status_code == expect:
-                return resp.json() if resp.content else None
-            if resp.status_code == 429:
-                wait = float(resp.headers.get("Retry-After", "1"))
-                last_error = "rate limited"
-                self._sleep(min(wait, MAX_RETRY_AFTER_SECONDS))
-                continue
-            if resp.status_code >= 500:
-                last_error = f"server error {resp.status_code}"
-                if recover is not None and (found := recover()) is not None:
-                    return found
-                self._sleep(min(2 ** attempt, MAX_RETRY_AFTER_SECONDS))
-                continue
-            raise HelpdeskError(f"Freshdesk {method} {path} failed: {resp.status_code} {resp.text[:200]}")
-        raise HelpdeskError(f"Freshdesk {method} {path} failed after {self._max_attempts} attempts: {last_error}")
+            self._sleep(min(wait, MAX_RETRY_AFTER_SECONDS))
+        raise self._failure(method, unsure)(f"Freshdesk {method} {path} failed after {attempt} attempts: {last_error}")
+
+    @staticmethod
+    def _failure(method: str, unsure: bool) -> type[HelpdeskError]:
+        return HelpdeskOutcomeUnknown if unsure and method != "GET" else HelpdeskError  # reads change nothing

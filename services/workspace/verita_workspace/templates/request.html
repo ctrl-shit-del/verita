@@ -43,7 +43,42 @@
   </div>
 
   <div>
-    {% if b.needs_approval or b.can_reject %}
+    {% if b.can_reconcile %}
+    <div class="card decide">
+      <h2>What really happened?</h2>
+      <p>This was sent, but no clear answer came back{% if b.result %} ({{ b.result }}){% endif %}. Check with the provider, then record it here.</p>
+      {% if b.requested_by == user.principal %}<p class="note warn">You made this request, so someone else has to close it.</p>{% else %}
+      <form method="post" action="{{ base }}/requests/{{ b.request_id }}/check">
+        <input type="hidden" name="csrf" value="{{ user.csrf }}">
+        <button>Check with provider</button>
+      </form>
+      {% if checked %}<p class="note{% if not check or check.found is none %} warn{% endif %}">
+        {%- if not check %}This provider can't be asked from here. Look it up in its own system.
+        {%- elif check.found is none %}The provider couldn't answer ({{ check.detail }}).
+        {%- elif check.found %}The provider has it: {{ check.reference }}. Confirm below.
+        {%- else %}The provider has no completed record of it ({{ check.detail }}). Confirm below.{% endif %}</p>{% endif %}
+      {% if first_by %}<p class="note warn">{{ first_by }} recorded that it did not happen. A second person has to confirm.</p>
+      {% elif second %}<p class="note">Above the approval limit: "it did not happen" needs a second person.</p>{% endif %}
+      <form method="post" action="{{ base }}/requests/{{ b.request_id }}/reconcile" class="sep">
+        <input type="hidden" name="csrf" value="{{ user.csrf }}">
+        <label for="outcome">Outcome</label>
+        <select id="outcome" name="outcome" required><option value="">Choose</option>
+          <option value="happened"{% if check and check.found %} selected{% endif %}>It happened</option>
+          {% if not over_limit %}<option value="did_not_happen"{% if check and check.found is false %} selected{% endif %}>It did not happen</option>{% endif %}</select>
+        {% if over_limit %}<p class="note warn">You can't record that it did not happen. {{ over_limit }}</p>{% endif %}
+        <label for="ref">Provider reference</label>
+        <input id="ref" name="reference" value="{{ check.reference if check and check.found and check.reference else '' }}" placeholder="Required if it happened">
+        <label for="ccode">How you checked</label>
+        <select id="ccode" name="code" required><option value="">Choose a reason</option>
+          {% for k, v in reconcile_codes.items() %}<option value="{{ k }}">{{ v }}</option>{% endfor %}</select>
+        <label for="cnote">Note</label>
+        <textarea id="cnote" name="note" rows="2" placeholder="Optional unless 'Other'"></textarea>
+        <button class="primary">Record outcome</button>
+      </form>
+      {% endif %}
+      <p class="fine">Your name, reason and the provider's answer go into the evidence chain.</p>
+    </div>
+    {% elif b.needs_approval or b.can_reject %}
     <div class="card decide">
       <h2>Decide</h2>
       {% if over_limit %}<p class="note warn">{{ over_limit }}</p>{% endif %}

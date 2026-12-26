@@ -40,6 +40,32 @@ class ShadowRecord(BaseModel):
         return "unsure"  # the person wanted a closer look or another step: counts against agreement only
 
 
+class AuditSample(BaseModel):
+    """An automatic decision picked for review by a person afterwards."""
+
+    request_id: str
+    case_id: str
+    rail: str
+    scenario: str
+    band: str
+    amount_paise: int | None = None
+    recommended: str
+    clause: str  # the earned-autonomy clause that let it run
+    promotion: str  # policy version that introduced the clause
+    because: str  # share | amount
+    at: str
+
+
+class AuditRecord(ShadowRecord):
+    """A person's verdict on a sampled automatic decision; same error directions as shadow mode."""
+
+    request_id: str
+    clause: str
+    promotion: str
+    because: str
+    amount_paise: int | None = None
+
+
 class CaseStore(Protocol):
     def get(self, tenant_id: str, case_id: str) -> Case | None: ...
 
@@ -53,11 +79,22 @@ class CaseStore(Protocol):
 
     def shadow(self, tenant_id: str) -> list[ShadowRecord]: ...
 
+    def add_audit_sample(self, tenant_id: str, sample: AuditSample) -> None: ...
+
+    def audit_samples(self, tenant_id: str) -> list[AuditSample]: ...
+
+    def add_audit(self, tenant_id: str, record: AuditRecord) -> bool:
+        """False when this decision already has a review; the first one stands."""
+
+    def audits(self, tenant_id: str) -> list[AuditRecord]: ...
+
 
 class InMemoryCaseStore:
     def __init__(self) -> None:
         self._cases: dict[tuple[str, str], Case] = {}
         self._shadow: dict[str, list[ShadowRecord]] = {}
+        self._samples: dict[str, dict[str, AuditSample]] = {}
+        self._audits: dict[str, dict[str, AuditRecord]] = {}
         self._lock = threading.Lock()
 
     def get(self, tenant_id: str, case_id: str) -> Case | None:
@@ -85,6 +122,23 @@ class InMemoryCaseStore:
     def shadow(self, tenant_id: str) -> list[ShadowRecord]:
         with self._lock:
             return list(self._shadow.get(tenant_id, []))
+
+    def add_audit_sample(self, tenant_id: str, sample: AuditSample) -> None:
+        with self._lock:
+            self._samples.setdefault(tenant_id, {}).setdefault(sample.request_id, sample)
+
+    def audit_samples(self, tenant_id: str) -> list[AuditSample]:
+        with self._lock:
+            return list(self._samples.get(tenant_id, {}).values())
+
+    def add_audit(self, tenant_id: str, record: AuditRecord) -> bool:
+        with self._lock:
+            mine = self._audits.setdefault(tenant_id, {})
+            return mine.setdefault(record.request_id, record) is record
+
+    def audits(self, tenant_id: str) -> list[AuditRecord]:
+        with self._lock:
+            return list(self._audits.get(tenant_id, {}).values())
 
 
 SCHEMA = Path(__file__).with_name("schema.sql")
@@ -150,3 +204,30 @@ class PostgresCaseStore:
             rows = conn.execute("SELECT doc FROM dispute_shadow WHERE tenant_id = %s ORDER BY seq",
                                 (tenant_id,)).fetchall()
         return [ShadowRecord.model_validate(r[0]) for r in rows]
+
+    def _add_audit_row(self, tenant_id: str, kind: str, request_id: str, doc: dict[str, Any]) -> bool:
+        from psycopg.types.json import Jsonb
+
+        with self._tx(tenant_id) as conn:
+            cur = conn.execute("INSERT INTO dispute_audit (tenant_id, kind, request_id, doc) VALUES (%s, %s, %s, %s) "
+                               "ON CONFLICT (tenant_id, kind, request_id) DO NOTHING",
+                               (tenant_id, kind, request_id, Jsonb(doc)))
+            return bool(cur.rowcount == 1)
+
+    def _audit_rows(self, tenant_id: str, kind: str) -> list[dict[str, Any]]:
+        with self._tx(tenant_id) as conn:
+            rows = conn.execute("SELECT doc FROM dispute_audit WHERE tenant_id = %s AND kind = %s ORDER BY seq",
+                                (tenant_id, kind)).fetchall()
+        return [r[0] for r in rows]
+
+    def add_audit_sample(self, tenant_id: str, sample: AuditSample) -> None:
+        self._add_audit_row(tenant_id, "sample", sample.request_id, sample.model_dump())
+
+    def audit_samples(self, tenant_id: str) -> list[AuditSample]:
+        return [AuditSample.model_validate(d) for d in self._audit_rows(tenant_id, "sample")]
+
+    def add_audit(self, tenant_id: str, record: AuditRecord) -> bool:
+        return self._add_audit_row(tenant_id, "review", record.request_id, record.model_dump())
+
+    def audits(self, tenant_id: str) -> list[AuditRecord]:
+        return [AuditRecord.model_validate(d) for d in self._audit_rows(tenant_id, "review")]

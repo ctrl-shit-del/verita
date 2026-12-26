@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import copy
 import threading
+from typing import Any
 
 import pytest
 from gw_helpers import GOOD, FakeConnector, FakeContext, make_gateway
 
 from verita_gateway import (
     DecisionRequest,
+    ExecutionResult,
     GatewayError,
     InvalidTransition,
+    NotSent,
     RequestState,
     Tier,
     TokenError,
@@ -162,13 +165,27 @@ def test_fresh_state_check_blocks_when_facts_changed() -> None:
     assert ev.records("t1")[-1].kind == "blocked"
 
 
-def test_connector_failures_are_recorded() -> None:
-    g, ev, _ = make_gateway(connector=FakeConnector(raise_exc=True))
+def run_failing(exc: Exception) -> tuple[ExecutionResult, RequestState, str]:
+    class Fails(FakeConnector):
+        def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult:
+            raise exc
+
+    g, ev, _ = make_gateway(connector=Fails())
     out = g.decide(fee())
-    result = g.execute("t1", out.decision.request_id, token=out.token, idempotency_key="k")
-    assert not result.ok and result.error == "connector_error: RuntimeError"
-    assert g.get("t1", out.decision.request_id).state == RequestState.FAILED
-    assert ev.records("t1")[-1].kind == "execution"
+    result = g.execute("t1", out.decision.request_id, token=out.token or "", idempotency_key="k")
+    return result, g.get("t1", out.decision.request_id).state, ev.records("t1")[-1].kind
+
+
+def test_a_failure_before_sending_is_a_plain_failure() -> None:
+    result, state, kind = run_failing(NotSent("keys are not configured"))
+    assert not result.ok and not result.outcome_unknown and result.error == "not_sent: keys are not configured"
+    assert state is RequestState.FAILED and kind == "execution"
+
+
+def test_a_crash_after_sending_needs_reconciliation() -> None:
+    result, state, kind = run_failing(RuntimeError("connection reset"))
+    assert result.outcome_unknown and result.error == "connector_error: RuntimeError"
+    assert state is RequestState.NEEDS_RECONCILIATION and kind == "execution"
 
 
 def test_approval_requires_named_approver_and_reason(gw) -> None:  # type: ignore[no-untyped-def]

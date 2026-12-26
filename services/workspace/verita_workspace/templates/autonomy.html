@@ -2,12 +2,18 @@
 {% set nav = 'autonomy' %}
 {% block title %}Autonomy{% endblock %}
 {% block body %}
-<div class="head"><h1>Earned autonomy</h1></div>
+<div class="head"><h1>Earned autonomy</h1><a href="{{ base }}/autonomy/review">Post-autonomy review ({{ waiting }})</a></div>
+{% for h in alarms %}
+<div class="flash err" role="alert"><strong>{{ h.clause }} needs attention:</strong> {{ h.alarm }}.
+{% if withdrawals[h.clause] %}<a href="{{ base }}/proposals/{{ withdrawals[h.clause] }}">A withdrawal proposal is waiting for a second admin.</a>{% else %}No withdrawal proposal is open; an admin can propose one below.{% endif %}
+{% if h.action in killed or '*' in killed %} The kill switch is on.{% else %} It is still running automatically.{% endif %}</div>
+{% endfor %}
 <p class="muted">Every decision a person makes on a case is compared with the engine's recommendation. A slice of cases can run without a person only after {{ t.min_samples }} decisions with at least {{ (t.min_agreement * 100) | round(1) }}% agreement, {{ t.max_costly_errors }} costly errors, and at least two reviewers. Promotion is a policy change: replayed, and published by a second admin.</p>
+<h2>Before autonomy: shadow decisions</h2>
 <table class="list">
   <thead><tr><th>Recommended</th><th>Rail · scenario</th><th>Amount</th><th class="num">Decisions</th><th class="num">Agreement</th><th class="num">Would have paid wrongly</th><th class="num">Would have rejected wrongly</th><th class="num">Unsure</th><th class="num">Reviewers</th><th>Status</th></tr></thead>
   <tbody>
-  {% for s, ok, why, cid in rows %}
+  {% for s, ok, why in rows %}
     <tr>
       <td>{{ s.action | replace('_', ' ') }}</td>
       <td>{{ s.rail }} · {{ s.scenario | replace('_', ' ') }}</td>
@@ -25,10 +31,22 @@
   {% else %}<tr><td class="empty" colspan="10">No shadow decisions yet. Decide some cases first.</td></tr>{% endfor %}
   </tbody>
 </table>
+<div class="head spaced"><h2>After autonomy: reviewed automatic decisions</h2></div>
+{% if after %}
+<table class="list">
+  <thead><tr><th>Action</th><th>Rail · scenario</th><th>Amount</th><th class="num">Reviewed</th><th class="num">Agreement</th><th class="num">Paid wrongly</th><th class="num">Rejected wrongly</th><th class="num">Unsure</th></tr></thead>
+  <tbody>{% for s in after %}<tr>
+    <td>{{ s.action | replace('_', ' ') }}</td><td>{{ s.rail }} · {{ s.scenario | replace('_', ' ') }}</td><td>{{ s.band }}</td>
+    <td class="num">{{ s.samples }}</td><td class="num">{{ (s.agreement * 100) | round(1) }}%</td>
+    <td class="num {{ 'badtxt' if s.errors.get('would_have_paid_wrongly') }}">{{ s.errors.get('would_have_paid_wrongly', 0) }}</td>
+    <td class="num {{ 'badtxt' if s.errors.get('would_have_rejected_wrongly') }}">{{ s.errors.get('would_have_rejected_wrongly', 0) }}</td>
+    <td class="num">{{ s.errors.get('unsure', 0) }}</td></tr>{% endfor %}</tbody>
+</table>
+{% else %}<p class="empty">No automatic decision has been reviewed yet.</p>{% endif %}
 <div class="head spaced"><h2>Running without a person</h2></div>
 {% if earned %}
 <table class="list compact"><tbody>
-{% for action, c in earned %}<tr><td><span class="clause">{{ c.id }}</span></td><td>{{ action }}</td><td class="muted"><code>{{ c.when }}</code></td><td>{{ c.reason }}</td>
+{% for action, c, h in earned %}<tr><td><span class="clause">{{ c.id }}</span></td><td>{{ action }}</td><td class="muted"><code>{{ c.when }}</code></td><td>{{ c.reason }}</td><td class="muted">{{ h.reviewed }} reviewed since promotion</td>
 <td>{% if user.admin %}<form method="post" action="{{ base }}/autonomy/propose"><input type="hidden" name="csrf" value="{{ user.csrf }}"><input type="hidden" name="withdraw" value="{{ c.id }}"><button class="small">Propose withdrawal</button></form>{% endif %}</td></tr>{% endfor %}
 </tbody></table>
 <p class="fine">To stop everything at once, use the kill switch on Controls.</p>

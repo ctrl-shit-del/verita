@@ -15,6 +15,7 @@ from typing import Any
 
 from verita_gateway import DecisionRequest, Gateway, GatewayError, RequestState
 
+from .audit import AuditConfig, AutonomyAudit
 from .deadlines import TatTable
 from .models import (
     DEFAULT_SCENARIO,
@@ -71,11 +72,13 @@ def recommend(case: Case) -> Recommendation:
 class DisputeService:
     def __init__(self, *, tenant_id: str, gateway: Gateway, sources: Sources, tat: TatTable,
                  store: CaseStore | None = None, clock: Callable[[], datetime] | None = None,
-                 notify: Callable[[Case, str], None] | None = None) -> None:
+                 notify: Callable[[Case, str], None] | None = None,
+                 audit: AuditConfig | None = None) -> None:
         self.tenant_id, self.gateway, self.sources, self.tat = tenant_id, gateway, sources, tat
         self.store = store or InMemoryCaseStore()
         self.clock = clock or (lambda: datetime.now(UTC))
         self.notify = notify  # tell the customer (channel outbox); optional
+        self.audit = AutonomyAudit(self, audit)
         self._lock = threading.Lock()
 
     # ---- intake -----------------------------------------------------------------------
@@ -187,6 +190,8 @@ class DisputeService:
             return case
         if rec.action is Action.WAIT:
             return case
+        if rec.action in GOVERNED and case.request_id and self._unsettled(case.request_id):
+            return case  # the last attempt may have moved the money; a second request could move it twice
         if rec.action is Action.ESCALATE:
             case.status = CaseStatus.ESCALATED
             case.log("escalated", because=rec.because)
@@ -203,6 +208,13 @@ class DisputeService:
         except GatewayError:
             return False
 
+    def _unsettled(self, request_id: str) -> bool:
+        try:
+            return self.gateway.get(self.tenant_id, request_id).state in {
+                RequestState.EXECUTING, RequestState.NEEDS_RECONCILIATION}
+        except GatewayError:
+            return False
+
     def _decide(self, case: Case, action: Action, author: str, reason: str = "") -> Case:
         out = self.gateway.decide(DecisionRequest(
             tenant_id=self.tenant_id, action=action.value, args=self._args(case, action, reason),
@@ -212,6 +224,8 @@ class DisputeService:
         case.log("submitted", action=action.value, request_id=out.decision.request_id, tier=int(out.decision.tier),
                  clause=out.decision.matched_clause, by=author)
         if out.token:
+            self.audit.consider(case, request_id=out.decision.request_id, action=action.value,
+                                clause=out.decision.matched_clause)
             return self._execute(case, out.decision.request_id, out.token, by=author)
         case.status = (CaseStatus.AWAITING_DECISION if out.state is RequestState.AWAITING_APPROVAL
                        else CaseStatus.ESCALATED)
@@ -230,14 +244,17 @@ class DisputeService:
         chosen = rec.action if accept else alternative
         if chosen is None or (not accept and chosen is rec.action):
             raise DisputeError("pick the action you'd take instead")
+        token = ""  # the gateway first: a decision it refuses must not count towards autonomy
+        if accept:
+            token = self.gateway.approve(self.tenant_id, case.request_id, approver=by, reason=reason)
+        else:
+            self.gateway.reject(self.tenant_id, case.request_id, approver=by, reason=f"override: {reason}")
         self.store.add_shadow(self.tenant_id, ShadowRecord(
             case_id=case.case_id, rail=case.rail.value, scenario=case.scenario.value, band=case.amount_band,
             recommended=rec.action.value, decided=chosen.value, decided_by=by, reason=reason,
             at=self.clock().isoformat()))
         if accept:
-            token = self.gateway.approve(self.tenant_id, case.request_id, approver=by, reason=reason)
             return self._execute(case, case.request_id, token, by=by)
-        self.gateway.reject(self.tenant_id, case.request_id, approver=by, reason=f"override: {reason}")
         case.log("overridden", recommended=rec.action.value, chosen=chosen.value, by=by, reason=reason)
         if chosen in GOVERNED:
             return self._decide(case, chosen, by, reason)  # the person's own action is governed too
@@ -273,23 +290,55 @@ class DisputeService:
         action = self.gateway.get(self.tenant_id, request_id).request.action
         if not result.ok:
             case.status = CaseStatus.ESCALATED
-            case.log("action_failed", action=action, error=result.error, detail=result.detail)
+            case.log("outcome_unknown" if result.outcome_unknown else "action_failed", action=action,
+                     error=result.error, detail=result.detail)
             self.store.save(case)
             return case
-        case.log("executed", action=action, reference=result.reference, by=by)
+        return self._executed(case, action, result.reference, by=by)
+
+    def _executed(self, case: Case, action: str, reference: str | None, *, by: str, on: date | None = None) -> Case:
+        case.log("executed", action=action, reference=reference, by=by)
         if action == Action.RAISE_PARTNER.value:
-            case.partner_reference = result.reference
+            case.partner_reference = reference
             case.status = CaseStatus.WAITING_ON_PARTNER
             self.store.save(case)
             return case
         status = CaseStatus.REJECTED if action == Action.REJECT.value else CaseStatus.RESOLVED
-        return self._resolve(case, status, f"{action}: {result.reference}", by=by)
+        return self._resolve(case, status, f"{action}: {reference}", by=by, on=on)
 
-    def _resolve(self, case: Case, status: CaseStatus, resolution: str, *, by: str) -> Case:
+    def after_reconcile(self, request_id: str, *, happened: bool, by: str) -> bool:
+        """A person settled an unknown outcome in the workspace: carry on from what really happened."""
+        rec = self.gateway.get(self.tenant_id, request_id)
+        case = self.store.get(self.tenant_id, str(rec.request.args.get("case_id", "")))
+        if case is None:
+            return False
+        action, reference = rec.request.action, rec.result.reference if rec.result else None
+        if action == "pay_compensation":
+            case.log("compensation", amount_rupees=rec.request.args.get("amount_rupees"), reference=reference,
+                     ok=happened, by=by)
+            self.store.save(case)
+            if not happened:
+                self._compensate(case)  # it is still owed; a new request goes through the policy again
+            return True
+        if case.request_id != request_id:
+            return False  # the case has moved on
+        if happened:  # the clock stops when the money moved, not when someone got round to checking
+            sent = rec.connector_called_at
+            today = self.tat.today(self.clock())
+            self._executed(case, action, reference, by=by, on=min(self.tat.today(sent), today) if sent else today)
+            return True
+        case.status = CaseStatus.OPEN
+        case.log("did_not_happen", action=action, by=by)
+        self.store.save(case)
+        self.refresh(case.case_id)  # back to a recommendation someone can submit again
+        return True
+
+    def _resolve(self, case: Case, status: CaseStatus, resolution: str, *, by: str, on: date | None = None) -> Case:
         case.status, case.resolution = status, resolution
+        case.resolved_on = on or self.tat.today(self.clock())
         if case.txn_date is not None:
             case.deadline = self.tat.deadline(case.rail, case.scenario, case.txn_date,
-                                              resolved_on=self.tat.today(self.clock()), now=self.clock())
+                                              resolved_on=case.resolved_on, now=self.clock())
         case.log("resolved", status=status.value, resolution=resolution, by=by)
         self.store.save(case)
         if (status is CaseStatus.RESOLVED and case.deadline and case.deadline.compensation_due > 0
@@ -326,7 +375,9 @@ def _date_of(r: SourceRecord) -> date | None:
 
 
 class DisputeContextProvider:
-    """Right before money moves, reconcile again from the latest files.
+    """Reconcile from the latest files when a request is decided and again right before money moves.
+
+    The caller's version of these facts is never used, so a forged one can't reach the policy.
 
     If a settlement line arrived after the decision showing the beneficiary was credited, the
     reversal's tier rises and the gateway blocks it.
@@ -344,10 +395,11 @@ class DisputeContextProvider:
         if svc is None:
             return {"recon": {"outcome": "unknown", "sources_agree": 0, "amount_mismatch": True,
                               "amount_paise": -1}}
-        case = svc.get(str(request.args["case_id"]))
+        case = svc.get(str(request.args["case_id"])).model_copy()  # reading facts must not change the case
         recon = reconcile(svc.sources.for_reference(case.utr))
         case.reconciliation = recon
         if case.txn_date is not None and request.action == "pay_compensation":
             case.deadline = svc.tat.deadline(case.rail, case.scenario, case.txn_date,
-                                             resolved_on=svc.tat.today(svc.clock()), now=svc.clock())
+                                             resolved_on=case.resolved_on or svc.tat.today(svc.clock()),
+                                             now=svc.clock())
         return svc.facts(case, request.requested_by)

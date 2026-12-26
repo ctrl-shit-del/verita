@@ -9,6 +9,7 @@ from .evidence import (
     verify_checkpoint,
 )
 from .execution import (
+    ApprovalRefused,
     ChainedContextProvider,
     Connector,
     ContextProvider,
@@ -18,6 +19,7 @@ from .execution import (
     InMemoryRequestStore,
     InvalidTransition,
     NotFound,
+    NotSent,
 )
 from .governance import GovernanceStore, InMemoryGovernanceStore, PublishedPolicy
 from .models import (
@@ -28,16 +30,19 @@ from .models import (
     EvidenceRecord,
     ExecutionResult,
     Policy,
+    ProviderCheck,
     RequestRecord,
     RequestState,
     RiskClass,
     Tier,
 )
 from .policy import CompiledPolicy, PolicyError, PolicyRegistry, compile_policy, load_policy_file, load_policy_text
+from .sweeper import Sweeper
 from .tokens import InMemoryNonceStore, TokenError, TokenSigner, TokenVerifier
 
 __all__ = [
     "ActionSpec",
+    "ApprovalRefused",
     "ChainedContextProvider",
     "Checkpoint",
     "Clause",
@@ -58,13 +63,16 @@ __all__ = [
     "InMemoryRequestStore",
     "InvalidTransition",
     "NotFound",
+    "NotSent",
     "Policy",
     "PolicyError",
     "PolicyRegistry",
+    "ProviderCheck",
     "PublishedPolicy",
     "RequestRecord",
     "RequestState",
     "RiskClass",
+    "Sweeper",
     "Tier",
     "TokenError",
     "TokenSigner",

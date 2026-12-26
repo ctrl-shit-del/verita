@@ -59,9 +59,9 @@ def h(key: str, idem: str | None = None) -> dict[str, str]:
     return headers
 
 
-def decide(client: TestClient, amount: float) -> dict[str, Any]:
+def decide(client: TestClient, amount: float, payment: str = "pay_1") -> dict[str, Any]:
     r = client.post("/v1/decisions", headers=h("agent-key"),
-                    json={"action": "refund_payment", "args": {"payment_id": "pay_1", "amount": amount},
+                    json={"action": "refund_payment", "args": {"payment_id": payment, "amount": amount},
                           "context": copy.deepcopy(CTX)})
     assert r.status_code == 200, r.text
     return r.json()
@@ -134,7 +134,7 @@ def test_tenants_are_isolated(env) -> None:  # type: ignore[no-untyped-def]
 
 def test_bad_token_is_403(env) -> None:  # type: ignore[no-untyped-def]
     client, _ = env
-    a, b = decide(client, 300), decide(client, 300)
+    a, b = decide(client, 300), decide(client, 300, "pay_2")
     r = client.post("/v1/executions", headers=h("agent-key", "k"), json={"request_id": b["request_id"],
                                                                       "token": a["token"]})
     assert r.status_code == 403
@@ -155,3 +155,52 @@ def test_missing_or_unknown_key(env) -> None:  # type: ignore[no-untyped-def]
     client, _ = env
     assert client.post("/v1/decisions", json={"action": "x"}).status_code == 401
     assert client.post("/v1/decisions", headers=h("nope"), json={"action": "x"}).status_code == 401
+
+
+def test_a_repeat_points_at_the_open_request(env) -> None:  # type: ignore[no-untyped-def]
+    client, _ = env
+    a, b = decide(client, 1500), decide(client, 1500)
+    assert not a["repeat"] and b["repeat"] and b["request_id"] == a["request_id"]
+    assert b["tier"] == 3 and b["token"] is None and b["state"] == "awaiting_step_up"
+
+
+def test_the_api_sweeps_while_it_runs(env, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    import threading
+
+    client, _ = env
+    swept = threading.Event()
+    monkeypatch.setattr("verita_gateway.sweeper.Sweeper.run_once", lambda self: swept.set() or 0)
+    monkeypatch.setattr("random.uniform", lambda a, b: 0.0001)
+    with client:  # entering the client starts the app the way a server does
+        assert swept.wait(5)
+    assert not any(t.name == "verita-sweeper" for t in threading.enumerate())
+
+
+def test_a_caller_can_report_an_unknown_outcome(env) -> None:  # type: ignore[no-untyped-def]
+    client, _ = env
+    d = decide(client, 300)
+    r = client.post(f"/v1/executions/{d['request_id']}/result", headers=h("agent-key", "k"),
+                    json={"token": d["token"], "ok": False, "error": "timeout", "outcome_unknown": True})
+    assert r.json()["state"] == "needs_reconciliation" and decide(client, 300)["repeat"]
+
+
+def test_limits_come_from_the_key_or_the_person_and_the_lowest_wins() -> None:
+    from verita_api.config import approval_limits
+
+    keys = [{"principal": "Maya@acme", "approval_limit": 15000}, {"principal": "maya@acme"}, {"principal": "neha@acme"}]
+    assert approval_limits(keys, "") == {"maya@acme": 15000}
+    assert approval_limits(keys, '{"maya@acme": 50000, "ravi@acme": 900}') == {"maya@acme": 15000, "ravi@acme": 900}
+
+
+def test_configured_limits_reach_the_gateway(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    from verita_api.config import build_settings
+
+    cfg = tmp_path / "c.json"
+    cfg.write_text(json.dumps({"tenants": {"acme": str(ROOT / "policies" / "fintech")}, "keys": [
+        {"key": "k", "tenant": "acme", "principal": "maya@acme", "scopes": ["reviewer"], "approval_limit": 15000}]}))
+    for name in ("VERITA_DSN", "VERITA_APPROVAL_LIMITS", "VERITA_SIGNING_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("VERITA_CONFIG", str(cfg))
+    assert build_settings().gateway._limits == {"maya@acme": 15000}

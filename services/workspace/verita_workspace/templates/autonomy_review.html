@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% set nav = 'autonomy' %}
+{% block title %}Post-autonomy review{% endblock %}
+{% block body %}
+<p class="crumb"><a href="{{ base }}/autonomy">Autonomy</a> / Post-autonomy review</p>
+<div class="head"><h1>Post-autonomy review</h1></div>
+<p class="muted">These ran without a person. {{ (audit.share * 100) | round(1) }}% of automatic decisions are picked at random{% if audit.always_above_paise is not none %}, plus every one above ₹{{ '{:,.0f}'.format(audit.always_above_paise / 100) }}{% endif %}. Say what you would have done. A review never changes the case; a costly error opens a proposal to withdraw the autonomy.</p>
+{% for s, c, barred in rows %}
+<div class="card">
+  <h2><a href="{{ base }}/cases/{{ s.case_id }}">{{ s.case_id }}</a> · {{ s.recommended | replace('_', ' ') }} · ₹{{ '{:,.2f}'.format((s.amount_paise or 0) / 100) }}</h2>
+  <p>{{ s.rail }} · {{ s.scenario | replace('_', ' ') }} · ran under <span class="clause">{{ s.clause }}</span> · picked {{ 'for its amount' if s.because == 'amount' else 'at random' }}</p>
+  {% if c.recommendation %}<p class="muted">{{ c.recommendation.because }} ({{ c.recommendation.rule }})</p>{% endif %}
+  {% if barred %}<p class="note warn">You proposed or approved this autonomy, so someone else has to review its cases.</p>
+  {% else %}
+  <form method="post" action="{{ base }}/autonomy/review/{{ s.request_id }}">
+    <input type="hidden" name="csrf" value="{{ user.csrf }}">
+    <label><input type="radio" name="verdict" value="agree" required> Agree, I would have done the same</label>
+    <label><input type="radio" name="verdict" value="disagree"> Disagree, it should have been</label>
+    <select name="alternative" aria-label="What should have happened"><option value="">Pick one…</option>
+      {% for a in options if a.value != s.recommended %}<option value="{{ a.value }}">{{ a.value | replace('_', ' ') }}</option>{% endfor %}</select>
+    <label for="reason-{{ loop.index }}">Reason</label>
+    <input id="reason-{{ loop.index }}" name="reason" required>
+    <button class="primary">Save review</button>
+  </form>
+  {% endif %}
+</div>
+{% else %}<p class="empty">Nothing is waiting for a review.</p>{% endfor %}
+{% endblock %}

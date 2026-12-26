@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from datetime import date, datetime
+from types import SimpleNamespace
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -11,8 +14,10 @@ from fastapi.testclient import TestClient
 
 from sandbox import TENANT
 from sandbox.disputes_data import synthetic_cases
-from sandbox.stack import Stack, build_stack
-from verita_disputes import CaseStatus, Complaint, Rail
+from sandbox.stack import WORKSPACE_KEYS, Stack, build_stack
+from verita_api import ApiKey, Settings, create_app, hash_key
+from verita_disputes import AuditConfig, CaseStatus, Complaint, Rail
+from verita_gateway.mcp_proxy import GovernedToolProxy
 
 WS = "/workspace"
 NOW = datetime(2026, 12, 25, 12, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
@@ -111,3 +116,203 @@ def test_ineligible_slice_cannot_be_promoted_by_posting_its_key(st: Stack) -> No
     key = "reverse_payment|upi_p2p|beneficiary_not_credited|501-2,000"
     r = c.post(f"{WS}/autonomy/propose", data={"csrf": csrf(page), "key": key})
     assert r.status_code == 400 and "more shadow decisions" in r.text
+
+
+# ---- after autonomy ------------------------------------------------------------------------------
+@pytest.fixture
+def running() -> Stack:
+    """A stack where ravi proposed and neha published autonomy, and one automatic case waits for review."""
+    st = build_stack(dispute_clock=lambda: NOW, autonomy_samples=10, audit=AuditConfig(share=1.0))
+    for i, utr in enumerate(synthetic_cases(st.world.disputes.sources, 10, base=date(2026, 12, 24), start=7000)):
+        case = st.world.disputes.submit(open_case(st, utr))
+        st.world.disputes.decide(case.case_id, by=("maya@acme", "neha@acme")[i % 2], accept=True, reason="R")
+    ravi, neha = login(st, "adm-ravi-dev"), login(st, "adm-neha-dev")
+    page = ravi.get(f"{WS}/autonomy").text
+    key = re.search(r'name="key" value="([^"]+)"', page).group(1)  # type: ignore[union-attr]
+    r = ravi.post(f"{WS}/autonomy/propose", data={"csrf": csrf(page), "key": key})
+    publish(neha, str(r.url))
+    new = synthetic_cases(st.world.disputes.sources, 1, base=date(2026, 12, 24), start=7100)[0]
+    assert st.world.disputes.submit(open_case(st, new)).status is CaseStatus.RESOLVED
+    return st
+
+
+def publish(c: TestClient, url: str) -> str:
+    page = c.get(url).text
+    return c.post(url.split("?")[0] + "/publish", data={"csrf": csrf(page), "reason": "replay reviewed"}).text
+
+
+def test_costly_error_after_promotion_leads_to_a_two_person_withdrawal(running: Stack) -> None:
+    maya, ravi = login(running, "rev-maya-dev"), login(running, "adm-ravi-dev")
+    page = maya.get(f"{WS}/autonomy/review").text
+    action = re.search(r'action="(/workspace/autonomy/review/[^"]+)"', page).group(1)  # type: ignore[union-attr]
+    assert "Post-autonomy review (1)" in maya.get(f"{WS}/autonomy").text
+    r = maya.post(action, data={"csrf": csrf(page), "verdict": "disagree", "alternative": "reject_dispute",
+                                "reason": "the bank confirmed the credit"})
+    assert r.status_code == 200 and "Review saved" in r.text and "Nothing is waiting" in r.text
+    page = ravi.get(f"{WS}/autonomy").text
+    assert 'class="flash err" role="alert"' in page and "1 costly error(s) found after promotion" in page
+    assert "still running automatically" in page and "After autonomy" in page and "Before autonomy" in page
+    assert running.world.gateway.policy(TENANT, "reverse_payment").policy.version == "1.1"  # nothing published itself
+    url = re.search(r'href="(/workspace/proposals/pp_[^"]+)"', page).group(1)  # type: ignore[union-attr]
+    proposal = running.workspace.state.proposals.get(TENANT, url.split("/")[-1])
+    assert proposal.proposer == "maya@acme" and proposal.replay.total > 0 and "automatically" in proposal.note
+    publish(ravi, url)
+    assert running.world.gateway.policy(TENANT, "reverse_payment").policy.version == "1.2"
+    page = ravi.get(f"{WS}/autonomy").text
+    assert 'role="alert"' not in page and "Propose autonomy<" not in page  # the slice has to earn it again
+    again = synthetic_cases(running.world.disputes.sources, 1, base=date(2026, 12, 24), start=7200)[0]
+    assert running.world.disputes.submit(open_case(running, again)).status is CaseStatus.AWAITING_DECISION
+
+
+def test_promotion_approver_cannot_review_through_the_page(running: Stack) -> None:
+    neha = login(running, "adm-neha-dev")
+    page = neha.get(f"{WS}/autonomy/review").text
+    assert "someone else has to review" in page and 'name="verdict"' not in page
+    rid = running.world.disputes.audit.queue()[0].request_id
+    r = neha.post(f"{WS}/autonomy/review/{rid}", data={"csrf": csrf(page), "verdict": "agree", "reason": "fine"})
+    assert r.status_code == 400 and len(running.world.disputes.audit.queue()) == 1
+    assert neha.post(f"{WS}/autonomy/review/{rid}", data={"csrf": "x", "verdict": "agree"}).status_code == 403
+
+
+def test_a_second_costly_review_reuses_the_open_proposal(running: Stack) -> None:
+    for utr in synthetic_cases(running.world.disputes.sources, 1, base=date(2026, 12, 24), start=7300):
+        running.world.disputes.submit(open_case(running, utr))
+    from verita_disputes import Action
+
+    for s in running.world.disputes.audit.queue():
+        running.world.disputes.audit.review(s.request_id, by="maya@acme", agree=False, alternative=Action.REJECT,
+                                            reason="credited")
+    book = running.workspace.state.proposals
+    assert len([p for p in book.for_tenant(TENANT) if p.status == "open"]) == 1
+
+
+# ---- approval limits -------------------------------------------------------------------------
+def reversal(st: Stack, rupees: str) -> tuple[str, str]:
+    utr = synthetic_cases(st.world.disputes.sources, 1, base=date(2026, 12, 24), start=8000, amount=rupees)[0]
+    case = st.world.disputes.submit(open_case(st, utr))
+    assert case.status is CaseStatus.AWAITING_DECISION
+    return case.case_id, case.request_id
+
+
+def agree(c: TestClient, page: str, cid: str, rid: str) -> tuple[str, int, str]:
+    """Approve from the case page or the queue, whether or not the page offers it. Returns the page before."""
+    if page == "case":
+        url, action = f"{WS}/cases/{cid}", "decide"
+        data = {"verdict": "accept", "reason": "settlement shows R"}
+    else:
+        url, action, data = f"{WS}/requests/{rid}", "approve", {"code": "verified_records"}
+    before = c.get(url).text
+    r = c.post(f"{url}/{action}", data={"csrf": csrf(before), **data})
+    return before, r.status_code, r.text
+
+
+@pytest.mark.parametrize("page", ["case", "queue"])
+def test_limit_applies_to_a_large_reversal_on_both_pages(st: Stack, page: str) -> None:
+    cid, rid = reversal(st, "40000.00")
+    maya = login(st, "rev-maya-dev")  # limit 15,000
+    assert "40,000" in maya.get(f"{WS}/queue").text
+    before, status, after = agree(maya, page, cid, rid)
+    assert "Above your approval limit" in before and "and run" not in before
+    assert status == 400 and "Above your approval limit" in after
+    assert st.world.dispute_ops.reversals == {} and st.world.disputes.store.shadow(TENANT) == []
+    assert agree(login(st, "adm-neha-dev"), page, cid, rid)[1] == 200  # no limit
+    assert len(st.world.dispute_ops.reversals) == 1
+
+
+@pytest.mark.parametrize("page", ["case", "queue"])
+def test_limit_lets_a_small_reversal_through_on_both_pages(st: Stack, page: str) -> None:
+    cid, rid = reversal(st, "400.00")
+    before, status, _ = agree(login(st, "rev-maya-dev"), page, cid, rid)
+    assert "and run" in before and status == 200 and len(st.world.dispute_ops.reversals) == 1
+
+
+@pytest.mark.parametrize("page", ["case", "queue"])
+def test_unreadable_amount_needs_someone_without_a_limit(st: Stack, page: str) -> None:
+    cid, rid = reversal(st, "400.00")
+    action = st.world.gateway.policy(TENANT, "reverse_payment").policy.action
+    object.__setattr__(action, "amount_arg", None)  # a policy published before amounts were declared
+    before, status, _ = agree(login(st, "rev-maya-dev"), page, cid, rid)
+    assert "amount can&#39;t be read" in before and status == 400 and st.world.dispute_ops.reversals == {}
+    assert agree(login(st, "adm-neha-dev"), page, cid, rid)[1] == 200
+
+
+def test_a_reviewer_over_their_limit_can_still_override(st: Stack) -> None:
+    cid, _ = reversal(st, "40000.00")
+    maya = login(st, "rev-maya-dev")
+    page = maya.get(f"{WS}/cases/{cid}").text
+    maya.post(f"{WS}/cases/{cid}/decide", data={"csrf": csrf(page), "verdict": "override", "alternative": "escalate_to_team",
+                                                "reason": "needs a closer look"})
+    assert st.world.disputes.get(cid).status is CaseStatus.ESCALATED and st.world.dispute_ops.reversals == {}
+
+
+@pytest.mark.parametrize(("rupees", "closed_by_one"), [("40000.00", False), ("400.00", True)])
+def test_second_reviewer_rule_uses_the_reversal_amount(st: Stack, rupees: str, closed_by_one: bool) -> None:
+    from verita_gateway import RequestState
+
+    cid, rid = reversal(st, rupees)
+    ops, real = st.world.dispute_ops, st.world.dispute_ops.reverse
+
+    def lost(**kw: object) -> str:
+        raise TimeoutError
+
+    ops.reverse = lost
+    neha = login(st, "adm-neha-dev")
+    agree(neha, "case", cid, rid)
+    ops.reverse = real
+    page = neha.get(f"{WS}/requests/{rid}").text
+    neha.post(f"{WS}/requests/{rid}/reconcile", data={"csrf": csrf(page), "outcome": "did_not_happen",
+                                                      "code": "statement"})
+    state = st.world.gateway.get(TENANT, rid).state
+    assert state is (RequestState.FAILED if closed_by_one else RequestState.NEEDS_RECONCILIATION)
+
+
+class Downstream:
+    def __init__(self, st: Stack) -> None:
+        self.ops = st.world.dispute_ops
+
+    async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
+        args = arguments or {}
+        ref = self.ops.reverse(utr=args["utr"], amount_paise=args["amount_paise"], idempotency_key=args["utr"])
+        return SimpleNamespace(content=[SimpleNamespace(type="text", text=ref)], is_error=False)
+
+
+def approve_by(st: Stack, route: str, key: str, case_id: str, rid: str) -> bool:
+    """Approve and run a reversal as the holder of `key`. False when the approval is refused."""
+    if route == "workspace":
+        return agree(login(st, key), "case", case_id, rid)[1] == 200
+    keys = {hash_key(k): ApiKey(TENANT, who, frozenset(scopes)) for k, (who, scopes) in WORKSPACE_KEYS.items()}
+    api = TestClient(create_app(Settings(gateway=st.world.gateway, evidence=st.world.evidence, api_keys=keys)))
+    r = api.post(f"/v1/requests/{rid}/approve", headers={"Authorization": f"Bearer {key}"}, json={"reason": "R seen"})
+    if r.status_code != 200:
+        assert r.status_code == 403 and r.json()["error"] == "ApprovalRefused"
+        assert "Above your approval limit" in r.json()["detail"] and "token" not in r.json()
+        return False
+    if route == "api":
+        done = api.post("/v1/executions", headers={"Authorization": "Bearer agent-dev", "Idempotency-Key": rid},
+                        json={"request_id": rid, "token": r.json()["token"]})
+        return bool(done.json()["state"] == "executed")
+    proxy = GovernedToolProxy(st.world.gateway, TENANT, Downstream(st))
+    return asyncio.run(proxy.resume(rid, r.json()["token"])).status == "executed"
+
+
+def waiting_reversal(st: Stack, route: str, rupees: str) -> tuple[str, str]:
+    if route != "mcp":
+        return reversal(st, rupees)
+    utr = synthetic_cases(st.world.disputes.sources, 1, base=date(2026, 12, 24), start=8000, amount=rupees)[0]
+    cid = open_case(st, utr)
+    res = asyncio.run(GovernedToolProxy(st.world.gateway, TENANT, Downstream(st)).call(
+        "reverse_payment", {"case_id": cid, "utr": utr, "rail": "upi_p2p", "amount_paise": int(float(rupees) * 100)}))
+    assert res.status == "awaiting_approval" and res.request_id
+    return cid, res.request_id
+
+
+@pytest.mark.parametrize("route", ["api", "mcp", "workspace"])
+@pytest.mark.parametrize(("key", "rupees", "allowed"), [
+    ("rev-maya-dev", "40000.00", False), ("rev-maya-dev", "400.00", True),
+    ("adm-neha-dev", "40000.00", True), ("adm-neha-dev", "400.00", True)])
+def test_limits_hold_on_every_route(st: Stack, route: str, key: str, rupees: str, allowed: bool) -> None:
+    cid, rid = waiting_reversal(st, route, rupees)
+    assert approve_by(st, route, key, cid, rid) is allowed
+    assert len(st.world.dispute_ops.reversals) == int(allowed)
+    refusals = [r for r in st.world.evidence.records(TENANT) if r.kind == "approval_refused"]
+    assert len(refusals) == int(not allowed)

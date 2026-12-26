@@ -38,10 +38,16 @@ class FakeConnector:
 
 
 class FakeContext:
+    """Facts that change after the decision: unknown while deciding, `context` on every later read."""
+
     def __init__(self, context: dict[str, Any]) -> None:
         self.context = context
+        self._decided: set[str] = set()
 
-    def fresh_context(self, request: DecisionRequest) -> dict[str, Any]:
+    def fresh_context(self, request: DecisionRequest) -> dict[str, Any] | None:
+        if request.request_id not in self._decided:
+            self._decided.add(request.request_id)
+            return None
         return self.context
 
 
@@ -56,7 +62,7 @@ def registry() -> PolicyRegistry:
 
 
 def make_gateway(connector: FakeConnector | None = None, context: FakeContext | None = None,
-                 ttl: int = 300) -> tuple[Gateway, InMemoryEvidenceStore, FakeConnector]:
+                 ttl: int = 300, limits: dict[str, float] | None = None) -> tuple[Gateway, InMemoryEvidenceStore, FakeConnector]:
     signer = TokenSigner(ttl_seconds=ttl)
     evidence = InMemoryEvidenceStore()
     conn = connector or FakeConnector()
@@ -69,5 +75,6 @@ def make_gateway(connector: FakeConnector | None = None, context: FakeContext | 
         verifier=TokenVerifier(signer.public_key, InMemoryNonceStore()),
         connectors={a.name: conn for a in reg.actions()},
         context_provider=context,
+        approval_limits=limits,
     )
     return gw, evidence, conn

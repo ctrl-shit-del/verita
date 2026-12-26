@@ -36,6 +36,12 @@ CREATE TABLE IF NOT EXISTS requests (
     PRIMARY KEY (tenant_id, request_id)
 );
 
+-- One open request per target (ActionSpec.exclusive_on). The states match verita_gateway.models.HOLDING_STATES.
+ALTER TABLE requests ADD COLUMN IF NOT EXISTS exclusive_key text;
+CREATE UNIQUE INDEX IF NOT EXISTS requests_one_open_per_target ON requests (tenant_id, exclusive_key)
+    WHERE exclusive_key IS NOT NULL
+      AND state IN ('awaiting_step_up', 'awaiting_approval', 'authorized', 'executing', 'needs_reconciliation');
+
 CREATE TABLE IF NOT EXISTS idempotency (
     tenant_id   text NOT NULL,
     key         text NOT NULL,

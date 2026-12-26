@@ -206,3 +206,33 @@ def test_widget_token_round_trip() -> None:
 def test_widget_serves_js_and_demo(s: Stack) -> None:
     assert "customElements.define" in s.client.get("/widget.js").text
     assert "<verita-chat" in s.client.get("/demo").text
+
+
+# ---- one open request per target ---------------------------------------------------------------
+def test_asking_again_resends_the_code_for_the_same_request(s: Stack) -> None:
+    wa(s, "I was charged twice, please refund")
+    wa(s, "I was charged twice, please refund")
+    assert len(s.world.gateway.list_requests(TENANT)) == 1 and len(s.sms.sent) == 2
+    wa(s, s.sms.last_code(ASHA))
+    assert len(s.world.razorpay.refunds) == 1
+
+
+def test_asking_on_another_channel_points_back_to_the_open_request(s: Stack) -> None:
+    wa(s, "I was charged twice, please refund")
+    s.email("asha@example.com", "I was charged twice, please refund")
+    assert "waiting for the verification code" in s.mail.sent[-1].text and len(s.sms.sent) == 1
+
+
+def test_a_code_for_an_expired_request_changes_nothing(s: Stack) -> None:
+    from datetime import timedelta
+
+    wa(s, "I was charged twice, please refund")
+    gw = s.world.gateway
+    gw._step_up_ttl = timedelta(0)
+    assert len(gw.recover_stalled(TENANT)) == 1
+    wa(s, s.sms.last_code(ASHA))
+    assert "expired" in last(s) and not s.world.razorpay.refunds
+    gw._step_up_ttl = timedelta(hours=1)
+    wa(s, "I was charged twice, please refund")
+    wa(s, s.sms.last_code(ASHA))
+    assert len(s.world.razorpay.refunds) == 1  # the target was free again

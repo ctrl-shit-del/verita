@@ -14,8 +14,10 @@ Execution modes:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Annotated, Any
 
@@ -24,6 +26,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from verita_gateway import (
+    ApprovalRefused,
     Connector,
     DecisionRequest,
     ExecutionResult,
@@ -31,6 +34,7 @@ from verita_gateway import (
     GatewayError,
     InvalidTransition,
     NotFound,
+    Sweeper,
     Tier,
     TokenError,
     verify_chain,
@@ -53,6 +57,7 @@ class Settings:
     evidence: EvidenceStore
     api_keys: dict[str, ApiKey] = field(default_factory=dict)  # sha256(key) -> ApiKey
     token_ttl_seconds: int = 300
+    sweep_seconds: float = 60  # how often unfinished requests are settled; 0 turns it off
 
 
 def hash_key(raw: str) -> str:
@@ -99,6 +104,7 @@ class ReportIn(BaseModel):
     reference: str | None = None
     detail: dict[str, Any] = Field(default_factory=dict)
     error: str | None = None
+    outcome_unknown: bool = False  # not ok, but it may have gone through: a person has to check
 
 
 class KillIn(BaseModel):
@@ -108,8 +114,17 @@ class KillIn(BaseModel):
 
 
 def create_app(settings: Settings) -> FastAPI:
-    app = FastAPI(title="Verita decision API", version="0.1.0")
     gw = settings.gateway
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        sweeper = Sweeper(gw, settings.sweep_seconds).start()
+        try:
+            yield
+        finally:
+            sweeper.stop()
+
+    app = FastAPI(title="Verita decision API", version="0.1.0", lifespan=lifespan)
 
     def auth(scope: str) -> Any:
         def dep(authorization: Annotated[str | None, Header()] = None) -> ApiKey:
@@ -126,7 +141,8 @@ def create_app(settings: Settings) -> FastAPI:
 
     @app.exception_handler(GatewayError)
     async def gateway_error(_: Request, exc: GatewayError) -> JSONResponse:
-        code = 404 if isinstance(exc, NotFound) else 409 if isinstance(exc, InvalidTransition) else 400
+        code = (404 if isinstance(exc, NotFound) else 409 if isinstance(exc, InvalidTransition)
+                else 403 if isinstance(exc, ApprovalRefused) else 400)
         return JSONResponse({"error": type(exc).__name__, "detail": str(exc)}, status_code=code)
 
     @app.exception_handler(TokenError)
@@ -146,6 +162,7 @@ def create_app(settings: Settings) -> FastAPI:
         d = out.decision
         return {
             "request_id": d.request_id, "decision_id": d.decision_id, "state": out.state.value,
+            "repeat": out.repeat,
             "tier": int(d.tier), "policy": {"id": d.policy_id, "version": d.policy_version, "clause": d.matched_clause,
                                             "hash": d.policy_hash},
             "rationale": d.rationale, "customer_message": d.customer_message, **token_payload(out.token),
@@ -181,7 +198,8 @@ def create_app(settings: Settings) -> FastAPI:
     def report(request_id: str, body: ReportIn, idempotency_key: Annotated[str, Header()],
                key: ApiKey = auth("agent")) -> dict[str, Any]:
         reported: Connector = ReportedResult(ExecutionResult(ok=body.ok, reference=body.reference,
-                                                             detail=body.detail, error=body.error))
+                                                             detail=body.detail, error=body.error,
+                                                             outcome_unknown=body.outcome_unknown and not body.ok))
         result = gw.execute(key.tenant_id, request_id, token=body.token, idempotency_key=idempotency_key,
                             connector=reported)
         state = gw.get(key.tenant_id, request_id).state.value

@@ -149,3 +149,104 @@ def test_gateway_on_postgres_end_to_end() -> None:
     ev = PostgresEvidenceStore(APP)
     assert [r.kind for r in ev.records(t)] == ["decision", "approved", "execution"]
     assert verify_chain(ev.records(t), ev.payloads(t)).ok
+
+
+@pytest.mark.parametrize("called", [False, True])
+def test_a_dead_attempt_is_settled_after_a_restart(called: bool) -> None:
+    from datetime import timedelta
+    from pathlib import Path
+
+    from verita_gateway import RequestState
+
+    reg = PolicyRegistry.from_directory(Path(__file__).resolve().parents[3] / "policies" / "fintech")
+    t, signer, conn = tenant(), TokenSigner(), Conn()
+
+    def server(stall_after: timedelta) -> Gateway:
+        return Gateway(registries={t: reg}, store=PostgresRequestStore(APP), evidence=PostgresEvidenceStore(APP),
+                       signer=signer, verifier=TokenVerifier(signer.public_key, PostgresNonceStore(APP)),
+                       connectors={"refund_payment": conn}, stall_after=stall_after)
+
+    gw = server(timedelta(minutes=10))
+    out = gw.decide(DecisionRequest(
+        tenant_id=t, action="refund_payment", args={"payment_id": "pay_1", "amount": 100},
+        context={"profile": {"standing": "good"}, "history": {"refunds_30d": 0, "payment_amount": 20000}}))
+    rid = out.decision.request_id
+    marks = {"connector_called_at": gw.get(t, rid).updated_at} if called else {}
+    PostgresRequestStore(APP).transition(t, rid, {RequestState.AUTHORIZED}, RequestState.EXECUTING,
+                                         idempotency_key="k", **marks)
+    assert gw.recover_stalled(t) == []
+    restarted = server(timedelta(0))
+    (rec,) = restarted.recover_stalled(t)
+    assert rec.state is (RequestState.NEEDS_RECONCILIATION if called else RequestState.BLOCKED)
+    assert restarted.execute(t, rid, token=out.token or "", idempotency_key="k") == rec.result and conn.calls == 0
+    ev = PostgresEvidenceStore(APP)
+    assert len(ev.records(t)) == 2 and verify_chain(ev.records(t), ev.payloads(t)).ok
+
+
+# ---- one open request per target -----------------------------------------------------------
+def refund_gateway(t: str, conn: Any = None) -> Gateway:
+    from pathlib import Path
+
+    reg = PolicyRegistry.from_directory(Path(__file__).resolve().parents[3] / "policies" / "fintech")
+    signer = TokenSigner()
+    return Gateway(registries={t: reg}, store=PostgresRequestStore(APP), evidence=PostgresEvidenceStore(APP),
+                   signer=signer, verifier=TokenVerifier(signer.public_key, PostgresNonceStore(APP)),
+                   connectors={"refund_payment": conn or Conn()})
+
+
+def refund_request(t: str, payment: str = "pay_1", **kw: Any) -> DecisionRequest:
+    return DecisionRequest(tenant_id=t, action="refund_payment", args={"payment_id": payment, "amount": 100}, context={
+        "profile": {"standing": "good"}, "history": {"refunds_30d": 0, "payment_amount": 20000}}, **kw)
+
+
+def test_concurrent_decides_for_one_target_give_one_actionable_request() -> None:
+    t, n = tenant(), 12
+    gateways = [refund_gateway(t) for _ in range(n)]  # as many servers
+    start, outs = threading.Barrier(n), []
+
+    def decide(gw: Gateway) -> None:
+        start.wait()
+        outs.append(gw.decide(refund_request(t)))
+
+    threads = [threading.Thread(target=decide, args=(g,)) for g in gateways]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert len(outs) == n and sum(o.token is not None for o in outs) == 1 and sum(o.repeat for o in outs) == n - 1
+    assert len({o.decision.request_id for o in outs}) == 1 and len(gateways[0].list_requests(t)) == 1
+
+
+def test_target_is_released_when_the_request_closes_and_is_per_tenant() -> None:
+    from verita_gateway import RequestState
+
+    class Refuses:
+        def execute(self, action: str, args: dict[str, Any], key: str) -> ExecutionResult:
+            return ExecutionResult(ok=False, error="declined")
+
+    t = tenant()
+    gw = refund_gateway(t, Refuses())
+    first = gw.decide(refund_request(t))
+    assert gw.decide(refund_request(t)).repeat and not gw.decide(refund_request(t, "pay_2")).repeat
+    assert not refund_gateway(o := tenant()).decide(refund_request(o)).repeat
+    gw.execute(t, first.decision.request_id, token=first.token or "", idempotency_key="k")
+    assert gw.get(t, first.decision.request_id).state is RequestState.FAILED
+    assert gw.decide(refund_request(t)).token
+
+
+def test_request_ids_cannot_be_reused() -> None:
+    t = tenant()
+    gw = refund_gateway(t)
+    gw.decide(refund_request(t, request_id="mine"))
+    with pytest.raises(InvalidTransition, match="already used"):
+        gw.decide(refund_request(t, "pay_2", request_id="mine"))
+
+
+def test_index_covers_exactly_the_holding_states() -> None:
+    import re
+
+    from verita_gateway.models import HOLDING_STATES
+
+    with psycopg.connect(ADMIN) as conn:
+        row = conn.execute("SELECT indexdef FROM pg_indexes WHERE indexname = 'requests_one_open_per_target'").fetchone()
+    assert row and set(re.findall(r"'([a-z_]+)'", row[0])) == {s.value for s in HOLDING_STATES}

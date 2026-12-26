@@ -28,7 +28,7 @@ def history(g) -> None:  # type: ignore[no-untyped-def]
         c["profile"]["standing"] = standing
         c["history"].update({"refunds_30d": refunds, "payment_amount": 5000})
         g.decide(DecisionRequest(tenant_id="t1", action="refund_payment", channel=channel,
-                                 args={"payment_id": "pay_1", "amount": amount}, context=c))
+                                 args={"payment_id": f"pay_1{amount}", "amount": amount}, context=c))
 
 
 def test_unchanged_policy_reproduces_every_decision() -> None:

@@ -6,7 +6,11 @@ Lifecycle of a request:
            -> tier 1 -> AWAITING_STEP_UP  --confirm_step_up--> AUTHORIZED (token issued)
            -> tier 2 -> AWAITING_APPROVAL --approve-->         AUTHORIZED (token issued)
            -> tier 3 -> ESCALATED (no execution path; a human handles it outside)
-    AUTHORIZED --execute(token, idempotency key)--> EXECUTING -> EXECUTED | FAILED | BLOCKED
+    AUTHORIZED --execute(token, idempotency key)--> EXECUTING -> EXECUTED | FAILED | BLOCKED | NEEDS_RECONCILIATION
+
+EXECUTING always ends. Anything that goes wrong before the connector is called blocks the request; an unknown
+outcome after the call needs reconciliation and is never retried. If the process itself dies, the stored
+`connector_called_at` says which of the two applies, and `recover_stalled` (or a retry) settles the request.
 
 Execution is only possible from AUTHORIZED, only with a valid single-use token bound to
 the request, and the state change to EXECUTING is a compare-and-set, so the same request
@@ -15,16 +19,22 @@ can never execute twice. Every step appends an evidence record.
 
 from __future__ import annotations
 
+import contextlib
+import math
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any, Protocol
 
 from .evidence import EvidenceStore
 from .governance import GovernanceStore, InMemoryGovernanceStore, PublishedPolicy
 from .models import (
+    HOLDING_STATES,
     Decision,
     DecisionRequest,
     ExecutionResult,
+    ProviderCheck,
     RequestRecord,
     RequestState,
     RiskClass,
@@ -49,7 +59,21 @@ class InvalidTransition(GatewayError):
     pass
 
 
+class NotSent(Exception):
+    """A connector raises this when it is certain nothing reached the provider: bad arguments, missing
+    configuration, no connection. The request fails and its target is free again. The message goes into evidence.
+
+    Any other exception means the action may have happened, and the request waits for a person."""
+
+
+class ApprovalRefused(GatewayError):
+    """The approver's limit doesn't cover this request."""
+
+
 class Connector(Protocol):
+    """May also offer `check(action, args, idempotency_key) -> ProviderCheck | None`: a read that says whether that
+    attempt happened, or None if there is nothing to ask. Closing a reconciliation uses it."""
+
     def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult: ...
 
 
@@ -59,10 +83,11 @@ class AsyncConnector(Protocol):
 
 class ContextProvider(Protocol):
     def fresh_context(self, request: DecisionRequest) -> dict[str, Any] | None:
-        """Re-read the facts the policy depends on, right before a write.
+        """Read the facts the policy depends on: when a request is decided, and again right before a write.
 
-        Return None when this provider has no fresher source for the action; the
-        decision then stands on the context it was authorised with.
+        Whatever top-level sections this returns replace the caller's; the caller's other sections are kept.
+        Return None when this provider has no source of its own for the action; the decision then stands
+        on the caller's context. Raising at decision time escalates the request.
         """
 
 
@@ -82,6 +107,10 @@ class ChainedContextProvider:
 
 class RequestStore(Protocol):
     def put(self, record: RequestRecord) -> None: ...
+
+    def create(self, record: RequestRecord) -> RequestRecord | None:
+        """Insert a new request, atomically. If an open request holds the same exclusive key, insert nothing and
+        return that one. Raises InvalidTransition if the request id was used before."""
 
     def get(self, tenant_id: str, request_id: str) -> RequestRecord: ...
 
@@ -105,6 +134,17 @@ class InMemoryRequestStore:
     def put(self, record: RequestRecord) -> None:
         with self._lock:
             self._records[(record.request.tenant_id, record.request.request_id)] = record
+
+    def create(self, record: RequestRecord) -> RequestRecord | None:
+        tenant_id, key = record.request.tenant_id, record.exclusive_key
+        with self._lock:
+            if (tenant_id, record.request.request_id) in self._records:
+                raise InvalidTransition(f"request id {record.request.request_id} was already used")
+            holder = next((r for (t, _), r in self._records.items() if key and t == tenant_id
+                           and r.exclusive_key == key and r.state in HOLDING_STATES), None)
+            if holder is None:
+                self._records[(tenant_id, record.request.request_id)] = record
+            return holder.model_copy(deep=True) if holder else None
 
     def get(self, tenant_id: str, request_id: str) -> RequestRecord:
         try:
@@ -142,6 +182,13 @@ GENERIC_MESSAGES = {
     Tier.ESCALATE: "I've passed this to our team with all the details, so you won't need to repeat yourself.",
 }
 
+# The earlier request for the same target is still open. Nothing here says how it will end.
+REPEAT_MESSAGE = ("There's already an open request for this, and it's being checked, so I haven't started another one. "
+                  "We'll update you as soon as it's settled.")
+REPEAT_NEEDS_CODE = ("There's already an open request for this. It's waiting for the verification code we sent you: "
+                     "please enter it in the chat where you first asked.")
+_REPEAT_RATIONALE = "An earlier request for this is still open."
+
 _STATE_FOR_TIER = {
     Tier.AUTO: RequestState.AUTHORIZED,
     Tier.STEP_UP: RequestState.AWAITING_STEP_UP,
@@ -150,11 +197,53 @@ _STATE_FOR_TIER = {
 }
 
 
+def _outcome_of(exc: BaseException) -> ExecutionResult:
+    if isinstance(exc, NotSent):
+        return ExecutionResult(ok=False, error=f"not_sent: {exc}")
+    return ExecutionResult(ok=False, error=f"connector_error: {type(exc).__name__}", outcome_unknown=True)
+
+
+def _person(principal: str) -> str:
+    """Identity providers don't agree on the case of an email address; Maya@x and maya@x are one person."""
+    return principal.strip().casefold()
+
+
+def _unavailable(cause: str) -> ExecutionResult:
+    return ExecutionResult(ok=False, error="fresh check unavailable", detail={"cause": cause})
+
+
+@dataclass
+class _Facts:
+    used: dict[str, Any]
+    supplied: dict[str, Any]
+    derived: dict[str, Any] | None = None
+    error: str | None = None
+
+    @property
+    def caller_only(self) -> dict[str, Any]:
+        if self.derived is None or self.error:
+            return {}  # nothing to combine with: a later re-check uses the provider's facts alone
+        return {k: v for k, v in self.supplied.items() if k not in self.derived}
+
+    @property
+    def disagree(self) -> bool:
+        return self.derived is not None and any(
+            k in self.derived and _contradicts(v, self.derived[k]) for k, v in self.supplied.items())
+
+
+def _contradicts(claimed: Any, actual: Any) -> bool:
+    """True if the caller claimed something the provider doesn't confirm. Leaving a fact out is fine."""
+    if isinstance(claimed, dict) and isinstance(actual, dict):
+        return any(k not in actual or _contradicts(v, actual[k]) for k, v in claimed.items())
+    return bool(claimed != actual)
+
+
 @dataclass
 class DecisionOutcome:
     decision: Decision
     state: RequestState
     token: str | None
+    repeat: bool = False  # `decision` points at an earlier, still open request for the same target
 
 
 class Gateway:
@@ -169,7 +258,17 @@ class Gateway:
         connectors: dict[str, Connector] | None = None,
         context_provider: ContextProvider | None = None,
         governance: GovernanceStore | None = None,
+        stall_after: timedelta = timedelta(minutes=10),  # must be longer than any connector call can take
+        step_up_ttl: timedelta = timedelta(hours=1),  # an unanswered verification stops holding its target
+        approval_limits: Mapping[str, float] | None = None,  # approver -> most rupees they may approve
+        reconcile_limit: float | None = None,  # above this, "it did not happen" takes two people; default: lowest limit
     ) -> None:
+        self._limits = {_person(who): float(cap) for who, cap in (approval_limits or {}).items()}
+        if not all(math.isfinite(c) and c >= 0 for c in (*self._limits.values(), reconcile_limit or 0)):
+            raise ValueError("approval limits must be zero or more")
+        self._reconcile_limit = min(self._limits.values(), default=None) if reconcile_limit is None else reconcile_limit
+        self._stall_after = stall_after
+        self._step_up_ttl = step_up_ttl
         self._base = registries  # policies loaded from files at startup
         self._governance = governance or InMemoryGovernanceStore()
         self._overlay: dict[str, tuple[int, PolicyRegistry]] = {}  # tenant -> (epoch, merged registry)
@@ -200,6 +299,9 @@ class Gateway:
             return True
         return "*" in killed or action in killed
 
+    def tenants(self) -> list[str]:
+        return sorted(self._base)
+
     def _registry(self, tenant_id: str) -> PolicyRegistry | None:
         """File policies with published versions layered on top; reloads when another node publishes."""
         epoch = self._governance.state(tenant_id).epoch
@@ -216,7 +318,7 @@ class Gateway:
                     if (p := base.get(spec.name)) is not None:
                         merged.add(p)
             for pub in self._governance.published(tenant_id):
-                compiled = load_policy_text(pub.source, f"published {pub.action}@{pub.version}")
+                compiled = load_policy_text(pub.source, f"published {pub.action}@{pub.version}", published=True)
                 if compiled.policy.content_hash != pub.content_hash:
                     raise GatewayError(f"stored policy {pub.action}@{pub.version} does not match its hash")
                 merged.add(compiled)
@@ -228,7 +330,20 @@ class Gateway:
         return registry.get(action) if registry else None
 
     # ---- decide ------------------------------------------------------------------
+    def _facts(self, req: DecisionRequest) -> _Facts:
+        """The provider's facts win over the caller's, so a forged fact never reaches the policy."""
+        if self._context is None:
+            return _Facts(used=req.context, supplied=req.context)
+        try:
+            derived = self._context.fresh_context(req)
+        except Exception as exc:
+            return _Facts(used={}, supplied=req.context, error=type(exc).__name__)
+        if derived is None:
+            return _Facts(used=req.context, supplied=req.context)
+        return _Facts(used={**req.context, **derived}, supplied=req.context, derived=derived)
+
     def decide(self, req: DecisionRequest) -> DecisionOutcome:
+        facts = self._facts(req)
         try:
             compiled = self._compiled(req.tenant_id, req.action)
         except Exception:
@@ -245,7 +360,7 @@ class Gateway:
                 customer_message=GENERIC_MESSAGES[Tier.ESCALATE], args_hash=ahash,
             )
         else:
-            result = compiled.evaluate(req.args, req.context)
+            result = compiled.evaluate(req.args, facts.used)
             floor = compiled.class_floor
             tier = combine(floor, result.tier, req.trust_floor)
             rationale = self._rationale(result.clause_id, result.reason, result.tier, floor,
@@ -253,29 +368,62 @@ class Gateway:
             if self._is_killed(req.tenant_id, req.action):
                 tier = Tier.ESCALATE
                 rationale += " Kill switch is on for this action; escalated."
+            if facts.error:
+                tier = Tier.ESCALATE
+                rationale = "The facts for this action could not be read; escalated."
             message = result.message if tier == Tier.AUTO and result.message else GENERIC_MESSAGES.get(tier, "")
             p = compiled.policy
             decision = Decision(
                 tenant_id=req.tenant_id, request_id=req.request_id, action=req.action,
                 risk_class=p.action.risk_class, tier=tier, policy_tier=result.tier, class_floor=floor,
                 trust_floor=req.trust_floor, policy_id=p.id, policy_version=p.version,
-                policy_hash=p.content_hash, matched_clause=result.clause_id, rationale=rationale,
-                customer_message=message, completion_message=result.message or "Done.",
-                args_hash=ahash, evaluation_errors=result.errors,
+                policy_hash=p.content_hash, matched_clause=None if facts.error else result.clause_id,
+                rationale=rationale, customer_message=message, completion_message=result.message or "Done.",
+                args_hash=ahash,
+                evaluation_errors=[f"context: {facts.error}"] if facts.error else result.errors,
             )
 
         state = _STATE_FOR_TIER[decision.tier]
-        self._store.put(RequestRecord(request=req, decision=decision, state=state))
+        record = RequestRecord(request=req.model_copy(update={"context": facts.used}), decision=decision, state=state,
+                               caller_facts=facts.caller_only)
+        if compiled is not None and state in HOLDING_STATES:
+            record.exclusive_key = compiled.action.exclusive_key(req.args)
+        if (holder := self._create(record)) is not None:
+            return self._repeat(req, decision, holder)
         self._evidence.append(req.tenant_id, "decision", req.request_id, {
             "decision": decision.model_dump(mode="json"),
             "args": req.args,
-            "context": req.context,  # the facts it was decided on, so the decision can be replayed exactly
+            "context": facts.used,  # the facts it was decided on, so the decision can be replayed exactly
+            "context_supplied": facts.supplied,
+            "context_derived": facts.derived,
+            "context_disagrees": facts.disagree,
             "channel": req.channel,
             "subject": req.subject,
             "trust_signals": req.trust_signals,
         })
         token = self._issue(decision) if state is RequestState.AUTHORIZED else None
         return DecisionOutcome(decision=decision, state=state, token=token)
+
+    def _create(self, record: RequestRecord) -> RequestRecord | None:
+        """Store a new request, or return the open one that already holds its target."""
+        for _ in range(5):  # again if the holder turns out to be dead, or closes while we look
+            holder = self._store.create(record)
+            if holder is None:
+                return None
+            holder = self._settle_if_stalled(holder)
+            if holder.state in HOLDING_STATES:
+                return holder
+        raise GatewayError("the target is busy; try again")
+
+    def _repeat(self, req: DecisionRequest, decision: Decision, holder: RequestRecord) -> DecisionOutcome:
+        holder_id = holder.request.request_id
+        self._evidence.append(req.tenant_id, "repeat_refused", holder_id, {
+            "action": req.action, "args": req.args, "channel": req.channel, "subject": req.subject,
+            "requested_by": req.requested_by, "open_state": holder.state.value})
+        waiting_for_code = holder.state is RequestState.AWAITING_STEP_UP
+        return DecisionOutcome(repeat=True, state=holder.state, token=None, decision=decision.model_copy(update={
+            "request_id": holder_id, "tier": Tier.ESCALATE, "matched_clause": None, "rationale": _REPEAT_RATIONALE,
+            "customer_message": REPEAT_NEEDS_CODE if waiting_for_code else REPEAT_MESSAGE, "completion_message": ""}))
 
     @staticmethod
     def _rationale(clause_id: str | None, reason: str, policy_tier: Tier, floor: Tier,
@@ -302,12 +450,49 @@ class Gateway:
         self._evidence.append(tenant_id, "step_up_verified", request_id, {"method": method})
         return self._issue(rec.decision)
 
+    def approval_problem(self, tenant_id: str, request_id: str, approver: str) -> str | None:
+        """Why this person's limit doesn't cover this request, or None. The only place limits are checked."""
+        cap = self._limits.get(_person(approver))
+        if cap is None:
+            return None
+        amount, compiled = self._amount(self._store.get(tenant_id, request_id))
+        if amount is None:
+            if compiled is not None and not compiled.needs_amount:
+                return None
+            return "The amount can't be read, so someone without an approval limit must decide this."
+        if amount > cap:
+            return f"Above your approval limit of {cap:,.10g}. A senior approver must decide this."
+        return None
+
+    def needs_second_reviewer(self, tenant_id: str, request_id: str) -> bool:
+        """"It did not happen" allows a second payment, so above the limit two people have to say it."""
+        if self._reconcile_limit is None:
+            return False
+        amount, compiled = self._amount(self._store.get(tenant_id, request_id))
+        if amount is not None:
+            return amount > self._reconcile_limit
+        return compiled is None or compiled.needs_amount \
+            or compiled.action.risk_class not in {RiskClass.READ, RiskClass.REVERSIBLE}
+
+    def _amount(self, rec: RequestRecord) -> tuple[float | None, CompiledPolicy | None]:
+        try:
+            compiled = self._compiled(rec.request.tenant_id, rec.request.action)
+        except Exception:  # policies can't be read, so neither can the amount
+            compiled = None
+        return (compiled.action.rupees(rec.request.args) if compiled is not None else None), compiled
+
     def approve(self, tenant_id: str, request_id: str, *, approver: str, reason: str) -> str:
         if not approver or not reason.strip():
             raise GatewayError("approval needs a named approver and a reason")
         current = self._store.get(tenant_id, request_id)
-        if current.request.requested_by and current.request.requested_by == approver:
+        if current.request.requested_by and _person(current.request.requested_by) == _person(approver):
             raise GatewayError("you made this request, so someone else has to approve it")
+        if current.state is RequestState.AWAITING_APPROVAL \
+                and (why := self.approval_problem(tenant_id, request_id, approver)):
+            self._evidence.append(tenant_id, "approval_refused", request_id, {
+                "approver": approver, "reason": reason, "why": why, "limit": self._limits[_person(approver)],
+                "amount": self._amount(current)[0]})
+            raise ApprovalRefused(why)
         rec = self._store.transition(tenant_id, request_id, {RequestState.AWAITING_APPROVAL},
                                      RequestState.AUTHORIZED, approver=approver, approval_reason=reason)
         self._evidence.append(tenant_id, "approved", request_id, {"approver": approver, "reason": reason})
@@ -337,8 +522,11 @@ class Gateway:
                                 ExecutionResult(ok=False, error="no_connector"), "execution")
         try:
             result = conn.execute(rec.decision.action, rec.request.args, idempotency_key)
-        except Exception as exc:  # connector failures must still be recorded
-            result = ExecutionResult(ok=False, error=f"connector_error: {type(exc).__name__}")
+        except BaseException as exc:  # also interrupts: the call may have gone through
+            result = self._complete(rec, idempotency_key, _outcome_of(exc))
+            if not isinstance(exc, Exception):
+                raise
+            return result
         return self._complete(rec, idempotency_key, result)
 
     async def execute_async(self, tenant_id: str, request_id: str, *, token: str, idempotency_key: str,
@@ -349,8 +537,11 @@ class Gateway:
         rec = started
         try:
             result = await connector.execute(rec.decision.action, rec.request.args, idempotency_key)
-        except Exception as exc:  # connector failures must still be recorded
-            result = ExecutionResult(ok=False, error=f"connector_error: {type(exc).__name__}")
+        except BaseException as exc:  # also cancellation: the call may have gone through
+            result = self._complete(rec, idempotency_key, _outcome_of(exc))
+            if not isinstance(exc, Exception):
+                raise
+            return result
         return self._complete(rec, idempotency_key, result)
 
     def _begin(self, tenant_id: str, request_id: str, token: str,
@@ -363,9 +554,15 @@ class Gateway:
             prior_request, prior_result = prior
             if prior_request != request_id:
                 raise GatewayError("idempotency key was already used for a different request")
-            return prior_result
+            return self._store.get(tenant_id, request_id).result or prior_result  # a person may have settled it since
 
         rec = self._store.get(tenant_id, request_id)
+        if rec.idempotency_key == idempotency_key:  # a retry whose first attempt was cut short
+            if rec.state is RequestState.EXECUTING:
+                rec = self._settle_if_stalled(rec)
+            if rec.result is None:
+                raise InvalidTransition(f"request {request_id} is still executing")
+            return rec.result
         try:
             self._verifier.verify_and_consume(token, tenant_id=tenant_id, request_id=request_id,
                                               action=rec.decision.action, args_hash=rec.decision.args_hash)
@@ -373,26 +570,146 @@ class Gateway:
             self._evidence.append(tenant_id, "token_rejected", request_id, {"reason": str(exc)})
             raise
 
-        rec = self._store.transition(tenant_id, request_id, {RequestState.AUTHORIZED}, RequestState.EXECUTING)
+        rec = self._store.transition(tenant_id, request_id, {RequestState.AUTHORIZED}, RequestState.EXECUTING,
+                                     idempotency_key=idempotency_key)
+        try:
+            blocked = self._precheck(rec)
+            if blocked is None:  # last step before the connector; also fails if recovery has given up on this attempt
+                return self._store.transition(tenant_id, request_id, {RequestState.EXECUTING}, RequestState.EXECUTING,
+                                              connector_called_at=utcnow())
+        except BaseException as exc:
+            blocked = _unavailable(type(exc).__name__)
+            if not isinstance(exc, Exception):
+                self._finish(rec, RequestState.BLOCKED, idempotency_key, blocked, "blocked")
+                raise
+        return self._finish(rec, RequestState.BLOCKED, idempotency_key, blocked, "blocked")
 
-        if self._is_killed(tenant_id, rec.decision.action):
-            return self._finish(rec, RequestState.BLOCKED, idempotency_key,
-                                ExecutionResult(ok=False, error="kill_switch"), "blocked")
-
-        if self._context is not None:
-            fresh = self._context.fresh_context(rec.request)
-            again = self.recheck(rec.request, fresh) if fresh is not None else rec.decision.tier
-            if again > rec.decision.tier:
-                return self._finish(rec, RequestState.BLOCKED, idempotency_key,
-                                    ExecutionResult(ok=False, error="state_changed",
-                                                    detail={"authorized_tier": int(rec.decision.tier),
-                                                            "fresh_tier": int(again)}),
-                                    "blocked")
-        return rec
+    def _precheck(self, rec: RequestRecord) -> ExecutionResult | None:
+        """A reason not to run after all, or None. Raising blocks the request too."""
+        if self._is_killed(rec.request.tenant_id, rec.decision.action):
+            return ExecutionResult(ok=False, error="kill_switch")
+        fresh = self._context.fresh_context(rec.request) if self._context is not None else None
+        if fresh is None:
+            return None
+        again = self.recheck(rec.request, {**rec.caller_facts, **fresh})
+        if again <= rec.decision.tier:
+            return None
+        return ExecutionResult(ok=False, error="state_changed", detail={
+            "authorized_tier": int(rec.decision.tier), "fresh_tier": int(again)})
 
     def _complete(self, rec: RequestRecord, key: str, result: ExecutionResult) -> ExecutionResult:
-        state = RequestState.EXECUTED if result.ok else RequestState.FAILED
+        state = (RequestState.NEEDS_RECONCILIATION if result.outcome_unknown
+                 else RequestState.EXECUTED if result.ok else RequestState.FAILED)
         return self._finish(rec, state, key, result, "execution")
+
+    # ---- recovery ------------------------------------------------------------------
+    def recover_stalled(self, tenant_id: str) -> list[RequestRecord]:
+        """Settle requests nobody will finish. Never calls a connector; safe to run any time, on any server."""
+        out = []
+        for state in (RequestState.EXECUTING, RequestState.AUTHORIZED, RequestState.AWAITING_STEP_UP):
+            settled = [self._settle_if_stalled(r) for r in self._store.list(tenant_id, {state}, limit=1000)]
+            out += [r for r in settled if r.state is not state]
+        return out
+
+    def _close_idle(self, rec: RequestRecord, state: RequestState, result: ExecutionResult, kind: str) -> None:
+        tenant_id, request_id = rec.request.tenant_id, rec.request.request_id
+        try:
+            self._store.transition(tenant_id, request_id, {rec.state}, state, result=result)
+        except InvalidTransition:
+            return  # the customer or a server moved it on just in time
+        self._evidence.append(tenant_id, kind, request_id, {
+            "state": state.value, "result": result.model_dump(mode="json"), "idempotency_key": ""})
+
+    def _settle_if_stalled(self, rec: RequestRecord) -> RequestRecord:
+        idle = utcnow() - rec.updated_at
+        key = rec.idempotency_key or ""
+        if rec.state is RequestState.AWAITING_STEP_UP and idle >= self._step_up_ttl:
+            self._close_idle(rec, RequestState.BLOCKED, ExecutionResult(ok=False, error="verification expired"),
+                             "blocked")
+        elif rec.state is RequestState.AUTHORIZED and rec.exclusive_key \
+                and idle >= timedelta(seconds=self._signer.ttl_seconds + 60):
+            # The token has expired, so the gateway will never run it. But a caller that executes on its own side
+            # and reports back may have run it without reporting, so a person has to look.
+            self._close_idle(rec, RequestState.NEEDS_RECONCILIATION,
+                             ExecutionResult(ok=False, error="authorized but never reported", outcome_unknown=True),
+                             "execution")
+        elif rec.state is not RequestState.EXECUTING or idle < self._stall_after:
+            return rec  # not ours to settle, or probably still running
+        elif key and rec.connector_called_at is None:
+            self._finish(rec, RequestState.BLOCKED, key, _unavailable("interrupted"), "blocked")
+        else:  # called, or a record from before calls were marked: it may have gone through
+            self._finish(rec, RequestState.NEEDS_RECONCILIATION, key,
+                         ExecutionResult(ok=False, error="interrupted", outcome_unknown=True), "execution")
+        return self._store.get(rec.request.tenant_id, rec.request.request_id)
+
+    # ---- reconciliation ------------------------------------------------------------
+    def check_provider(self, tenant_id: str, request_id: str, *, by: str) -> ProviderCheck | None:
+        """Ask the provider whether an unclear attempt happened. None: this connector can't be asked."""
+        rec = self._store.get(tenant_id, request_id)
+        ask = getattr(self._connectors.get(rec.decision.action), "check", None)
+        if ask is None or not rec.idempotency_key:
+            return None
+        try:
+            found: ProviderCheck | None = ask(rec.decision.action, rec.request.args, rec.idempotency_key)
+        except Exception as exc:
+            found = ProviderCheck(found=None, detail=f"check failed: {type(exc).__name__}")
+        if found is not None:
+            self._evidence.append(tenant_id, "provider_checked", request_id, {"by": by, **found.model_dump()})
+        return found
+
+    def reconcile(self, tenant_id: str, request_id: str, *, happened: bool, reviewer: str, reason: str,
+                  reference: str | None = None) -> RequestRecord:
+        """A person records what really happened to a request whose outcome was unknown.
+
+        The provider is asked again here, whatever the reviewer saw, and a contradiction is refused. "It did not
+        happen" frees the target for a new request, so the reviewer's approval limit has to cover the amount. It also
+        takes a second person above the reconcile limit, or when the provider should have been able to answer and
+        couldn't. Until then the request stays as it is.
+        """
+        reason, reference = reason.strip(), (reference or "").strip()
+        rec = self._store.get(tenant_id, request_id)
+        if rec.state is not RequestState.NEEDS_RECONCILIATION:
+            raise InvalidTransition(f"request {request_id} is {rec.state.value}; there is nothing to reconcile")
+        if not reviewer or not reason:
+            raise GatewayError("closing this needs a named reviewer and a reason")
+        said = {"happened": happened, "reviewer": reviewer, "reason": reason, "reference": reference or None}
+
+        def refuse(why: str, kind: type[GatewayError] = GatewayError) -> GatewayError:
+            self._evidence.append(tenant_id, "reconcile_refused", request_id, {**said, "why": why})
+            return kind(why)
+
+        if rec.request.requested_by and _person(rec.request.requested_by) == _person(reviewer):
+            raise refuse("you made this request, so someone else has to close it")
+        if not happened and (over := self.approval_problem(tenant_id, request_id, reviewer)):
+            raise refuse(over, ApprovalRefused)
+        if happened and not reference:
+            raise GatewayError("give the provider's reference for it")
+        check = self.check_provider(tenant_id, request_id, by=reviewer)
+        if check is not None and check.found is not None:
+            if check.found != happened:
+                raise refuse("the provider says it did happen" if check.found else "the provider has no record of it")
+            if happened and check.reference and check.reference != reference:
+                raise refuse("the provider has a different reference for it")
+        no_answer = check is not None and check.found is None
+        if not happened and (no_answer or self.needs_second_reviewer(tenant_id, request_id)):
+            if rec.reconcile_first_by and _person(rec.reconcile_first_by) == _person(reviewer):
+                raise GatewayError("you already recorded this; a second person has to confirm it")
+            if rec.reconcile_first_by is None:
+                self._evidence.append(tenant_id, "reconcile_proposed", request_id, said)
+                return self._store.transition(tenant_id, request_id, {RequestState.NEEDS_RECONCILIATION},
+                                              RequestState.NEEDS_RECONCILIATION, reconcile_first_by=reviewer,
+                                              reconcile_first_reason=reason)
+            said["first_reviewer"] = rec.reconcile_first_by
+        result = (ExecutionResult(ok=True, reference=reference, detail={"reconciled_by": reviewer}) if happened
+                  else ExecutionResult(ok=False, error="did not happen", detail={"reconciled_by": reviewer}))
+        state = RequestState.EXECUTED if happened else RequestState.FAILED
+        self._evidence.append(tenant_id, "reconciled", request_id, {
+            **said, "state": state.value, "result": result.model_dump(mode="json")})
+        try:
+            return self._store.transition(tenant_id, request_id, {RequestState.NEEDS_RECONCILIATION}, state,
+                                          result=result)
+        except InvalidTransition as exc:
+            raise refuse("someone else closed this first") from exc
 
     def recheck(self, req: DecisionRequest, fresh_context: dict[str, Any]) -> Tier:
         try:
@@ -407,11 +724,24 @@ class Gateway:
     def _finish(self, rec: RequestRecord, state: RequestState, key: str, result: ExecutionResult,
                 kind: str) -> ExecutionResult:
         tenant_id, request_id = rec.request.tenant_id, rec.request.request_id
-        self._store.transition(tenant_id, request_id, {RequestState.EXECUTING}, state, result=result)
-        self._store.put_idempotent(tenant_id, key, request_id, result)
-        self._evidence.append(tenant_id, kind, request_id, {
-            "state": state.value, "result": result.model_dump(mode="json"), "idempotency_key": key,
-        })
+        try:  # evidence first, so no request can look finished without it
+            self._evidence.append(tenant_id, kind, request_id, {
+                "state": state.value, "result": result.model_dump(mode="json"), "idempotency_key": key,
+            })
+        except Exception as exc:  # the request must still end; an unproven execution goes to a person
+            result = result.model_copy(update={"detail": {**result.detail, "evidence_error": type(exc).__name__}})
+            if state is RequestState.EXECUTED:
+                state = RequestState.NEEDS_RECONCILIATION
+        try:
+            self._store.transition(tenant_id, request_id, {RequestState.EXECUTING}, state, result=result)
+        except InvalidTransition:  # recovery settled it first: its outcome stands, this one is in the evidence
+            recorded = self._store.get(tenant_id, request_id).result
+            if recorded is None:
+                raise
+            return recorded
+        if key:
+            with contextlib.suppress(Exception):  # the request record holds the key and the result as well
+                self._store.put_idempotent(tenant_id, key, request_id, result)
         return result
 
     def list_requests(self, tenant_id: str, states: set[RequestState] | None = None,
@@ -425,6 +755,12 @@ class Gateway:
     def policies(self, tenant_id: str) -> list[CompiledPolicy]:
         registry = self._registry(tenant_id)
         return [p for a in registry.actions() if (p := registry.get(a.name))] if registry else []
+
+    def policy_history(self, tenant_id: str, action: str) -> list[dict[str, Any]]:
+        """What was published for an action, by whom and which clauses changed, oldest first (from evidence)."""
+        payloads = self._evidence.payloads(tenant_id)
+        return [payloads[r.seq] for r in self._evidence.records(tenant_id)
+                if r.kind == "policy_published" and r.seq in payloads and payloads[r.seq].get("action") == action]
 
     def publish_policy(self, tenant_id: str, candidate: CompiledPolicy, *, proposer: str, approver: str,
                        reason: str, replay_summary: str) -> None:
@@ -447,7 +783,10 @@ class Gateway:
             raise GatewayError("publishing needs the policy text so every instance can load it")
         self._governance.publish(tenant_id, PublishedPolicy(p.action.name, p.version, p.content_hash, source,
                                                             approver))
+        before = {c.id for c in current.policy.clauses} if current else set()
+        after = {c.id for c in p.clauses}
         self._evidence.append(tenant_id, "policy_published", "-", {
+            "clauses_added": sorted(after - before), "clauses_removed": sorted(before - after),
             "policy_id": p.id, "version": p.version, "hash": p.content_hash, "action": p.action.name,
             "previous_version": current.policy.version if current else None,
             "previous_hash": current.policy.content_hash if current else None,

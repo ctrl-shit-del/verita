@@ -5,7 +5,7 @@ import copy
 import pytest
 from gw_helpers import GOOD, POLICIES
 
-from verita_gateway import PolicyError, Tier, compile_policy, load_policy_file
+from verita_gateway import PolicyError, Tier, compile_policy, load_policy_file, load_policy_text
 from verita_gateway.policy import decimalize_expression, policy_from_dict
 
 
@@ -134,3 +134,51 @@ def test_tier_below_floor_is_a_warning() -> None:
 def test_non_boolean_expression_fails_closed() -> None:
     compiled = compile_policy(policy_from_dict(_doc([{"id": "A", "when": "args.x + 1", "tier": 0, "reason": "r"}])))
     assert compiled.evaluate({"x": 1}, {}).tier == Tier.ESCALATE
+
+
+# ---- the amount an action moves ------------------------------------------------------------
+def money_policy(extra: str) -> str:
+    return ("id: x\nversion: '1'\naction: {name: a, risk_class: money_movement, required_args: [total], "
+            f"{extra}}}\ndefault_tier: 3\nclauses: []\n")
+
+
+def test_amount_is_normalised_to_rupees() -> None:
+    action = load_policy_text(money_policy("amount_arg: total, amount_unit: paise")).action
+    assert action.moves_money and action.rupees({"total": 4_000_050}) == 40000.5
+    assert load_policy_text(money_policy("amount_arg: total")).action.rupees({"total": 400}) == 400
+
+
+@pytest.mark.parametrize("value", [None, "400", True, float("nan"), float("inf"), -5, [400]])
+def test_an_amount_that_cannot_be_read_is_none_not_zero(value: object) -> None:
+    assert load_policy_text(money_policy("amount_arg: total")).action.rupees({"total": value}) is None
+
+
+@pytest.mark.parametrize("extra", ["amount_arg: other", "amount_arg: total, amount_unit: dollars"])
+def test_a_wrong_amount_declaration_is_rejected(extra: str) -> None:
+    with pytest.raises(PolicyError):
+        load_policy_text(money_policy(extra))
+
+
+@pytest.mark.parametrize("action", [
+    "risk_class: money_movement, required_args: [x]", "risk_class: irreversible, required_args: [x]",
+    "risk_class: reversible, required_args: [amount]", "risk_class: reversible, required_args: [amount_due]",
+    "risk_class: reversible, required_args: [fee_paise]", "risk_class: reversible, required_args: [fee_rupees]",
+    "risk_class: credit_decision, required_args: [limit]", "risk_class: credit_decision, required_args: [new_limit]"])
+def test_an_action_with_money_in_it_must_say_which_argument(action: str) -> None:
+    text = f"id: x\nversion: '1'\naction: {{name: a, {action}}}\nclauses: []\n"
+    with pytest.raises(PolicyError, match="must declare amount_arg"):
+        load_policy_text(text)
+    old = load_policy_text(text, published=True)  # already in force: keep running, but nobody can read its amount
+    assert old.needs_amount and old.action.rupees({"amount": 1, "limit": 1}) is None
+
+
+@pytest.mark.parametrize("when", ["args.amount > 5", "args['cost_paise'] > 5"])
+def test_an_amount_used_only_in_a_clause_counts_too(when: str) -> None:
+    clause = {"id": "A", "when": when, "tier": 0, "reason": "r"}
+    with pytest.raises(PolicyError, match="must declare amount_arg"):
+        compile_policy(policy_from_dict(_doc([clause])))
+
+
+def test_actions_without_money_need_no_amount() -> None:
+    p = compile_policy(policy_from_dict(_doc([{"id": "A", "when": "args.body != ''", "tier": 0, "reason": "r"}])))
+    assert not p.needs_amount

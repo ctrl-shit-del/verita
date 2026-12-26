@@ -163,7 +163,7 @@ def test_replay_shows_which_past_decisions_would_loosen(st: Stack) -> None:
 
 
 def test_two_person_publish(st: Stack) -> None:
-    approval_request(st)
+    earlier = approval_request(st)
     ravi, neha = login(st, "adm-ravi-dev"), login(st, "adm-neha-dev")
     page = ravi.get(f"{WS}/policies/refund_payment/sandbox").text
     r = ravi.post(f"{WS}/policies/refund_payment/sandbox", data={
@@ -183,6 +183,7 @@ def test_two_person_publish(st: Stack) -> None:
            if r.kind == "policy_published"]
     assert pub[0]["proposer"] == "ravi@acme" and pub[0]["approver"] == "neha@acme" and "looser" in pub[0]["replay"]
 
+    st.world.gateway.reject(TENANT, earlier, approver="neha@acme", reason="asked again under the new policy")
     wa(st, "please refund my prepayment of 20000")  # new decisions use 1.2: verification, not approval
     assert st.world.gateway.list_requests(TENANT, {RequestState.AWAITING_STEP_UP})
 
@@ -311,3 +312,107 @@ def test_unreadable_governance_state_fails_closed(st: Stack) -> None:
     wa(st, "please refund the late fee")
     assert st.world.razorpay.refunds == {}
     assert st.world.gateway.list_requests(TENANT, {RequestState.ESCALATED})
+
+
+# ---- unknown outcomes ----------------------------------------------------------------------
+def test_unknown_outcomes_are_listed_in_the_queue(st: Stack) -> None:
+    rid = approval_request(st)
+
+    class TimesOut:
+        def execute(self, action: str, args: dict[str, object], idempotency_key: str) -> None:
+            raise TimeoutError
+
+    st.world.toolbox.connectors["refund_payment"] = TimesOut()  # type: ignore[assignment]
+    neha = login(st, "adm-neha-dev")
+    assert "Needs reconciliation" not in neha.get(f"{WS}/queue").text
+    page = neha.get(f"{WS}/requests/{rid}").text
+    neha.post(f"{WS}/requests/{rid}/approve", data={"csrf": csrf(page), "code": "verified_records", "note": "ok"})
+    assert st.world.gateway.get(TENANT, rid).state is RequestState.NEEDS_RECONCILIATION
+    queue = neha.get(f"{WS}/queue").text
+    section = queue.split("Needs reconciliation")[1].split("</section>")[0]
+    assert rid in section and "connector_error: TimeoutError" in section
+    told = st.whatsapp.texts_to(ASHA)[-1]
+    assert "can't confirm yet" in told and "initiated" not in told
+
+
+def test_opening_the_queue_settles_requests_whose_server_died(st: Stack) -> None:
+    from datetime import timedelta
+
+    gw = st.world.gateway
+    rid = approval_request(st)
+    gw.approve(TENANT, rid, approver="neha@acme", reason="ok")
+    gw._store.transition(TENANT, rid, {RequestState.AUTHORIZED}, RequestState.EXECUTING, idempotency_key=rid,
+                         connector_called_at=gw.get(TENANT, rid).updated_at)
+    c = login(st, "rev-maya-dev")
+    assert "Needs reconciliation" not in c.get(f"{WS}/queue").text  # it may still be running
+    gw._stall_after = timedelta(0)
+    assert rid in c.get(f"{WS}/queue").text.split("Needs reconciliation")[1].split("</section>")[0]
+
+
+# ---- closing an unknown outcome --------------------------------------------------------------
+def lost_refund(st: Stack, happened: bool) -> str:
+    """Ravi approves a refund whose answer is lost, after (or before) the provider made it."""
+    rid = approval_request(st)
+    conn = st.world.toolbox.connectors["refund_payment"]
+    real = conn.inner.execute  # type: ignore[attr-defined]
+
+    def lost(action: str, args: dict[str, object], key: str) -> None:
+        if happened:
+            real(action, args, key)
+        raise TimeoutError
+
+    conn.inner.execute = lost  # type: ignore[attr-defined]
+    ravi = login(st, "adm-ravi-dev")
+    act(ravi, rid, "approve", code="verified_records")
+    conn.inner.execute = real  # type: ignore[attr-defined]
+    assert st.world.gateway.get(TENANT, rid).state is RequestState.NEEDS_RECONCILIATION
+    return rid
+
+
+def act(c: TestClient, rid: str, what: str, **data: str) -> str:
+    page = c.get(f"{WS}/requests/{rid}").text
+    return str(c.post(f"{WS}/requests/{rid}/{what}", data={"csrf": csrf(page), **data}).text)
+
+
+def test_reviewer_closes_an_unclear_refund_that_went_through(st: Stack) -> None:
+    rid = lost_refund(st, True)
+    neha = login(st, "adm-neha-dev")
+    page = act(neha, rid, "check")
+    ref = next(iter(st.world.razorpay.refunds))
+    assert f'value="{ref}"' in page and 'value="happened" selected' in page
+    assert st.world.gateway.get(TENANT, rid).state is RequestState.NEEDS_RECONCILIATION  # a person still confirms
+    done = act(neha, rid, "reconcile", outcome="happened", reference=ref, code="provider_dashboard")
+    assert "Outcome recorded" in done and "it happened" in done
+    assert st.world.gateway.get(TENANT, rid).state is RequestState.EXECUTED
+    assert "initiated" in st.whatsapp.texts_to(ASHA)[-1] and st.world.directory.data["cust_asha"]["refunds_30d"] == 1
+    body, sig = st.world.razorpay.settle(ref)  # later provider updates reach the same conversation
+    st.client.post("/webhooks/razorpay", content=body, headers={"X-Razorpay-Signature": sig})
+    assert "has been processed" in st.whatsapp.texts_to(ASHA)[-1]
+    assert verify_chain(st.world.evidence.records(TENANT)).ok
+
+
+def test_did_not_happen_above_the_limit_takes_two_people_then_can_be_asked_again(st: Stack) -> None:
+    rid = lost_refund(st, False)  # 20,000; the lowest approval limit is 15,000
+    neha, maya = login(st, "adm-neha-dev"), login(st, "rev-maya-dev")
+    said = {"outcome": "did_not_happen", "code": "provider_dashboard"}
+    assert "second person has to confirm" in act(neha, rid, "reconcile", **said)
+    assert "a second person has to confirm it" in act(neha, rid, "reconcile", **said)
+    assert st.world.gateway.get(TENANT, rid).state is RequestState.NEEDS_RECONCILIATION
+    page = maya.get(f"{WS}/requests/{rid}").text
+    assert "neha@acme recorded" in page and "You can't record" in page and 'value="did_not_happen"' not in page
+    assert "Above your approval limit" in act(maya, rid, "reconcile", **said)  # her limit doesn't cover it
+    assert st.world.gateway.get(TENANT, rid).state is RequestState.NEEDS_RECONCILIATION
+    act(login(st, "adm-ravi-dev"), rid, "reconcile", **said)
+    assert st.world.gateway.get(TENANT, rid).state is RequestState.FAILED
+    assert "didn't go through" in st.whatsapp.texts_to(ASHA)[-1]
+    assert approval_request(st) != rid
+
+
+def test_closing_needs_an_outcome_a_reason_and_csrf(st: Stack) -> None:
+    rid = lost_refund(st, True)
+    neha = login(st, "adm-neha-dev")
+    assert "Say whether it happened" in act(neha, rid, "reconcile", code="statement")
+    assert "Pick a reason code" in act(neha, rid, "reconcile", outcome="did_not_happen")
+    for what in ("reconcile", "check"):
+        assert neha.post(f"{WS}/requests/{rid}/{what}", data={"csrf": "x"}).status_code == 403
+    assert st.world.gateway.get(TENANT, rid).state is RequestState.NEEDS_RECONCILIATION

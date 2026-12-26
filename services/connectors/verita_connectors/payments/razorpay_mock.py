@@ -2,8 +2,8 @@
 
 Implements: POST /v1/payments/{id}/refund with X-Refund-Idempotency semantics (same key and
 body returns the same refund; same key with a different body is rejected), basic auth,
-over-refund protection, GET /v1/refunds/{id}, failure injection, and helpers that settle a
-refund and produce a correctly signed webhook body.
+over-refund protection, GET /v1/refunds/{id}, GET /v1/payments/{id}/refunds, failure injection, and
+helpers that settle a refund and produce a correctly signed webhook body.
 """
 
 from __future__ import annotations
@@ -95,6 +95,13 @@ def build_app(state: MockRazorpay | None = None) -> FastAPI:
             rz.fail_next.pop(0)
             return _err(502, "Bad gateway", "SERVER_ERROR")  # refund exists; the client never saw it
         return rz.refunds[rid]
+
+    @app.get("/v1/payments/{payment_id}/refunds")
+    def list_refunds(payment_id: str, count: int = 10, authorization: str | None = Header(None)) -> Any:
+        if not authed(authorization):
+            return _err(401, "The API key provided is invalid")
+        items = [r for r in rz.refunds.values() if r["payment_id"] == payment_id][-count:]
+        return {"entity": "collection", "count": len(items), "items": items}
 
     @app.get("/v1/refunds/{refund_id}")
     def get_refund(refund_id: str, authorization: str | None = Header(None)) -> Any:

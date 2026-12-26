@@ -3,7 +3,9 @@
 - `chunk_document` splits articles into overlapping passages that keep their source.
 - `Embedder` is pluggable. `HashingEmbedder` is an offline, deterministic baseline (hashed word
   and character n-grams): it catches inflections and shared vocabulary but not true synonyms.
-  Production swaps in a real embedding model behind the same interface.
+  `FastEmbedEmbedder` is a real embedding model run locally (extra: `verita-agent[fastembed]`).
+  `embedder_from_env` picks one by VERITA_EMBEDDER. Vectors from different embedders don't mix, so
+  re-index every article after switching.
 - `InMemoryVectorIndex` for development; `PgVectorIndex` stores vectors in Postgres (pgvector) with
   row-level security per tenant.
 - `HybridRetriever.search` has the same signature as `KnowledgeBase.search`, so the toolbox can
@@ -15,8 +17,9 @@ from __future__ import annotations
 import hashlib
 import itertools
 import math
+import os
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -77,6 +80,43 @@ class HashingEmbedder:
         return out
 
 
+class FastEmbedEmbedder:
+    """BAAI/bge-small-en-v1.5 through fastembed (ONNX on CPU). The model downloads on first use."""
+
+    MODEL = "BAAI/bge-small-en-v1.5"
+    dim = 384
+    min_similarity = 0.55  # measured on evals/data/retrieval.yaml: right answers start at 0.56, off-topic ~0.45
+
+    def __init__(self, model: Any = None) -> None:
+        if model is None:
+            try:
+                from fastembed import TextEmbedding
+            except ImportError as exc:
+                raise RuntimeError("VERITA_EMBEDDER=fastembed needs the 'fastembed' package: "
+                                   "pip install fastembed") from exc
+            model = TextEmbedding(model_name=self.MODEL)
+        self._model = model
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        out = [[float(x) for x in v] for v in self._model.embed(list(texts))]
+        if any(len(v) != self.dim for v in out):
+            raise ValueError(f"{self.MODEL} returned vectors that aren't {self.dim}-dimensional")
+        return out
+
+
+def embedder_from_env(env: Mapping[str, str] | None = None) -> Embedder:
+    name = (os.environ if env is None else env).get("VERITA_EMBEDDER", "").strip().lower() or "hashing"
+    if name == "hashing":
+        return HashingEmbedder()
+    if name == "fastembed":
+        return FastEmbedEmbedder()
+    raise ValueError(f"unknown embedder '{name}'; use hashing or fastembed")
+
+
+class DimensionMismatch(ValueError):
+    """The vector table and the embedder disagree on vector size."""
+
+
 class VectorIndex(Protocol):
     def add(self, chunks: Sequence[Chunk], vectors: Sequence[Sequence[float]]) -> None: ...
 
@@ -102,8 +142,13 @@ class PgVectorIndex:
     def __init__(self, dsn: str, tenant_id: str, dim: int) -> None:
         self._dsn, self.tenant_id, self.dim = dsn, tenant_id, dim
 
+    @classmethod
+    def for_embedder(cls, dsn: str, tenant_id: str, embedder: Embedder) -> PgVectorIndex:
+        return cls(dsn, tenant_id, embedder.dim)
+
     @staticmethod
     def migrate(admin_dsn: str, dim: int) -> None:
+        """Create the table for vectors of `dim` (use `embedder.dim`). Refuses a table of another size."""
         import psycopg
 
         with psycopg.connect(admin_dsn, autocommit=True) as conn:
@@ -113,6 +158,13 @@ class PgVectorIndex:
                     tenant_id text NOT NULL, id text NOT NULL, title text NOT NULL, body text NOT NULL,
                     source text NOT NULL, public boolean NOT NULL, embedding vector({int(dim)}) NOT NULL,
                     PRIMARY KEY (tenant_id, id))""")
+            row = conn.execute("SELECT atttypmod FROM pg_attribute WHERE attrelid = 'kb_chunks'::regclass "
+                               "AND attname = 'embedding'").fetchone()
+            if row is None or row[0] != dim:
+                raise DimensionMismatch(
+                    f"kb_chunks stores {row[0] if row else 'unknown'}-dimensional vectors but the chosen embedder "
+                    f"makes {dim}-dimensional ones. Go back to the previous embedder, or drop kb_chunks and "
+                    "re-index every article.")
             conn.execute("ALTER TABLE kb_chunks ENABLE ROW LEVEL SECURITY")
             conn.execute("DROP POLICY IF EXISTS tenant_isolation ON kb_chunks")
             conn.execute("CREATE POLICY tenant_isolation ON kb_chunks "
@@ -128,8 +180,9 @@ class PgVectorIndex:
             conn.execute("SELECT set_config('verita.tenant_id', %s, true)", (self.tenant_id,))
             yield conn
 
-    @staticmethod
-    def _vec(v: Sequence[float]) -> str:
+    def _vec(self, v: Sequence[float]) -> str:
+        if len(v) != self.dim:
+            raise DimensionMismatch(f"got a {len(v)}-dimensional vector for a {self.dim}-dimensional index")
         return "[" + ",".join(f"{x:.6f}" for x in v) + "]"
 
     def add(self, chunks: Sequence[Chunk], vectors: Sequence[Sequence[float]]) -> None:
@@ -164,8 +217,12 @@ class HybridRetriever:
               index: VectorIndex | None = None) -> HybridRetriever:
         emb = embedder or HashingEmbedder()
         idx = index or InMemoryVectorIndex()
+        if (size := getattr(idx, "dim", emb.dim)) != emb.dim:
+            raise DimensionMismatch(f"the index holds {size}-dimensional vectors but the embedder makes "
+                                    f"{emb.dim}-dimensional ones")
         idx.add(chunks, emb.embed([f"{c.title}. {c.text}" for c in chunks]))
-        return cls(KnowledgeBase(chunks), idx, emb)
+        return cls(KnowledgeBase(chunks), idx, emb,
+                   min_similarity=getattr(emb, "min_similarity", cls.min_similarity))
 
     def search(self, query: str, *, k: int = 3, public_only: bool = True, min_score: float = 0.0) -> list[Hit]:
         keyword = self.keyword.search(query, k=10, public_only=public_only)

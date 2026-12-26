@@ -35,6 +35,18 @@ The demo seeds a dozen cases covering every outcome, a payment reported on three
 earlier decisions, so the Autonomy page has one slice ready to promote and one blocked by an error.
 No API keys, no database: everything runs on local mocks.
 
+To try real services, copy the template, fill in only the keys you have, and run the live check:
+
+```bash
+cp .env.example .env      # gitignored; every variable is explained in the file
+make live-check           # skips whatever has no key, and says so
+```
+
+It sends a test prompt to each model provider (Gemini, Groq, OpenRouter, Anthropic), runs 36 customer
+messages through the real assistant, measures knowledge search, and sends one SMS if `LIVE_SMS_TO` is
+set. It uses synthetic data and stays under each provider's free-tier request rate, so a full run takes
+a while; if a daily quota runs out, run it again and it resumes. Reports go to `evals/reports/`.
+
 ## How it works
 
 ```
@@ -60,6 +72,13 @@ only with enough decisions, at least 99% agreement, zero costly errors and two o
 Promotion is a policy change that is replayed over past decisions and published by a second admin;
 withdrawal works the same way, and a kill switch stops everything at once.
 
+**After autonomy.** 5% of automatic decisions, and every one above ₹10,000, go to a review queue. One
+costly error, or agreement below the threshold, opens a proposal to withdraw the autonomy, which a
+second admin has to publish. Whoever promoted a slice can't review its cases.
+
+**From chat.** A customer can report a failed payment to the assistant on WhatsApp, the widget or email.
+It opens or joins a case for a payment in their own ledger and replies from a template; it never moves money.
+
 | Case | Autonomy |
 | --- | --- |
 | ![Case](docs/workspace/16_case.png) | ![Autonomy](docs/workspace/17_autonomy.png) |
@@ -69,8 +88,17 @@ withdrawal works the same way, and a kill switch stops everything at once.
 - A policy clause that errors fails closed (escalates). Unknown governance state means stopped.
 - A model never decides whether money moves; reconciliation and recommendation are rule-based.
 - Money moves only with a single-use Ed25519 token bound to tenant, request, action and arguments.
+- Policies are evaluated on facts Verita reads itself, not the caller's; a mismatch is flagged in evidence.
 - Just before execution the case is reconciled again: a late settlement line showing the credit
   blocks a reversal that a person already approved.
+- One open request per target: while a refund, reversal or compensation for the same payment or case is open or
+  its outcome is unknown, asking again on any channel gets the first request's status, not a second payment.
+- An unclear outcome (timeout, reset, 5xx) is never retried or called a failure. It waits for a person, whose
+  answer is refused if the provider's own record contradicts it. "It didn't happen" above the approval limit
+  takes two people, and nobody closes a request they made.
+- Approval limits belong to the person and are checked in the gateway, so they hold in the workspace, the API and the
+  MCP proxy alike. Refusals are in evidence. An amount that can't be read needs an approver without a limit, and a
+  policy that handles money won't load unless it says which argument is the amount.
 - The person who requests an action can never approve it; policy changes need two people.
 - Compensation is computed from the regulation table; any other amount escalates.
 - Tenants are isolated with Postgres row-level security.
@@ -85,7 +113,8 @@ amounts, double payment across channels, self-approval and promoting autonomy on
 | Policy engine, tokens, execution, evidence chain, Postgres stores | Settlement / switch / gateway file formats (realistic, not official layouts) |
 | Reconciliation, deadline and recommendation logic | NPCI UDIR and bank dispute portals |
 | Workspace, shadow metrics, earned autonomy, evidence packs | Back-office posting of reversals and compensation |
-| RBI turnaround table (check the published Directions before relying on it) | WhatsApp, SMS, email providers, Razorpay, Freshdesk, identity provider |
+| RBI turnaround table (check the published Directions before relying on it) | WhatsApp, email providers, Razorpay, Freshdesk, identity provider |
+| Model providers, local embeddings (fastembed) and SMS through Twilio, when you add keys | The same three, by default and in every test |
 
 If you work in payments operations and can share what your settlement or MIS files look like
 (anonymised), please open an issue: real formats are the most useful contribution right now.
@@ -113,6 +142,8 @@ If you work in payments operations and can share what your settlement or MIS fil
 make check            # ruff, mypy, tests, evals (what CI runs)
 make demo             # governed refunds over a real MCP server
 make agent-demo       # a customer conversation end to end
+make live-check       # real providers, only those with keys in .env (never part of make check)
+make retrieval-eval   # knowledge search quality, offline
 make serve-channels   # widget at /demo, workspace at /workspace (port 8080)
 
 make up               # Postgres 16 + pgvector and Redis in Docker, for the Postgres tests
@@ -141,8 +172,7 @@ Production entry points: `uvicorn verita_api.main:app` (decision API) and
 ## Roadmap
 
 - Real file formats from payments-ops partners; a UDIR adapter written to the published spec
-- Re-check a sample of automatic cases and suggest withdrawing autonomy when errors appear
-- Free model providers (Gemini, Groq) and a live evaluation run
+- Tell customers in their own channel when their dispute is resolved
 - Deployable images and a hosted demo
 
 ## Contributing

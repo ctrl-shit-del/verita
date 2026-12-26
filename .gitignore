@@ -9,3 +9,4 @@ __pycache__/
 .pgdata/
 dist/
 node_modules/
+evals/reports/

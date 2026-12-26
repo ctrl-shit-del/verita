@@ -29,7 +29,7 @@ class ToolCaller(Protocol):
 
 
 def _to_result(raw: Any) -> ExecutionResult:
-    is_error = bool(getattr(raw, "is_error", False))
+    is_error = bool(getattr(raw, "is_error", False) or getattr(raw, "isError", False))  # SDK versions differ
     structured = getattr(raw, "structured_content", None)
     texts = [getattr(c, "text", "") for c in getattr(raw, "content", []) or [] if getattr(c, "type", "") == "text"]
     detail: dict[str, Any] = {"text": "\n".join(t for t in texts if t)}
@@ -45,12 +45,16 @@ class McpToolConnector:
         self._downstream = downstream
 
     async def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult:
-        return _to_result(await self._downstream.call_tool(action, args))
+        result = _to_result(await self._downstream.call_tool(action, args))
+        # A tool error doesn't say how far the tool got, so it can't count as "nothing happened".
+        return result if result.ok else result.model_copy(update={"outcome_unknown": True})
 
 
 @dataclass
 class ProxyResult:
-    status: str  # executed | failed | blocked | awaiting_step_up | awaiting_approval | escalated | read
+    # executed | failed | blocked | needs_reconciliation | already_open |
+    # awaiting_step_up | awaiting_approval | escalated | read
+    status: str
     request_id: str | None
     tier: Tier | None
     customer_message: str
@@ -93,7 +97,8 @@ class GovernedToolProxy:
             result = await self._gw.execute_async(self._tenant, d.request_id, token=out.token,
                                                   idempotency_key=d.request_id, connector=self._connector)
             return self._finished(d.request_id, d.tier, d.completion_message, d.rationale, result)
-        return ProxyResult(_PENDING[out.state], d.request_id, d.tier, d.customer_message, d.rationale)
+        status = "already_open" if out.repeat else _PENDING[out.state]
+        return ProxyResult(status, d.request_id, d.tier, d.customer_message, d.rationale)
 
     async def resume(self, request_id: str, token: str) -> ProxyResult:
         """Finish a call after step-up verification or human approval issued a token."""
@@ -106,5 +111,6 @@ class GovernedToolProxy:
     def _finished(self, request_id: str, tier: Tier, message: str, rationale: str,
                   result: ExecutionResult) -> ProxyResult:
         rec = self._gw.get(self._tenant, request_id)
-        status = {RequestState.EXECUTED: "executed", RequestState.BLOCKED: "blocked"}.get(rec.state, "failed")
+        status = {RequestState.EXECUTED: "executed", RequestState.BLOCKED: "blocked",
+                  RequestState.NEEDS_RECONCILIATION: "needs_reconciliation"}.get(rec.state, "failed")
         return ProxyResult(status, request_id, tier, message, rationale, result=result)

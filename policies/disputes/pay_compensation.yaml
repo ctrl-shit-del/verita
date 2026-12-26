@@ -7,6 +7,9 @@ action:
   risk_class: money_movement
   description: Credit the compensation owed for resolving a failed payment late.
   required_args: [case_id, utr, amount_rupees, days_late]
+  exclusive_on: [case_id]
+  amount_arg: amount_rupees
+  amount_unit: rupees
 default_tier: 3
 clauses:
   - id: DC-0

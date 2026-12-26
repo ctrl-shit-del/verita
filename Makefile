@@ -1,7 +1,7 @@
 PY ?= python3
 export PYTHONPATH := packages/gateway:services/ledger:services/api:services/connectors:services/agent:services/channels:services/workspace:services/disputes:examples
 
-.PHONY: check lint type test evals up down demo demo-disputes agent-demo channel-demo serve serve-channels guard
+.PHONY: check lint type test evals retrieval-eval live-check up down demo demo-disputes agent-demo channel-demo serve serve-channels guard
 
 check: lint type guard test evals
 
@@ -18,6 +18,13 @@ test:
 
 evals:
 	$(PY) evals/run.py
+
+# Real services, only when their keys are in .env or the environment. Never part of `make check`.
+live-check:
+	$(PY) evals/live_check.py
+
+retrieval-eval:
+	$(PY) evals/retrieval_eval.py
 
 # Rule 4 in CLAUDE.md: no business-specific names in core code.
 guard:

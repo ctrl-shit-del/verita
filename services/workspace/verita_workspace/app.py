@@ -7,7 +7,7 @@ API keys as the API (SSO comes later): `reviewer` keys see the queue and decide 
 Security properties:
 - Sessions are signed, HttpOnly, SameSite=Strict cookies that expire; every form carries a CSRF token.
 - Every approval or rejection needs a reason code; "other" also needs a note.
-- Optional per-person approval limits: a reviewer cannot approve above their limit.
+- Approval limits are checked by the gateway; pages only explain why a button is missing.
 - Policy changes are replayed against real past decisions before anyone can publish them, and
   the person who proposed a change cannot publish it. The gateway enforces that rule again.
 """
@@ -15,6 +15,7 @@ Security properties:
 from __future__ import annotations
 
 import hmac
+import logging
 import secrets
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -43,6 +44,7 @@ from .brief import EVENT_LABEL, STATE_LABEL, build_brief, fmt
 from .proposals import ProposalBook, ProposalError, compile_candidate, run_replay
 
 HERE = Path(__file__).parent
+log = logging.getLogger("verita.workspace")
 COOKIE = "verita_ws"
 OIDC_COOKIE = "verita_ws_oidc"
 
@@ -51,6 +53,12 @@ APPROVE_CODES = {
     "duplicate_confirmed": "Duplicate or failed debit confirmed",
     "goodwill": "Within goodwill guidelines",
     "documents_checked": "Supporting documents checked",
+    "other": "Other (explain in the note)",
+}
+RECONCILE_CODES = {
+    "provider_dashboard": "Checked in the provider's dashboard",
+    "provider_support": "Confirmed by the provider's support",
+    "statement": "Checked against a statement or settlement file",
     "other": "Other (explain in the note)",
 }
 REJECT_CODES = {
@@ -64,6 +72,9 @@ FLASH = {
     "approved": "Approved. The action ran and the customer has been told.",
     "approved_nohook": "Approved. The agent will finish the action.",
     "rejected": "Rejected. The customer has been told the team will follow up.",
+    "reconciled": "Outcome recorded. The case and the customer have been updated.",
+    "reconciled_nohook": "Outcome recorded. Nobody was told automatically, so follow up with the customer.",
+    "reconcile_second": "Recorded. A second person has to confirm that it didn't happen.",
     "proposed": "Proposal saved with its replay report. A second admin must publish it.",
     "published": "Published. New decisions use this version from now on.",
     "withdrawn": "Proposal withdrawn.",
@@ -73,6 +84,8 @@ FLASH = {
     "case_submitted": "Sent to the policy gateway.",
     "case_decided": "Decision recorded. It counts as a shadow-mode sample.",
     "autonomy_proposed": "Autonomy proposal saved with its replay. A second admin must publish it.",
+    "audit_agreed": "Review saved.",
+    "audit_disagreed": "Review saved. If it raised an alarm, the Autonomy page shows it.",
     "held": "Part of this reply isn't backed by a record or article, so a second person must approve it.",
 }
 
@@ -81,6 +94,7 @@ SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'",
     "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin", "Cache-Control": "no-store",
 }
+ReconcileHook = Callable[[str, str, bool], bool]  # (tenant, request_id, happened) -> handled
 ReviewHook = Callable[[str, str, bool, str | None], bool]  # (tenant, request_id, approved, token) -> handled
 
 
@@ -91,7 +105,7 @@ class WorkspaceSettings:
     api_keys: dict[str, ApiKey]
     secret_key: str
     on_review: ReviewHook | None = None
-    approval_limits: dict[str, float] = field(default_factory=dict)  # principal -> max amount they may approve
+    on_reconciled: ReconcileHook | None = None  # a person recorded what happened to an unclear request
     segment_by: dict[str, list[str]] = field(default_factory=dict)  # action -> context paths for replay segments
     proposal_store: Any = None  # DocStore; in-memory when None, PostgresDocStore in production
     copilot: Any = None  # verita_agent.Copilot; the copilot pages are hidden when None
@@ -133,6 +147,13 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
     signer = URLSafeTimedSerializer(settings.secret_key, salt="verita-workspace")
     book = ProposalBook(settings.gateway, settings.evidence, settings.proposal_store)
     app.state.proposals = book
+    if settings.disputes is not None:
+        def propose_withdrawal(tenant_id: str, action: str, text: str, note: str, person: str) -> str:
+            # The reviewer who raised the alarm counts as the proposer, so publishing still takes a second person.
+            return book.propose_once(tenant_id, action, text, proposer=person, note=note,
+                                     segment_by=["case.band"]).id
+
+        settings.disputes.audit.propose_withdrawal = propose_withdrawal
     gw = settings.gateway
 
     @app.exception_handler(_Redirect)
@@ -244,12 +265,17 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
     @app.get("/queue", response_class=HTMLResponse)
     def queue(request: Request, session: Session = None) -> HTMLResponse:
         user = current(session)
+        gw.recover_stalled(user.tenant_id)  # attempts whose server died show up below instead of staying "running"
+        unknown = gw.list_requests(user.tenant_id, {RequestState.NEEDS_RECONCILIATION})
+        unknown.sort(key=lambda r: r.updated_at)
         waiting = gw.list_requests(user.tenant_id, {RequestState.AWAITING_APPROVAL})
         waiting.sort(key=lambda r: r.decision.created_at)  # oldest first: they have waited longest
         escalated = gw.list_requests(user.tenant_id, {RequestState.ESCALATED}, limit=50)
         recent = gw.list_requests(user.tenant_id, limit=25)
         rows = [build_brief(r, gw.policy(user.tenant_id, r.request.action), [], {}, []) for r in waiting]
         return render(request, "queue.html", user, waiting=rows,
+                      unknown=[build_brief(r, gw.policy(user.tenant_id, r.request.action), [], {}, [])
+                               for r in unknown],
                       escalated=[build_brief(r, None, [], {}, []) for r in escalated],
                       recent=[build_brief(r, None, [], {}, []) for r in recent],
                       killed=sorted(gw.killed(user.tenant_id)))
@@ -264,18 +290,62 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
                                 settings.evidence.records(user.tenant_id), settings.evidence.payloads(user.tenant_id),
                                 related)
 
-    def limit_note(user: User, amount: Any) -> str | None:
-        cap = settings.approval_limits.get(user.principal)
-        if cap is not None and isinstance(amount, int | float) and amount > cap:
-            return f"Above your approval limit of {fmt(cap)}. A senior approver must decide this."
-        return None
+    def over_limit(user: User, request_id: str) -> str | None:
+        """What the page says instead of offering the button. The gateway refuses the approval either way."""
+        return gw.approval_problem(user.tenant_id, request_id, user.principal)
 
     @app.get("/requests/{request_id}", response_class=HTMLResponse)
     def request_detail(request: Request, request_id: str, session: Session = None) -> HTMLResponse:
         user = current(session)
-        rec, brief = brief_for(user, request_id)
+        _, brief = brief_for(user, request_id)
+        if brief.can_reconcile:
+            return reconcile_page(request, user, request_id)
         return render(request, "request.html", user, b=brief, approve_codes=APPROVE_CODES, reject_codes=REJECT_CODES,
-                      over_limit=limit_note(user, rec.request.args.get("amount")))
+                      over_limit=over_limit(user, request_id))
+
+    def reconcile_page(request: Request, user: User, request_id: str, status: int = 200, **ctx: Any) -> HTMLResponse:
+        rec, brief = brief_for(user, request_id)
+        return render(request, "request.html", user, status, b=brief, approve_codes=APPROVE_CODES,
+                      reject_codes=REJECT_CODES, reconcile_codes=RECONCILE_CODES,
+                      second=gw.needs_second_reviewer(user.tenant_id, request_id),
+                      first_by=rec.reconcile_first_by,
+                      over_limit=over_limit(user, request_id), **ctx)
+
+    @app.post("/requests/{request_id}/check", response_class=HTMLResponse)
+    def check(request: Request, request_id: str, session: Session = None,
+              csrf: Annotated[str, Form()] = "") -> HTMLResponse:
+        user = current(session)
+        check_csrf(user, csrf)
+        brief_for(user, request_id)  # 404 when it isn't this tenant's
+        found = gw.check_provider(user.tenant_id, request_id, by=user.principal)
+        return reconcile_page(request, user, request_id, checked=True, check=found)
+
+    @app.post("/requests/{request_id}/reconcile")
+    def reconcile(request: Request, request_id: str, session: Session = None, csrf: Annotated[str, Form()] = "",
+                  outcome: Annotated[str, Form()] = "", reference: Annotated[str, Form()] = "",
+                  code: Annotated[str, Form()] = "", note: Annotated[str, Form()] = "") -> Response:
+        user = current(session)
+        check_csrf(user, csrf)
+        rec, _ = brief_for(user, request_id)
+        try:
+            if outcome not in {"happened", "did_not_happen"}:
+                raise ValueError("Say whether it happened.")
+            happened = outcome == "happened"
+            closed = gw.reconcile(user.tenant_id, request_id, happened=happened, reviewer=user.principal,
+                                  reason=reason_from(RECONCILE_CODES, code, note), reference=reference)
+        except (ValueError, GatewayError) as exc:
+            return reconcile_page(request, user, request_id, 400, error=str(exc))
+        if closed.state is RequestState.NEEDS_RECONCILIATION:
+            raise _Redirect(f"/requests/{request_id}?done=reconcile_second")
+        try:
+            if settings.disputes is not None and rec.request.channel == "disputes":
+                handled = settings.disputes.after_reconcile(request_id, happened=happened, by=user.principal)
+            else:
+                handled = bool(settings.on_reconciled and settings.on_reconciled(user.tenant_id, request_id, happened))
+        except Exception as exc:  # the outcome is recorded either way; a person has to do the rest
+            log.warning("reconcile follow-up failed: %s", type(exc).__name__)
+            handled = False
+        raise _Redirect(f"/requests/{request_id}?done={'reconciled' if handled else 'reconciled_nohook'}")
 
     def reason_from(codes: dict[str, str], code: str, note: str) -> str:
         if code not in codes:
@@ -290,16 +360,15 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
         user = current(session)
         check_csrf(user, csrf)
         rec, brief = brief_for(user, request_id)
-        error = limit_note(user, rec.request.args.get("amount"))
-        if error is None:
-            try:
-                reason = reason_from(APPROVE_CODES, code, note)
-                token = gw.approve(user.tenant_id, request_id, approver=user.principal, reason=reason)
-            except (ValueError, GatewayError) as exc:
-                error = str(exc)
+        error = None
+        try:
+            reason = reason_from(APPROVE_CODES, code, note)
+            token = gw.approve(user.tenant_id, request_id, approver=user.principal, reason=reason)
+        except (ValueError, GatewayError) as exc:
+            error = str(exc)
         if error:
             return render(request, "request.html", user, 400, b=brief, approve_codes=APPROVE_CODES,
-                          reject_codes=REJECT_CODES, over_limit=limit_note(user, rec.request.args.get("amount")),
+                          reject_codes=REJECT_CODES, over_limit=over_limit(user, request_id),
                           error=error)
         if settings.disputes is not None and rec.request.channel == "disputes":
             handled = settings.disputes.after_review(request_id, approved=True, token=token, by=user.principal,
@@ -321,7 +390,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
             gw.reject(user.tenant_id, request_id, approver=user.principal, reason=reason_from(REJECT_CODES, code, note))
         except (ValueError, GatewayError) as exc:
             return render(request, "request.html", user, 400, b=brief, approve_codes=APPROVE_CODES,
-                          reject_codes=REJECT_CODES, over_limit=limit_note(user, rec.request.args.get("amount")),
+                          reject_codes=REJECT_CODES, over_limit=over_limit(user, request_id),
                           error=str(exc))
         if settings.disputes is not None and rec.request.channel == "disputes":
             settings.disputes.after_review(request_id, approved=False, token=None, by=user.principal, reason=code)
@@ -500,7 +569,8 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
         req = gw.get(user.tenant_id, case.request_id) if case.request_id else None
         alternatives = [a for a in Action if case.recommendation and a is not case.recommendation.action
                         and a.value != "wait_for_data"]
-        return render(request, "case.html", user, status, c=case, req=req, alternatives=alternatives, **ctx)
+        return render(request, "case.html", user, status, c=case, req=req, alternatives=alternatives,
+                      over_limit=over_limit(user, case.request_id) if case.request_id else None, **ctx)
 
     @app.get("/cases/{case_id}", response_class=HTMLResponse)
     def case(request: Request, case_id: str, session: Session = None) -> HTMLResponse:
@@ -556,22 +626,66 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
 
         return settings.autonomy_thresholds or Thresholds()
 
+    def shadow_slices(user: User) -> list[Any]:
+        from verita_disputes.autonomy import slices, still_counts
+
+        store = disputes(user).store
+        return slices(still_counts(store.shadow(user.tenant_id), store.audits(user.tenant_id)))
+
+    def autonomy_page(request: Request, user: User, status: int = 200, **ctx: Any) -> HTMLResponse:
+        from verita_disputes.autonomy import EARNED_PREFIXES
+
+        t, audit = thresholds(), disputes(user).audit
+        rows = [(s, *s.verdict(t)) for s in shadow_slices(user)]
+        earned = [(p.action.name, c, audit.health(p.action.name, c.id)) for p in gw.policies(user.tenant_id)
+                  for c in p.policy.clauses if c.id.startswith(EARNED_PREFIXES)]
+        alarms = [h for _, _, h in earned if h.alarm]
+        withdrawals = {h.clause: next((p.id for p in book.for_tenant(user.tenant_id)
+                                       if p.status == "open" and p.action == h.action
+                                       and f"id: {h.clause}\n" not in p.text), None) for h in alarms}
+        return render(request, "autonomy.html", user, status, rows=rows, t=t, earned=earned, after=audit.stats(),
+                      alarms=alarms, withdrawals=withdrawals, killed=gw.killed(user.tenant_id),
+                      waiting=len(audit.queue()), audit=audit.config, **ctx)
+
     @app.get("/autonomy", response_class=HTMLResponse)
     def autonomy(request: Request, session: Session = None) -> HTMLResponse:
-        from verita_disputes.autonomy import clause_id, slices
+        return autonomy_page(request, current(session))
+
+    def review_page(request: Request, user: User, status: int = 200, **ctx: Any) -> HTMLResponse:
+        from verita_disputes import Action
+
+        svc = disputes(user)
+        rows = [(s, svc.get(s.case_id), svc.audit.barred(s, user.principal)) for s in svc.audit.queue()]
+        options = [a for a in Action if a is not Action.WAIT]
+        return render(request, "autonomy_review.html", user, status, rows=rows, options=options,
+                      audit=svc.audit.config, **ctx)
+
+    @app.get("/autonomy/review", response_class=HTMLResponse)
+    def autonomy_review(request: Request, session: Session = None) -> HTMLResponse:
+        return review_page(request, current(session))
+
+    @app.post("/autonomy/review/{request_id}")
+    def autonomy_review_save(request: Request, request_id: str, session: Session = None,
+                             csrf: Annotated[str, Form()] = "", verdict: Annotated[str, Form()] = "",
+                             alternative: Annotated[str, Form()] = "",
+                             reason: Annotated[str, Form()] = "") -> Response:
+        from verita_disputes import Action, AuditError
 
         user = current(session)
-        t = thresholds()
-        rows = [(s, *s.verdict(t), clause_id(s) if s.action in {"reverse_payment", "reject_dispute"} else "")
-                for s in slices(disputes(user).store.shadow(user.tenant_id))]
-        earned = [(p.action.name, c) for p in gw.policies(user.tenant_id) for c in p.policy.clauses
-                  if c.id.startswith(("DR-A-", "DJ-A-"))]
-        return render(request, "autonomy.html", user, rows=rows, t=t, earned=earned)
+        check_csrf(user, csrf)
+        try:
+            if verdict not in {"agree", "disagree"}:
+                raise AuditError("say whether you agree")
+            disputes(user).audit.review(request_id, by=user.principal, agree=verdict == "agree",
+                                        alternative=Action(alternative) if alternative else None, reason=reason)
+        except (AuditError, ValueError) as exc:
+            return review_page(request, user, 400, error=str(exc))
+        raise _Redirect(f"/autonomy/review?done=audit_{verdict}d")
 
     @app.post("/autonomy/propose")
     def autonomy_propose(request: Request, session: Session = None, csrf: Annotated[str, Form()] = "",
                          key: Annotated[str, Form()] = "", withdraw: Annotated[str, Form()] = "") -> Response:
-        from verita_disputes.autonomy import demotion_candidate, promotion_candidate, slices
+        from verita_disputes.autonomy import demotion_candidate, promotion_candidate
 
         user = current(session, admin=True)
         check_csrf(user, csrf)
@@ -584,7 +698,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
                 text = demotion_candidate(active.source, withdraw)
                 note = f"Withdraw earned autonomy {withdraw}: back to shadow mode for this slice."
             else:
-                match = [s for s in slices(disputes(user).store.shadow(user.tenant_id)) if s.key == key]
+                match = [s for s in shadow_slices(user) if s.key == key]
                 if not match:
                     raise ProposalError("No such slice.")
                 s = match[0]
@@ -601,11 +715,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
             p = book.propose(user.tenant_id, action, text, proposer=user.principal, note=note,
                              segment_by=["case.band"])
         except (ProposalError, PolicyError, ValueError) as exc:
-            from verita_disputes.autonomy import clause_id
-
-            t = thresholds()
-            rows = [(s, *s.verdict(t), clause_id(s)) for s in slices(disputes(user).store.shadow(user.tenant_id))]
-            return render(request, "autonomy.html", user, 400, rows=rows, t=t, earned=[], error=str(exc))
+            return autonomy_page(request, user, 400, error=str(exc))
         raise _Redirect(f"/proposals/{p.id}?done=autonomy_proposed")
 
     # ---- controls and evidence ---------------------------------------------------------

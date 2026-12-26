@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -24,8 +24,10 @@ from verita_gateway.models import new_id
 from .directory import CustomerDirectory
 from .knowledge import Hit
 from .priority import Signals, prioritize
-from .provider import Message, ToolCall, ToolSpec
+from .provider import MALFORMED, Message, ToolCall, ToolSpec
 
+OUTCOME_UNKNOWN = ("I can't confirm yet whether that went through, so our team is checking it. Please don't send the "
+                   "request again; we'll update you.")
 DEFAULT_SLA = {1: "within 1 hour", 2: "within 4 hours", 3: "within 1 business day", 4: "within 2 business days"}
 
 TOOLS: tuple[ToolSpec, ...] = (
@@ -57,6 +59,14 @@ TOOLS: tuple[ToolSpec, ...] = (
 TOOL_BY_NAME = {t.name: t for t in TOOLS}
 
 
+@dataclass(frozen=True)
+class ToolReply:
+    """What a host tool gives back: facts for the model, and the exact words the customer sees."""
+
+    data: dict[str, Any]
+    customer_message: str
+
+
 @dataclass
 class Session:
     tenant_id: str
@@ -69,6 +79,19 @@ class Session:
     pending: dict[str, str] = field(default_factory=dict)  # request_id -> action
     ticket_id: str | None = None
     handed_off: bool = False
+
+
+@dataclass(frozen=True)
+class HostTool:
+    """A tool the host application adds. `handler(session, **arguments)` returns a ToolReply.
+
+    The customer always gets `customer_message`, a template the host fills in, never the model's words.
+    Host tools are not a way around the gateway: anything that changes an account is still proposed as an
+    action. Take the customer from the session; the arguments come from the model and prove nothing.
+    """
+
+    spec: ToolSpec
+    handler: Callable[..., ToolReply]
 
 
 class KnowledgeSearch(Protocol):
@@ -85,17 +108,32 @@ class TurnEvents:
     sources: list[tuple[str, str]] = field(default_factory=list)  # (chunk id, text) shown to the model
     dropped_claims: list[dict[str, str]] = field(default_factory=list)
     rejected_calls: list[str] = field(default_factory=list)
+    notices: list[str] = field(default_factory=list)  # customer messages from host tools
 
 
 class ToolError(Exception):
     pass
 
 
+_TYPES: dict[str, type | tuple[type, ...]] = {"string": str, "number": (int, float), "integer": int, "object": dict,
+                                              "array": list, "boolean": bool}
+
+
+def _matches(value: Any, schema: dict[str, Any]) -> bool:
+    """The part of JSON Schema that keeps a wrong-typed argument from reaching a tool."""
+    kind = schema.get("type")
+    if kind in {"number", "integer"} and isinstance(value, bool):
+        return False
+    if kind in _TYPES and not isinstance(value, _TYPES[kind]):
+        return False
+    return kind != "array" or "items" not in schema or all(_matches(v, schema["items"]) for v in value)
+
+
 class Toolbox:
     def __init__(self, *, gateway: Gateway, directory: CustomerDirectory, helpdesk: HelpdeskConnector,
                  knowledge: KnowledgeSearch, allowed_actions: set[str], connectors: dict[str, Connector] | None = None,
                  priority_weights: dict[str, float] | None = None, sla: dict[int, str] | None = None,
-                 burst_window_s: float = 90.0, burst_limit: int = 3,
+                 burst_window_s: float = 90.0, burst_limit: int = 3, host_tools: Sequence[HostTool] = (),
                  clock: Callable[[], float] = time.time) -> None:  # wall clock: persisted across restarts
         self.gateway = gateway
         self.directory = directory
@@ -108,14 +146,39 @@ class Toolbox:
         self.burst_window_s = burst_window_s
         self.burst_limit = burst_limit
         self.clock = clock
+        self.host_tools: dict[str, HostTool] = {}
+        for tool in host_tools:
+            if tool.spec.name in TOOL_BY_NAME or tool.spec.name in self.host_tools:
+                raise ValueError(f"a tool named '{tool.spec.name}' already exists")
+            self.host_tools[tool.spec.name] = tool
 
     @property
     def specs(self) -> tuple[ToolSpec, ...]:
-        return TOOLS
+        return (*TOOLS, *(t.spec for t in self.host_tools.values()))
+
+    def specs_for(self, session: Session) -> tuple[ToolSpec, ...]:
+        """The tools with the actions this tenant allows spelled out, from its active policies."""
+        lines, names = [], []
+        for name in sorted(self.allowed_actions):
+            try:
+                policy = self.gateway.policy(session.tenant_id, name)
+            except Exception:  # unreadable governance state: don't advertise actions that would only escalate
+                policy = None
+            if policy is not None:
+                names.append(name)
+                lines.append(f"- {name}({', '.join(policy.action.required_args)}): {policy.action.description}")
+        base = TOOL_BY_NAME["propose_action"]
+        if not names:
+            return tuple(t for t in self.specs if t is not base)
+        action = ToolSpec(base.name, f"{base.description}\nAvailable actions and their args:\n" + "\n".join(lines),
+                          {**base.parameters, "action": {"type": "string", "enum": names}}, base.required)
+        return tuple(action if t is base else t for t in self.specs)
 
     def run(self, call: ToolCall, session: Session, events: TurnEvents) -> tuple[dict[str, Any], bool]:
         try:
             self._validate(call)
+            if (host := self.host_tools.get(call.name)) is not None:
+                return self._run_host(host, call, session, events), False
             handler = getattr(self, f"_tool_{call.name}")
             result: dict[str, Any] = handler(session, events, **call.input)
             return result, False
@@ -124,8 +187,21 @@ class Toolbox:
             return {"error": str(exc)}, True
 
     @staticmethod
-    def _validate(call: ToolCall) -> None:
-        spec = TOOL_BY_NAME.get(call.name)
+    def _run_host(tool: HostTool, call: ToolCall, session: Session, events: TurnEvents) -> dict[str, Any]:
+        try:
+            reply = tool.handler(session, **call.input)
+        except ToolError:
+            raise
+        except Exception as exc:  # type only: the message could hold personal data
+            raise ToolError(f"failed ({type(exc).__name__})") from None
+        events.notices.append(reply.customer_message)
+        return {**reply.data, "customer_message": reply.customer_message}
+
+    def _validate(self, call: ToolCall) -> None:
+        if isinstance(call.input, dict) and MALFORMED in call.input:
+            raise ToolError("arguments were not a valid JSON object")
+        host = self.host_tools.get(call.name)
+        spec = host.spec if host else TOOL_BY_NAME.get(call.name)
         if spec is None:
             raise ToolError(f"unknown tool '{call.name}'")
         if not isinstance(call.input, dict):
@@ -136,6 +212,9 @@ class Toolbox:
         missing = [r for r in spec.required if r not in call.input]
         if missing:
             raise ToolError(f"missing arguments: {', '.join(missing)}")
+        for name, value in call.input.items():
+            if not _matches(value, spec.parameters[name]):
+                raise ToolError(f"argument '{name}' has the wrong type")
 
     # ---- read tools --------------------------------------------------------------------
     def _tool_search_knowledge(self, session: Session, events: TurnEvents, query: str) -> dict[str, Any]:
@@ -180,9 +259,16 @@ class Toolbox:
             result = self.gateway.execute(session.tenant_id, d.request_id, token=out.token,
                                           idempotency_key=d.request_id, connector=self.connectors.get(action))
             state = self.gateway.get(session.tenant_id, d.request_id).state.value
-            message = d.completion_message if result.ok else (
+            message = d.completion_message if result.ok else OUTCOME_UNKNOWN if result.outcome_unknown else (
                 "I couldn't complete that just now, so I've passed it to our team.")
             session.tried.append(f"{description} -> {'done' if result.ok else 'failed: ' + str(result.error)}")
+        elif out.repeat:
+            if out.state is RequestState.AWAITING_STEP_UP and d.request_id in session.pending:
+                # Asked again in the same conversation: the channel sends a new code for the open request.
+                message = self.gateway.get(session.tenant_id, d.request_id).decision.customer_message
+            else:
+                state = "already_open"
+            session.tried.append(f"{description} -> earlier request {d.request_id} is still open")
         else:
             if out.state in (RequestState.AWAITING_STEP_UP, RequestState.AWAITING_APPROVAL):
                 session.pending[d.request_id] = action

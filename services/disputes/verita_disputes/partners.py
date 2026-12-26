@@ -14,7 +14,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from verita_gateway import ExecutionResult
+from verita_gateway import ExecutionResult, NotSent, ProviderCheck
 
 
 class DisputePortal(Protocol):
@@ -27,6 +27,10 @@ class PaymentOps(Protocol):
     def reverse(self, *, utr: str, amount_paise: int, idempotency_key: str) -> str: ...
 
     def credit_compensation(self, *, utr: str, amount_rupees: int, idempotency_key: str) -> str: ...
+
+    # Raise verita_gateway.NotSent when nothing reached the back office. Any other error counts as "it may have posted".
+    # Optional: `find_posting(idempotency_key) -> str | None`, the posting made for that key. With it, the workspace
+    # can check an unclear outcome with the back office.
 
 
 @dataclass
@@ -75,6 +79,11 @@ class MockPaymentOps:
                                                  "posting_id": f"CMP-{next(self._ids):06d}"}
             return str(self.credits[idempotency_key]["posting_id"])
 
+    def find_posting(self, idempotency_key: str) -> str | None:
+        with self._lock:
+            made = self.reversals.get(idempotency_key) or self.credits.get(idempotency_key)
+        return str(made["posting_id"]) if made else None
+
 
 class DisputeConnector:
     """Gateway connector for the dispute actions. Runs only with a valid decision token."""
@@ -85,20 +94,33 @@ class DisputeConnector:
         self.ops, self.portal = ops, portal
 
     def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult:
+        # Bad arguments fail here, before anything is sent. An error from the back office or the portal is left to
+        # the gateway: the money may have moved, so a person has to check.
         try:
-            if action == "reverse_payment":
-                ref = self.ops.reverse(utr=str(args["utr"]), amount_paise=int(args["amount_paise"]),
-                                       idempotency_key=idempotency_key)
-            elif action == "pay_compensation":
-                ref = self.ops.credit_compensation(utr=str(args["utr"]), amount_rupees=int(args["amount_rupees"]),
-                                                   idempotency_key=idempotency_key)
-            elif action == "raise_partner_dispute":
-                ref = self.portal.raise_case(utr=str(args["utr"]), rail=str(args["rail"]),
-                                             amount_paise=args.get("amount_paise"), reason=str(args.get("reason", "")))
-            elif action == "reject_dispute":
-                ref = f"closed:{args['case_id']}"
-            else:
-                return ExecutionResult(ok=False, error=f"unknown action {action}")
-        except Exception as exc:
-            return ExecutionResult(ok=False, error=str(exc))
+            utr = "" if action == "reject_dispute" else str(args["utr"])
+            paise = int(args["amount_paise"]) if action == "reverse_payment" else 0
+            rupees = int(args["amount_rupees"]) if action == "pay_compensation" else 0
+            rail = str(args["rail"]) if action == "raise_partner_dispute" else ""
+            case_id = str(args["case_id"]) if action == "reject_dispute" else ""
+        except (KeyError, TypeError, ValueError) as exc:
+            raise NotSent(f"bad arguments: {type(exc).__name__}") from exc
+        if action == "reverse_payment":
+            ref = self.ops.reverse(utr=utr, amount_paise=paise, idempotency_key=idempotency_key)
+        elif action == "pay_compensation":
+            ref = self.ops.credit_compensation(utr=utr, amount_rupees=rupees, idempotency_key=idempotency_key)
+        elif action == "raise_partner_dispute":
+            ref = self.portal.raise_case(utr=utr, rail=rail, amount_paise=args.get("amount_paise"),
+                                         reason=str(args.get("reason", "")))
+        elif action == "reject_dispute":
+            ref = f"closed:{case_id}"
+        else:
+            return ExecutionResult(ok=False, error=f"unknown action {action}")
         return ExecutionResult(ok=True, reference=ref)
+
+    def check(self, action: str, args: dict[str, Any], idempotency_key: str) -> ProviderCheck | None:
+        find = getattr(self.ops, "find_posting", None)
+        if find is None or action not in {"reverse_payment", "pay_compensation"}:
+            return None
+        posting = find(idempotency_key)
+        return ProviderCheck(found=posting is not None, reference=posting,
+                             detail="" if posting else "no posting with this request's key")
