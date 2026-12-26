@@ -1,7 +1,7 @@
 PY ?= python3
 export PYTHONPATH := packages/gateway:services/ledger:services/api:services/connectors:services/agent:services/channels:services/workspace:services/disputes:examples
 
-.PHONY: check lint type test evals up down demo agent-demo channel-demo serve serve-channels guard
+.PHONY: check lint type test evals up down demo demo-disputes agent-demo channel-demo serve serve-channels guard
 
 check: lint type guard test evals
 
@@ -41,6 +41,9 @@ agent-demo:
 
 channel-demo:
 	$(PY) examples/channel_demo.py
+
+demo-disputes:
+	$(PY) examples/disputes_demo.py
 
 serve-channels:
 	$(PY) -m uvicorn serve_channels:app --app-dir examples --port 8080
