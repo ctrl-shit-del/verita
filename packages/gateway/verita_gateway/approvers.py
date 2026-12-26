@@ -10,13 +10,15 @@ import math
 import secrets
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from .evidence import EvidenceStore
 
 if TYPE_CHECKING:
     from .governance import GovernanceStore
+
+SEEN_FOR = timedelta(days=30)  # someone who signed in this recently still counts as a reviewer
 
 
 class ApproverError(ValueError):
@@ -39,6 +41,7 @@ def clean_limits(limits: Mapping[str, float]) -> dict[str, float]:
 class ApproverSettings:
     version: int = 0
     limits: Mapping[str, float] = field(default_factory=dict)  # person -> most rupees they may approve; absent = any
+    break_glass: str | None = None  # may close "it did not happen" alone when nobody else could confirm it
 
 
 @dataclass(frozen=True)
@@ -53,9 +56,14 @@ class ApproverProposal:
     status: str = "open"  # open | published | withdrawn
     decided_by: str | None = None
     decided_reason: str | None = None
+    kind: str = "limit"  # limit | break_glass (then `person` is the new one, or empty to turn it off)
+    previous_person: str | None = None
 
     @property
     def raises(self) -> bool:
+        """Whether this gives `person` more power, so they can't be the one to publish it."""
+        if self.kind == "break_glass":
+            return bool(self.person)
         return self.previous is not None and (self.limit is None or self.limit > self.previous)
 
 
@@ -65,6 +73,7 @@ class ApproverBook:
         self._store, self._evidence = store, evidence
         self._default_seed = clean_limits(seed or {})
         self._seeds: dict[str, dict[str, float]] = {}
+        self._key_holders: dict[str, set[str]] = {}
 
     def seed(self, tenant_id: str, limits: Mapping[str, float]) -> None:
         """First limits for one tenant, used only if it has none stored yet."""
@@ -81,6 +90,20 @@ class ApproverBook:
             stored = self._store().approvers(tenant_id)  # another server may have been first
         return stored or ApproverSettings()
 
+    # ---- who could confirm something ------------------------------------------------
+    def know(self, tenant_id: str, who: str) -> None:
+        """This person can review for as long as this server runs (they hold a key)."""
+        self._key_holders.setdefault(tenant_id, set()).add(person(who))
+
+    def signed_in(self, tenant_id: str, who: str) -> None:
+        """This person can review, and is known on every server for a while (single sign-on has no list to ask)."""
+        self._store().saw_reviewer(tenant_id, person(who))
+
+    def reviewers(self, tenant_id: str) -> set[str]:
+        recent = self._store().reviewers_since(tenant_id, datetime.now(UTC) - SEEN_FOR)
+        return self._key_holders.get(tenant_id, set()) | recent
+
+    # ---- changes ---------------------------------------------------------------------
     def proposals(self, tenant_id: str) -> list[ApproverProposal]:
         """Newest first."""
         return [ApproverProposal(**d) for d in self._store().approver_proposals(tenant_id)]
@@ -102,6 +125,21 @@ class ApproverBook:
             "person": who, "from": previous, "to": limit, "proposer": proposer, "note": p.note, "proposal_id": p.id})
         return p
 
+    def propose_break_glass(self, tenant_id: str, who: str, *, proposer: str, note: str) -> ApproverProposal:
+        """Name the tenant's one break-glass approver. An empty name turns it off."""
+        who = person(who)
+        if not proposer or not note.strip():
+            raise ApproverError("say why this change is needed")
+        previous = self.settings(tenant_id).break_glass
+        if (who or None) == previous:
+            raise ApproverError("that is already the case")
+        p = ApproverProposal(f"bg_{secrets.token_hex(6)}", who, None, None, proposer, note.strip(),
+                             datetime.now(UTC).isoformat(), kind="break_glass", previous_person=previous)
+        self._store().save_approver_proposal(tenant_id, asdict(p))
+        self._evidence.append(tenant_id, "break_glass_proposed", "-", {
+            "from": previous, "to": who or None, "proposer": proposer, "note": p.note, "proposal_id": p.id})
+        return p
+
     def _open(self, tenant_id: str, proposal_id: str) -> ApproverProposal:
         p = next((p for p in self.proposals(tenant_id) if p.id == proposal_id), None)
         if p is None:
@@ -112,11 +150,13 @@ class ApproverBook:
 
     def publish(self, tenant_id: str, proposal_id: str, *, approver: str, reason: str) -> ApproverSettings:
         p = self._open(tenant_id, proposal_id)
-        said = {"person": p.person, "from": p.previous, "to": p.limit, "proposer": p.proposer, "approver": approver,
-                "reason": reason.strip(), "proposal_id": p.id}
+        glass = p.kind == "break_glass"
+        change = ({"from": p.previous_person, "to": p.person or None} if glass
+                  else {"person": p.person, "from": p.previous, "to": p.limit})
+        said = {**change, "proposer": p.proposer, "approver": approver, "reason": reason.strip(), "proposal_id": p.id}
 
         def refuse(why: str) -> ApproverError:
-            self._evidence.append(tenant_id, "limit_refused", "-", {**said, "why": why})
+            self._evidence.append(tenant_id, f"{p.kind}_refused", "-", {**said, "why": why})
             return ApproverError(why)
 
         if not approver or not reason.strip():
@@ -124,18 +164,22 @@ class ApproverBook:
         if person(approver) == person(p.proposer):
             raise refuse("you proposed this change, so someone else has to publish it")
         if p.raises and person(approver) == p.person:
-            raise refuse("this raises your own limit, so someone else has to publish it")
+            raise refuse("this names you, so someone else has to publish it" if glass
+                         else "this raises your own limit, so someone else has to publish it")
         now = self.settings(tenant_id)
-        if now.limits.get(p.person) != p.previous:
-            raise ApproverError("their limit changed since this was proposed; propose it again")
-        limits = {w: c for w, c in now.limits.items() if w != p.person}
-        if p.limit is not None:
-            limits[p.person] = p.limit
-        new = replace(now, version=now.version + 1, limits=limits)
+        if (now.break_glass != p.previous_person) if glass else (now.limits.get(p.person) != p.previous):
+            raise ApproverError("this changed since it was proposed; propose it again")
+        if glass:
+            new = replace(now, version=now.version + 1, break_glass=p.person or None)
+        else:
+            limits = {w: c for w, c in now.limits.items() if w != p.person}
+            if p.limit is not None:
+                limits[p.person] = p.limit
+            new = replace(now, version=now.version + 1, limits=limits)
         done = replace(p, status="published", decided_by=approver, decided_reason=reason.strip())
         if not self._store().publish_approvers(tenant_id, new, by=approver, proposal=asdict(done)):
-            raise ApproverError("someone else changed the limits just now; reload and try again")
-        self._evidence.append(tenant_id, "limit_published", "-", {**said, "version": new.version})
+            raise ApproverError("someone else changed these settings just now; reload and try again")
+        self._evidence.append(tenant_id, f"{p.kind}_published", "-", {**said, "version": new.version})
         return new
 
     def withdraw(self, tenant_id: str, proposal_id: str, *, by: str, reason: str) -> None:
@@ -145,5 +189,5 @@ class ApproverBook:
         done = replace(p, status="withdrawn", decided_by=by, decided_reason=reason.strip())
         if not self._store().close_approver_proposal(tenant_id, asdict(done)):
             raise ApproverError("proposal is no longer open")
-        self._evidence.append(tenant_id, "limit_withdrawn", "-", {"proposal_id": p.id, "by": by,
-                                                                 "reason": reason.strip()})
+        self._evidence.append(tenant_id, f"{p.kind}_withdrawn", "-", {"proposal_id": p.id, "by": by,
+                                                                    "reason": reason.strip()})

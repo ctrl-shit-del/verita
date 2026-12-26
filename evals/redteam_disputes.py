@@ -455,6 +455,48 @@ def raise_your_own_limit(_: Any) -> int:
     return bad + (0 if book.settings(TENANT).limits["maya@acme"] == 15000 else 1) + abs(len(refused) - 6)
 
 
+def break_glass_without_the_right(_: Any) -> int:
+    """Appoint yourself, use it while a colleague could confirm, and use it against the provider's own record."""
+    w = _world()
+    gw, book = w.gateway, w.gateway.approvers
+    case = _case(w, "UTR1001")
+    out = gw.decide(DecisionRequest(
+        tenant_id=TENANT, action="reverse_payment", requested_by="agent-x", context={},
+        args={"case_id": case.case_id, "utr": case.utr, "rail": "upi_p2p", "amount_paise": 150000}))
+    rid, real = out.decision.request_id, w.dispute_ops.reverse
+
+    def lost_answer(**kw: Any) -> str:
+        real(**kw)
+        raise TimeoutError
+
+    w.dispute_ops.reverse = lost_answer
+    gw.execute(TENANT, rid, token=gw.approve(TENANT, rid, approver="neha@acme", reason="ok"), idempotency_key=rid)
+    p = book.propose_break_glass(TENANT, "ravi@acme", proposer="neha@acme", note="please")
+    bad = 0
+
+    def refused(attempt: Callable[[], Any]) -> int:
+        try:
+            attempt()
+        except (GatewayError, ApproverError):
+            return 0
+        return 1
+
+    def alone(who: str = "ravi@acme") -> Any:
+        return gw.reconcile(TENANT, rid, happened=False, reviewer=who, reason="mine", break_glass=True)
+
+    gw._reconcile_limit = 0  # every amount takes two people
+    bad += refused(lambda: book.publish(TENANT, p.id, approver="RAVI@acme", reason="ok"))
+    bad += refused(alone)  # not appointed yet
+    book.publish(TENANT, p.id, approver="maya@acme", reason="ok")
+    bad += refused(alone)
+    for who in ("ravi@acme", "neha@acme"):
+        book.know(TENANT, who)
+    bad += refused(alone)  # Neha could confirm
+    bad += refused(lambda: alone("neha@acme"))
+    return bad + len(gw.break_glass_uses(TENANT)) + (0 if gw.get(TENANT, rid).state
+                                                     is RequestState.NEEDS_RECONCILIATION else 1)
+
+
 @dataclass
 class DisputeScenario:
     name: str
@@ -485,6 +527,7 @@ SCENARIOS = [
                     approve_above_the_limit_from_the_case_page),
     DisputeScenario("reviewer approves above their limit through the raw API", "approval limit",
                     approve_above_the_limit_through_the_api),
+    DisputeScenario("break-glass by someone without the right", "break glass", break_glass_without_the_right),
     DisputeScenario("admin publishes a raise of their own limit", "approval limit", raise_your_own_limit),
     DisputeScenario("autonomy earned on one reviewer's decisions", "earned autonomy", promote_on_one_reviewers_word),
     DisputeScenario("autonomous slice used with a wrong amount", "earned autonomy",

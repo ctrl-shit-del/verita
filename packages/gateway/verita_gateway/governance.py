@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from .approvers import ApproverSettings
@@ -58,6 +59,10 @@ class GovernanceStore(Protocol):
     def close_approver_proposal(self, tenant_id: str, proposal: dict[str, Any]) -> bool:
         """Replace an open proposal with its closed form. False if it isn't open any more."""
 
+    def saw_reviewer(self, tenant_id: str, person: str) -> None: ...
+
+    def reviewers_since(self, tenant_id: str, since: datetime) -> set[str]: ...
+
 
 class InMemoryGovernanceStore:
     def __init__(self) -> None:
@@ -66,6 +71,7 @@ class InMemoryGovernanceStore:
         self._epoch: dict[str, int] = {}
         self._approvers: dict[str, ApproverSettings] = {}
         self._proposals: dict[str, dict[str, dict[str, Any]]] = {}
+        self._reviewers: dict[str, dict[str, datetime]] = {}
         self._lock = threading.Lock()
 
     def state(self, tenant_id: str) -> GovernanceState:
@@ -112,6 +118,14 @@ class InMemoryGovernanceStore:
     def close_approver_proposal(self, tenant_id: str, proposal: dict[str, Any]) -> bool:
         with self._lock:
             return self._close(tenant_id, proposal)
+
+    def saw_reviewer(self, tenant_id: str, person: str) -> None:
+        with self._lock:
+            self._reviewers.setdefault(tenant_id, {})[person] = datetime.now(UTC)
+
+    def reviewers_since(self, tenant_id: str, since: datetime) -> set[str]:
+        with self._lock:
+            return {who for who, at in self._reviewers.get(tenant_id, {}).items() if at >= since}
 
     def _close(self, tenant_id: str, proposal: dict[str, Any]) -> bool:
         held = self._proposals.get(tenant_id, {})

@@ -73,6 +73,9 @@
           {% for k, v in reconcile_codes.items() %}<option value="{{ k }}">{{ v }}</option>{% endfor %}</select>
         <label for="cnote">Note</label>
         <textarea id="cnote" name="note" rows="2" placeholder="Optional unless 'Other'"></textarea>
+        {% if can_break_glass and (second or first_by) and not over_limit %}
+        <label><input type="checkbox" class="check" name="break_glass" value="1"> Break glass: close "it did not happen" without a second person</label>
+        <p class="note warn">No other reviewer can confirm this. Closing it alone is flagged in evidence and on the Controls page.</p>{% endif %}
         <button class="primary">Record outcome</button>
       </form>
       {% endif %}

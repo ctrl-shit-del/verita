@@ -121,6 +121,13 @@ CREATE TABLE IF NOT EXISTS approver_proposals (
     created_at  timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, id)
 );
+-- People who signed in and could review; break-glass is refused while another of them could confirm.
+CREATE TABLE IF NOT EXISTS reviewers_seen (
+    tenant_id  text NOT NULL,
+    person     text NOT NULL,
+    seen_at    timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, person)
+);
 CREATE TABLE IF NOT EXISTS policy_proposals (
     tenant_id   text NOT NULL,
     id          text NOT NULL,
@@ -134,7 +141,7 @@ DO $$
 DECLARE t text;
 BEGIN
     FOREACH t IN ARRAY ARRAY['kill_switch', 'governance_epoch', 'published_policies', 'policy_proposals',
-                             'approver_settings', 'approver_proposals'] LOOP
+                             'approver_settings', 'approver_proposals', 'reviewers_seen'] LOOP
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON %I', t);
         EXECUTE format(
@@ -144,6 +151,6 @@ BEGIN
 END $$;
 
 GRANT SELECT, INSERT, DELETE ON kill_switch TO verita_app;
-GRANT SELECT, INSERT, UPDATE ON governance_epoch, policy_proposals, approver_proposals TO verita_app;
+GRANT SELECT, INSERT, UPDATE ON governance_epoch, policy_proposals, approver_proposals, reviewers_seen TO verita_app;
 GRANT SELECT, INSERT ON published_policies, approver_settings TO verita_app;  -- history is append-only
 GRANT USAGE ON SEQUENCE published_policies_seq_seq TO verita_app;

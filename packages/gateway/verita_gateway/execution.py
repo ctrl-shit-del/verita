@@ -480,6 +480,25 @@ class Gateway:
         return compiled is None or compiled.needs_amount \
             or compiled.action.risk_class not in {RiskClass.READ, RiskClass.REVERSIBLE}
 
+    def break_glass_problem(self, tenant_id: str, request_id: str, reviewer: str) -> str | None:
+        """Why this person can't say "it did not happen" alone, or None. Only the tenant's break-glass approver can,
+        and only while no other known reviewer could confirm it."""
+        try:
+            named = self.approvers.settings(tenant_id).break_glass
+            known = self.approvers.reviewers(tenant_id)
+        except Exception:
+            return "The break-glass settings can't be read right now. Try again shortly."
+        me = _person(reviewer)
+        if not named or named != me:
+            return "You aren't this company's break-glass approver."
+        if me not in known:  # then nobody told us who the reviewers are, and there may well be a second one
+            return "The list of reviewers isn't known here, so a second person has to confirm."
+        requester = _person(self._store.get(tenant_id, request_id).request.requested_by or "")
+        others = sorted(p for p in known - {me, requester} if self.approval_problem(tenant_id, request_id, p) is None)
+        if others:
+            return f"{others[0]} can confirm this, so break-glass isn't allowed."
+        return None
+
     def _amount(self, rec: RequestRecord) -> tuple[float | None, CompiledPolicy | None]:
         try:
             compiled = self._compiled(rec.request.tenant_id, rec.request.action)
@@ -663,13 +682,14 @@ class Gateway:
         return found
 
     def reconcile(self, tenant_id: str, request_id: str, *, happened: bool, reviewer: str, reason: str,
-                  reference: str | None = None) -> RequestRecord:
+                  reference: str | None = None, break_glass: bool = False) -> RequestRecord:
         """A person records what really happened to a request whose outcome was unknown.
 
         The provider is asked again here, whatever the reviewer saw, and a contradiction is refused. "It did not
         happen" frees the target for a new request, so the reviewer's approval limit has to cover the amount. It also
         takes a second person above the reconcile limit, or when the provider should have been able to answer and
-        couldn't. Until then the request stays as it is.
+        couldn't. Until then the request stays as it is. `break_glass` closes it without that second person, if
+        `break_glass_problem` allows it; everything else still applies.
         """
         reason, reference = reason.strip(), (reference or "").strip()
         rec = self._store.get(tenant_id, request_id)
@@ -685,6 +705,8 @@ class Gateway:
 
         if rec.request.requested_by and _person(rec.request.requested_by) == _person(reviewer):
             raise refuse("you made this request, so someone else has to close it")
+        if break_glass and happened:
+            raise GatewayError("break-glass is only for recording that it did not happen")
         if not happened and (over := self.approval_problem(tenant_id, request_id, reviewer)):
             raise refuse(over, ApprovalRefused)
         if happened and not reference:
@@ -697,14 +719,24 @@ class Gateway:
                 raise refuse("the provider has a different reference for it")
         no_answer = check is not None and check.found is None
         if not happened and (no_answer or self.needs_second_reviewer(tenant_id, request_id)):
-            if rec.reconcile_first_by and _person(rec.reconcile_first_by) == _person(reviewer):
+            mine = rec.reconcile_first_by is not None and _person(rec.reconcile_first_by) == _person(reviewer)
+            alone = break_glass and (mine or rec.reconcile_first_by is None)
+            if alone and (problem := self.break_glass_problem(tenant_id, request_id, reviewer)):
+                raise refuse(problem, ApprovalRefused)
+            if mine and not alone:
                 raise GatewayError("you already recorded this; a second person has to confirm it")
-            if rec.reconcile_first_by is None:
+            if rec.reconcile_first_by is None and not alone:
                 self._evidence.append(tenant_id, "reconcile_proposed", request_id, said)
                 return self._store.transition(tenant_id, request_id, {RequestState.NEEDS_RECONCILIATION},
                                               RequestState.NEEDS_RECONCILIATION, reconcile_first_by=reviewer,
                                               reconcile_first_reason=reason)
-            said["first_reviewer"] = rec.reconcile_first_by
+            if alone:
+                said["break_glass"] = True
+                self._evidence.append(tenant_id, "break_glass_used", request_id, {
+                    "action": rec.decision.action, "reviewer": reviewer, "reason": reason,
+                    "amount": self._amount(rec)[0], "provider_answered": check is not None and not no_answer})
+            else:
+                said["first_reviewer"] = rec.reconcile_first_by
         result = (ExecutionResult(ok=True, reference=reference, detail={"reconciled_by": reviewer}) if happened
                   else ExecutionResult(ok=False, error="did not happen", detail={"reconciled_by": reviewer}))
         state = RequestState.EXECUTED if happened else RequestState.FAILED
@@ -766,6 +798,12 @@ class Gateway:
         payloads = self._evidence.payloads(tenant_id)
         return [payloads[r.seq] for r in self._evidence.records(tenant_id)
                 if r.kind == "policy_published" and r.seq in payloads and payloads[r.seq].get("action") == action]
+
+    def break_glass_uses(self, tenant_id: str) -> list[dict[str, Any]]:
+        """Every time someone closed a request alone, newest first (from evidence)."""
+        payloads = self._evidence.payloads(tenant_id)
+        return [{"request_id": r.request_id, "ts": r.ts, **payloads.get(r.seq, {})}
+                for r in reversed(self._evidence.records(tenant_id)) if r.kind == "break_glass_used"]
 
     def publish_policy(self, tenant_id: str, candidate: CompiledPolicy, *, proposer: str, approver: str,
                        reason: str, replay_summary: str) -> None:

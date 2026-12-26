@@ -312,3 +312,18 @@ def test_limits_are_isolated_per_tenant_and_history_is_append_only() -> None:
             assert conn.execute(f"SELECT 1 FROM {table} WHERE tenant_id = %s", (t,)).fetchone() is None
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             conn.execute("UPDATE approver_settings SET doc = '{}'")
+
+
+def test_break_glass_and_sign_ins_are_shared_between_servers_and_isolated() -> None:
+    t, other = tenant(), tenant()
+    a, b = limit_gateway(t, {"junior": 50}), limit_gateway(t, {"junior": 50})
+    p = a.approvers.propose_break_glass(t, "maya", proposer="ravi", note="x")
+    b.approvers.publish(t, p.id, approver="neha", reason="ok")
+    now = a.approvers.settings(t)
+    assert now.break_glass == "maya" and now.limits == {"junior": 50}
+    a.approvers.signed_in(t, "Neha")
+    a.approvers.signed_in(t, "neha")
+    assert b.approvers.reviewers(t) == {"neha"} and b.approvers.reviewers(other) == set()
+    with psycopg.connect(APP) as conn:
+        conn.execute("SELECT set_config('verita.tenant_id', %s, true)", (other,))
+        assert conn.execute("SELECT 1 FROM reviewers_seen WHERE tenant_id = %s", (t,)).fetchone() is None

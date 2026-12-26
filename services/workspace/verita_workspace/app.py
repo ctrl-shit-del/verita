@@ -138,6 +138,10 @@ class _Redirect(Exception):  # control flow, not an error
 
 
 def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
+    if settings.allow_key_login:  # otherwise a key can't open this workspace, so its holder can't confirm anything
+        for k in settings.api_keys.values():
+            if {"reviewer", "admin"} & k.scopes:
+                settings.gateway.approvers.know(k.tenant_id, k.principal)
     app = FastAPI(title="Verita workspace", docs_url=None, redoc_url=None, openapi_url=None)
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
     env = Environment(loader=FileSystemLoader(HERE / "templates"), autoescape=select_autoescape(["html"]))
@@ -251,6 +255,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
         resp = HTMLResponse(f'<!doctype html><meta http-equiv="refresh" content="0;url={target}">'
                             f'<a href="{target}">Continue</a>', headers=SECURITY_HEADERS)
         resp.delete_cookie(OIDC_COOKIE, path=(base(request) or "") + "/sso")
+        gw.approvers.signed_in(settings.oidc.config.tenant_id, ident.principal)
         return start_session(request, resp, settings.oidc.config.tenant_id, ident.principal, ident.scopes, "sso")
 
     @app.post("/logout")
@@ -312,6 +317,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
                       reject_codes=REJECT_CODES, reconcile_codes=RECONCILE_CODES,
                       second=gw.needs_second_reviewer(user.tenant_id, request_id),
                       first_by=rec.reconcile_first_by,
+                      can_break_glass=gw.break_glass_problem(user.tenant_id, request_id, user.principal) is None,
                       over_limit=over_limit(user, request_id), **ctx)
 
     @app.post("/requests/{request_id}/check", response_class=HTMLResponse)
@@ -326,7 +332,8 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
     @app.post("/requests/{request_id}/reconcile")
     def reconcile(request: Request, request_id: str, session: Session = None, csrf: Annotated[str, Form()] = "",
                   outcome: Annotated[str, Form()] = "", reference: Annotated[str, Form()] = "",
-                  code: Annotated[str, Form()] = "", note: Annotated[str, Form()] = "") -> Response:
+                  code: Annotated[str, Form()] = "", note: Annotated[str, Form()] = "",
+                  break_glass: Annotated[str, Form()] = "") -> Response:
         user = current(session)
         check_csrf(user, csrf)
         rec, _ = brief_for(user, request_id)
@@ -335,7 +342,8 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
                 raise ValueError("Say whether it happened.")
             happened = outcome == "happened"
             closed = gw.reconcile(user.tenant_id, request_id, happened=happened, reviewer=user.principal,
-                                  reason=reason_from(RECONCILE_CODES, code, note), reference=reference)
+                                  reason=reason_from(RECONCILE_CODES, code, note), reference=reference,
+                                  break_glass=break_glass == "1")
         except (ValueError, GatewayError) as exc:
             return reconcile_page(request, user, request_id, 400, error=str(exc))
         if closed.state is RequestState.NEEDS_RECONCILIATION:
@@ -728,7 +736,8 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
                       actions=sorted(p.action.name for p in gw.policies(user.tenant_id)),
                       approvers=gw.approvers.settings(user.tenant_id), me=person(user.principal),
                       open_changes=[p for p in proposals if p.status == "open"],
-                      closed_changes=[p for p in proposals if p.status != "open"][:10], **ctx)
+                      closed_changes=[p for p in proposals if p.status != "open"][:10],
+                      glass_uses=gw.break_glass_uses(user.tenant_id), **ctx)
 
     @app.get("/controls", response_class=HTMLResponse)
     def controls(request: Request, session: Session = None) -> HTMLResponse:
@@ -745,6 +754,20 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
                 raise ValueError("Enter a limit in rupees, or tick 'No limit'.")
             cap = None if unlimited == "1" else float(limit.replace(",", ""))
             gw.approvers.propose_limit(user.tenant_id, who, cap, proposer=user.principal, note=note)
+        except ValueError as exc:
+            return controls_page(request, user, 400, error=str(exc))
+        raise _Redirect("/controls?done=limit_proposed")
+
+    @app.post("/controls/break-glass")
+    def propose_break_glass(request: Request, session: Session = None, csrf: Annotated[str, Form()] = "",
+                            who: Annotated[str, Form()] = "", off: Annotated[str, Form()] = "",
+                            note: Annotated[str, Form()] = "") -> Response:
+        user = current(session, admin=True)
+        check_csrf(user, csrf)
+        try:
+            if bool(who.strip()) == (off == "1"):
+                raise ValueError("Name a person, or tick 'Turn off'.")
+            gw.approvers.propose_break_glass(user.tenant_id, who, proposer=user.principal, note=note)
         except ValueError as exc:
             return controls_page(request, user, 400, error=str(exc))
         raise _Redirect("/controls?done=limit_proposed")

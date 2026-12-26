@@ -51,6 +51,11 @@ EVENT_LABEL = {
     "kill_switch_off": "Kill switch off",
     "policy_proposed": "Policy change proposed",
     "policy_published": "Policy published",
+    "break_glass_used": "Break-glass: closed without a second person",
+    "break_glass_proposed": "Break-glass change proposed",
+    "break_glass_published": "Break-glass approver changed",
+    "break_glass_refused": "Break-glass change refused",
+    "break_glass_withdrawn": "Break-glass change withdrawn",
     "limits_seeded": "First approval limits set from configuration",
     "limit_proposed": "Approval limit change proposed",
     "limit_published": "Approval limit changed",
@@ -172,6 +177,8 @@ def _event_detail(kind: str, payload: dict[str, Any] | None) -> str:
         said = "it happened" if payload.get("happened") else "it did not happen"
         return ": ".join(str(x) for x in (payload.get("reviewer"), said, payload.get("why") or payload.get("reason"))
                          if x)
+    if kind == "break_glass_used":
+        return f"{payload.get('reviewer')}: {payload.get('reason')}"
     if kind == "provider_checked":
         answer = {True: "it happened", False: "no record of it"}.get(payload["found"], "no answer")
         return " ".join(str(x) for x in (answer, payload.get("reference") or "", payload.get("detail") or "") if x)

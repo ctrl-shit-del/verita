@@ -438,3 +438,32 @@ def test_two_admins_change_a_limit_from_the_controls_page(st: Stack) -> None:
     done = neha.post(url, data={"csrf": csrf(neha.get(f"{WS}/controls").text), "reason": "agreed"})
     assert "It applies from now on" in done.text and "25,000" in done.text
     assert "Approve and run" in maya.get(f"{WS}/requests/{rid}").text
+
+
+def limit_all_but_ravi(st: Stack) -> None:
+    book = st.world.gateway.approvers
+    p = book.propose_limit(TENANT, "neha@acme", 10000, proposer="ravi@acme", note="new joiner")
+    book.publish(TENANT, p.id, approver="maya@acme", reason="ok")
+
+
+def test_break_glass_is_set_up_used_and_listed(st: Stack) -> None:
+    ravi, neha = login(st, "adm-ravi-dev"), login(st, "adm-neha-dev")
+    rid = lost_refund(st, False)
+    said = {"outcome": "did_not_happen", "code": "provider_dashboard", "break_glass": "1"}
+    page = ravi.get(f"{WS}/controls").text
+    assert "Never used" in page
+    form = {"csrf": csrf(page), "note": "one senior reviewer"}
+    assert ravi.post(f"{WS}/controls/break-glass", data=form).status_code == 400  # nobody named, nor turned off
+    page = ravi.post(f"{WS}/controls/break-glass", data={**form, "who": "ravi@acme"}).text
+    pid = re.search(r"/controls/changes/(bg_[0-9a-f]+)/withdraw", page).group(1)  # type: ignore[union-attr]
+    done = neha.post(f"{WS}/controls/changes/{pid}/publish",
+                     data={"csrf": csrf(neha.get(f"{WS}/controls").text), "reason": "agreed"})
+    assert "off → ravi@acme" in done.text
+    assert 'name="break_glass"' not in ravi.get(f"{WS}/requests/{rid}").text  # Neha can still confirm
+    assert "neha@acme can confirm this" in act(ravi, rid, "reconcile", **said)
+    limit_all_but_ravi(st)
+    assert 'name="break_glass"' in ravi.get(f"{WS}/requests/{rid}").text
+    assert "Break-glass: closed without a second person" in act(ravi, rid, "reconcile", **said)
+    assert st.world.gateway.get(TENANT, rid).state is RequestState.FAILED
+    page = neha.get(f"{WS}/controls").text
+    assert "Used 1 time." in page and rid in page

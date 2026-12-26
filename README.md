@@ -110,6 +110,9 @@ It opens or joins a case for a payment in their own ledger and replies from a te
   policy that handles money won't load unless it says which argument is the amount.
 - Changing a limit takes two admins, is recorded in evidence and applies on every server at once. Nobody can publish a
   change that raises their own limit. If the limits can't be read, nobody can approve.
+- A small team can name one break-glass person who may record "it didn't happen" alone, only while no other known
+  reviewer (a workspace key holder, or anyone who signed in within 30 days) could confirm it. Off by default, appointed
+  by two other people, and every use is flagged in evidence and on the Controls page.
 - The person who requests an action can never approve it; policy changes need two people.
 - Compensation is computed from the regulation table; any other amount escalates.
 - Tenants are isolated with Postgres row-level security.
@@ -179,7 +182,8 @@ action:
 
 ### Upgrading an existing deployment
 
-- Re-run the ledger migration: it adds a column and a unique index to requests, and tables for approval limits.
+- Re-run the ledger migration: it adds a column and a unique index to requests, and tables for approval limits
+  and sign-ins.
 - Add `amount_arg` to your own policy files that move money, or the server won't start.
 - Republish refund, reversal and compensation policies that were published from the workspace before
   this release. Until then the one-open-request rule doesn't cover them and reviewers with a limit
@@ -240,7 +244,6 @@ Production entry points: `uvicorn verita_api.main:app` (decision API) and
 - Real file formats from payments-ops partners, Razorpay test-mode settlement reports, and a UDIR
   adapter written to the published spec
 - Tell customers in their own channel when their dispute is resolved
-- A break-glass approver for teams with only one reviewer above the limit
 - Suggest "it didn't happen" once a provider's settlement window has passed
 - Provider status checks for helpdesk writes, partner disputes and MCP tools
 - Wire the standalone workspace server to disputes and chat, so follow-ups after a reconciliation run

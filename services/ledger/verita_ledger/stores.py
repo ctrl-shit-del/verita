@@ -10,6 +10,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -271,6 +272,17 @@ class PostgresGovernanceStore(_Base):
                                "WHERE tenant_id = %s AND id = %s AND status = 'open'",
                                (proposal["status"], Jsonb(proposal), tenant_id, proposal["id"]))
             return cur.rowcount == 1
+
+    def saw_reviewer(self, tenant_id: str, person: str) -> None:
+        with self._tx(tenant_id) as conn:
+            conn.execute("INSERT INTO reviewers_seen (tenant_id, person) VALUES (%s, %s) "
+                         "ON CONFLICT (tenant_id, person) DO UPDATE SET seen_at = now()", (tenant_id, person))
+
+    def reviewers_since(self, tenant_id: str, since: datetime) -> set[str]:
+        with self._tx(tenant_id) as conn:
+            rows = conn.execute("SELECT person FROM reviewers_seen WHERE tenant_id = %s AND seen_at >= %s",
+                                (tenant_id, since)).fetchall()
+        return {str(r[0]) for r in rows}
 
 
 class PostgresDocStore(_Base):
