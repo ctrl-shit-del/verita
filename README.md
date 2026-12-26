@@ -102,6 +102,7 @@ It opens or joins a case for a payment in their own ledger and replies from a te
   blocks a reversal that a person already approved.
 - One open request per target: while a refund, reversal or compensation for the same payment or case is open or
   its outcome is unknown, asking again on any channel gets the first request's status, not a second payment.
+  Refunds are tested for every pair of WhatsApp, widget and email, and through the API.
 - An unclear outcome (timeout, reset, 5xx) is never retried or called a failure. It waits for a person, whose
   answer is refused if the provider's own record contradicts it. "It didn't happen" above the approval limit
   takes two people, and nobody closes a request they made. If the provider still has no record of it after its
