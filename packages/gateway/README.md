@@ -4,6 +4,13 @@ Governed actions for AI agents. The model proposes; policy decides; every write 
 authorised by a single-use signed token, executed once, and recorded in a tamper-evident
 evidence chain.
 
+```bash
+pip install verita-gateway            # core
+pip install "verita-gateway[mcp]"     # with the MCP proxy
+```
+
+Part of [Verita](https://github.com/ctrl-shit-del/verita); usable on its own in any agent stack.
+
 - **Policies as data.** Ordered clause tables in YAML with CEL conditions. Static checks
   reject duplicate, unreachable or invalid clauses. A clause that cannot be evaluated
   fails closed (escalates), never open.
