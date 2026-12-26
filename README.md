@@ -1,88 +1,154 @@
 # Verita
 
-Dispute operations for failed digital payments, built for the RBI Digital Payments – Customer
-Protection Directions, 2026: it reconciles what really happened across ledger, gateway, switch and
-settlement files, runs the turnaround clock, recommends the action with the rule that allows it,
-and moves money only through a policy gateway, shadow mode first, autonomy earned per slice.
-Chat, WhatsApp, email and dispute portals are intake channels.
+[![ci](https://github.com/ctrl-shit-del/verita/actions/workflows/ci.yml/badge.svg)](https://github.com/ctrl-shit-del/verita/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
+**Dispute operations for failed digital payments.** When a customer is debited but the money never
+arrives, Verita works out what really happened, starts the regulatory clock, recommends the action
+with the rule that allows it, and moves money only through a policy gateway: a person confirms
+every action until the data shows a kind of case can safely run on its own.
+
+![Cases sorted by deadline](docs/workspace/15_cases.png)
+
+## Why
+
+India's RBI (Digital Payments – Customer Protection) Directions, 2026 (RBI/DPSS/2026-27/484) set
+turnaround times for failed transactions, for example T+1 to reverse a UPI or IMPS transfer that
+never reached the beneficiary and T+5 for a UPI merchant payment, with ₹100 per day of compensation
+paid automatically after that. Most teams still resolve these cases across spreadsheets, partner
+portals and several systems that disagree with each other.
+
+The hard parts are not chat. They are **reconciliation** (four systems, four answers), **deadlines**,
+**proof** (why was this action allowed?) and **trust** (when can software act without a person?).
+Verita is built around those.
+
+## Quickstart
+
+```bash
+git clone https://github.com/ctrl-shit-del/verita && cd verita
+python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements-dev.txt
+make demo-disputes        # open http://localhost:8080/workspace
+```
+
+Sign in with `adm-ravi-dev` (admin), `adm-neha-dev` (a second admin) or `rev-maya-dev` (reviewer).
+The demo seeds a dozen cases covering every outcome, a payment reported on three channels, and 90
+earlier decisions, so the Autonomy page has one slice ready to promote and one blocked by an error.
+No API keys, no database: everything runs on local mocks.
+
+## How it works
+
+```
+ complaints (app, WhatsApp, email, dispute portal)
+        │  merged into one case per UTR / RRN
+        ▼
+ reconciliation ── ledger · gateway · switch · settlement files ──► outcome + rule RC-x + file:line
+        ▼
+ deadline ──────── regulation stored as data (policies/regulatory) ──► due date, compensation owed
+        ▼
+ recommendation ── deterministic rules RA-x (no model decides money) ──► reverse · reject · chase · escalate
+        ▼
+ policy gateway ── tiers: 0 auto · 1 verify · 2 person approves · 3 escalate
+        │          single-use signed token · idempotent execution · re-reconcile right before money moves
+        ▼
+ evidence chain ── tamper-evident; per-case evidence pack (PDF + JSON)
+```
+
+**Shadow mode and earned autonomy.** Every decision a person makes is compared with the
+recommendation, per slice (action, payment rail, failure type, amount band), and errors are split by
+direction: *would have paid wrongly* versus *would have rejected wrongly*. A slice becomes eligible
+only with enough decisions, at least 99% agreement, zero costly errors and two or more reviewers.
+Promotion is a policy change that is replayed over past decisions and published by a second admin;
+withdrawal works the same way, and a kill switch stops everything at once.
+
+| Case | Autonomy |
+| --- | --- |
+| ![Case](docs/workspace/16_case.png) | ![Autonomy](docs/workspace/17_autonomy.png) |
+
+## Safety properties
+
+- A policy clause that errors fails closed (escalates). Unknown governance state means stopped.
+- A model never decides whether money moves; reconciliation and recommendation are rule-based.
+- Money moves only with a single-use Ed25519 token bound to tenant, request, action and arguments.
+- Just before execution the case is reconciled again: a late settlement line showing the credit
+  blocks a reversal that a person already approved.
+- The person who requests an action can never approve it; policy changes need two people.
+- Compensation is computed from the regulation table; any other amount escalates.
+- Tenants are isolated with Postgres row-level security.
+
+These are tested in `make check`, including red-team suites that try forged facts, inflated
+amounts, double payment across channels, self-approval and promoting autonomy on one reviewer's word.
+
+## What is real and what is mocked
+
+| Real | Mocked (for now) |
+| --- | --- |
+| Policy engine, tokens, execution, evidence chain, Postgres stores | Settlement / switch / gateway file formats (realistic, not official layouts) |
+| Reconciliation, deadline and recommendation logic | NPCI UDIR and bank dispute portals |
+| Workspace, shadow metrics, earned autonomy, evidence packs | Back-office posting of reversals and compensation |
+| RBI turnaround table (check the published Directions before relying on it) | WhatsApp, SMS, email providers, Razorpay, Freshdesk, identity provider |
+
+If you work in payments operations and can share what your settlement or MIS files look like
+(anonymised), please open an issue: real formats are the most useful contribution right now.
+
+## Repository
 
 | Path | What |
 | --- | --- |
-| `packages/gateway` | `verita-gateway` (Apache-2.0): policy engine, tiers, tokens, execution, evidence, MCP proxy |
-| `services/ledger` | Postgres stores: per-tenant evidence chain with head locking, requests, idempotency, nonces, row-level security |
+| `services/disputes` | Cases, reconciliation engine, regulation-as-data clocks, governed dispute actions, evidence packs, earned autonomy |
+| `packages/gateway` | [`verita-gateway`](packages/gateway): policy engine, tiers, tokens, execution, evidence, MCP proxy; usable on its own |
+| `services/workspace` | Server-rendered team workspace: cases, autonomy, approvals queue, policy sandbox with replay, two-person publish, kill switch, copilot, SSO |
+| `services/ledger` | Postgres stores with row-level security: evidence chain, requests, governance state |
 | `services/api` | FastAPI decision API with scoped keys (agent, verifier, reviewer, admin) |
-| `services/connectors` | Helpdesk layer: built-in ticket store, Freshdesk API v2 adapter, mock Freshdesk server, webhooks |
-| `services/agent` | Agent runtime: bounded tool loop, scoped toolbox, priority engine, hybrid retrieval with claim check, Anthropic provider |
-| `services/disputes` | Cases by UTR, reconciliation engine, regulation-as-data clocks, governed dispute actions, evidence packs, earned autonomy |
-| `services/channels` | WhatsApp, website widget, email (signed inbound, sender auth, threading), SMS one-time codes, conversation service, Postgres-backed sessions |
-| `services/workspace` | Team workspace: copilot (record search, grounded replies), queue, case briefs, approvals, policy sandbox with replay, two-person publish, kill switch, SSO |
-| `services/connectors/.../payments` | Razorpay refunds (idempotent), mock Razorpay, signed refund webhooks |
-| `evals/` | Golden decision tables and three red-team suites: agent, channels, workspace/grounding/copilot/email/SSO (`make evals`) |
-| `policies/` | Policy packs: `cards/` (ported from the hackathon), `fintech/` (flagship refund flow) |
-| `examples/flagship_demo.py` | Governed refunds over a real MCP server, end to end |
-| `examples/agent_demo.py` | A customer conversation: answer, refund, verification, ticket (`HELPDESK=freshdesk` for mock Freshdesk) |
-| `examples/sandbox` | Synthetic fintech world used by tests, evals and demos |
-| `legacy/` | Hackathon prototype, reference only |
+| `services/channels` | Intake: WhatsApp, website widget, email, SMS one-time codes, conversation service |
+| `services/agent` | Customer-facing assistant: bounded tool loop, retrieval with a sentence-level claim check |
+| `services/connectors` | Helpdesk (built-in, Freshdesk) and payment (Razorpay) adapters with local mocks |
+| `policies/` | `disputes/`, `regulatory/` (RBI table), `fintech/`, `core/`, `cards/` |
+| `evals/` | Golden decision tables and four red-team suites |
+| `examples/` | Demos and the synthetic sandbox used by tests |
+| `legacy/` | The original hackathon prototype, kept for reference |
 
-## Run it
+## Other demos and commands
 
 ```bash
-pip install -r requirements-dev.txt
-make demo          # governed refunds over MCP, no setup needed
-make agent-demo    # customer conversation end to end, no API keys
-make channel-demo  # WhatsApp + SMS codes + Razorpay webhooks, all on local mocks
-make serve-channels  # widget at /demo, workspace at /workspace, email webhook at /webhooks/email (port 8080)
-                     # dev keys: rev-maya-dev (reviewer, limit 15,000), adm-ravi-dev / adm-neha-dev (admins)
-make check         # ruff, mypy, business-word guard, tests, evals
+make check            # ruff, mypy, tests, evals (what CI runs)
+make demo             # governed refunds over a real MCP server
+make agent-demo       # a customer conversation end to end
+make serve-channels   # widget at /demo, workspace at /workspace (port 8080)
 
-make up            # Postgres 16 + pgvector and Redis in Docker
-VERITA_TEST_ADMIN_DSN=postgresql://verita:verita@localhost:5432/verita \
-VERITA_TEST_APP_DSN=postgresql://verita_app:verita_app@localhost:5432/verita make test
-
-VERITA_CONFIG=infra/dev-config.json make serve   # API on :8000, in-memory stores
-VERITA_WORKSPACE_SECRET=... uvicorn verita_workspace.main:app   # API + workspace at /workspace
+make up               # Postgres 16 + pgvector and Redis in Docker, for the Postgres tests
+export VERITA_TEST_ADMIN_DSN=postgresql://verita:verita@localhost:5432/verita
+export VERITA_TEST_APP_DSN=postgresql://verita_app:verita_app@localhost:5432/verita
+make test
 ```
 
-## API
+Production entry points: `uvicorn verita_api.main:app` (decision API) and
+`uvicorn verita_workspace.main:app` (API plus workspace; set `VERITA_WORKSPACE_SECRET`, optional
+`VERITA_DSN` and `VERITA_OIDC_*` for SSO).
+
+## Decision API
 
 | Endpoint | Scope | Does |
 | --- | --- | --- |
-| `POST /v1/decisions` | agent | Decide an action; returns tier, clause, rationale, customer message, and a token at tier 0 |
+| `POST /v1/decisions` | agent | Decide an action; returns tier, clause, rationale and, at tier 0, a token |
 | `POST /v1/requests/{id}/step-up` | verifier | Customer verified; returns a token |
-| `POST /v1/requests/{id}/approve` / `reject` | reviewer | Named human decision with a reason; approve returns a token |
+| `POST /v1/requests/{id}/approve` / `reject` | reviewer | Named human decision with a reason |
 | `POST /v1/executions` + `Idempotency-Key` | agent | Managed mode: Verita calls the connector |
-| `POST /v1/executions/{id}/result` + `Idempotency-Key` | agent | Advisory mode: caller executed and reports the outcome |
-| `GET /v1/requests/{id}` | agent | Request state, decision, approver, result |
-| `POST /v1/kill-switch` | admin | Stop an action (or all) for the tenant |
+| `POST /v1/executions/{id}/result` + `Idempotency-Key` | agent | Advisory mode: the caller executed and reports back |
+| `GET /v1/requests/{id}` | agent | State, decision, approver, result |
+| `POST /v1/kill-switch` | admin | Stop an action, or all actions, for the tenant |
 | `GET /v1/evidence/verify` | admin | Verify the tenant's evidence chain |
 
-## Workspace
+## Roadmap
 
-| Page | Who | Does |
-| --- | --- | --- |
-| Cases | reviewer | Failed-payment cases sorted by deadline: what each source says, the clock and compensation, the recommendation with its citations; agree or override (every decision is a shadow sample); evidence pack PDF |
-| Autonomy | reviewer / admin | Agreement per slice, errors by direction; admins propose autonomy for eligible slices (replay + second admin publishes) or withdraw it |
-| Copilot | reviewer | Search customers, payments, tickets, requests and articles; customer view; draft a grounded reply and send it through the gateway (unsupported claims or internal guidance need a second person) |
-| Queue | reviewer | Requests waiting for approval (oldest first), escalations, recent activity |
-| Request | reviewer | Case brief: matched clause, facts the decision used, the customer's other requests, evidence trail; approve or reject with a reason code |
-| Policies | reviewer | Active clause tables and proposed changes |
-| Sandbox | admin | Edit a candidate policy, replay it over past decisions (flips, newly automatic money, segments), propose |
-| Proposal | admin | A second admin publishes; the proposer cannot |
-| Controls | admin | Kill switch per action or for everything |
-| Evidence | reviewer | Chain verification and the latest records |
+- Real file formats from payments-ops partners; a UDIR adapter written to the published spec
+- Re-check a sample of automatic cases and suggest withdrawing autonomy when errors appear
+- Free model providers (Gemini, Groq) and a live evaluation run
+- Deployable images and a hosted demo
 
-Screens: `docs/workspace/` (queue, case brief, sandbox replay, two-person publish, approval result, copilot search, draft, held reply).
+## Contributing
 
-Sign-in: workspace keys, or OIDC SSO (`VERITA_OIDC_*`, see `verita_workspace/main.py`); `VERITA_KEY_LOGIN=0` makes it SSO-only.
+See [CONTRIBUTING.md](CONTRIBUTING.md). Security issues: see [SECURITY.md](SECURITY.md).
 
-## Status
+## License
 
-- Phase 0: gateway core, Postgres ledger, MCP proxy, decision API, agent runtime, helpdesk layer, evals in CI.
-- Phase 1a: WhatsApp channel, website widget, SMS step-up, Razorpay refunds with webhooks.
-- Phase 1b: Postgres-backed conversations, hybrid retrieval with sentence-level claim check, policy replay,
-  workspace (approvals that reach the customer, sandbox, two-person publish, kill switch).
-- Phase 1c: governance state in Postgres (shared across nodes), copilot with grounded replies through the gateway,
-  email channel, OIDC SSO, requester-can't-approve rule.
-- Phase 2a: pivot to dispute operations: reconciliation, RBI clocks, governed reversals and compensation,
-  shadow mode and earned autonomy, evidence packs, dispute red-team.
-- Next: real settlement-file formats from a design partner, UDIR adapter, mail-provider adapters, real embedding/SMS providers, live LLM eval, deployment (Terraform, AWS). See CLAUDE.md.
+[Apache-2.0](LICENSE).
