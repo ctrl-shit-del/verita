@@ -10,7 +10,7 @@ every action until the data shows a kind of case can safely run on its own.
 
 ![Cases sorted by deadline](docs/workspace/15_cases.png)
 
-## Why
+## The problem
 
 India's RBI (Digital Payments – Customer Protection) Directions, 2026 (RBI/DPSS/2026-27/484) set
 turnaround times for failed transactions, for example T+1 to reverse a UPI or IMPS transfer that
@@ -22,7 +22,7 @@ The hard parts are not chat. They are **reconciliation** (four systems, four ans
 **proof** (why was this action allowed?) and **trust** (when can software act without a person?).
 Verita is built around those.
 
-## Quickstart
+## Try it
 
 ```bash
 git clone https://github.com/ctrl-shit-del/verita && cd verita
@@ -38,21 +38,6 @@ It then prints six scenes in the terminal, with what the customer is told in eac
 layout with a row nobody could read, payments pulled from Razorpay (test fixtures), a rejection, a late
 reversal with compensation, a complaint from the UDIR mock, and a refund that fails days later.
 No API keys, no database: everything runs on local mocks.
-
-To try real services, copy the template, fill in only the keys you have, and run the live check:
-
-```bash
-cp .env.example .env      # gitignored; every variable is explained in the file
-make live-check           # skips whatever has no key, and says so
-```
-
-It sends a test prompt to each model provider (Gemini, Groq, OpenRouter, Anthropic), runs 36 customer
-messages through the real assistant, measures knowledge search, sends one SMS if `LIVE_SMS_TO` is
-set, and with Razorpay test keys makes a test payment link and refund where the account allows it, reads
-them back and reconciles one case. It uses synthetic data and stays under each provider's free-tier request rate, so a full run takes
-a while; if a daily quota runs out, run it again and it resumes. Reports go to `evals/reports/`,
-one file per run, and `live-<provider>-latest` points at the newest full one. For a quick look, `make live-check
-ARGS="--max-messages 6"`; its report is marked partial.
 
 ## How it works
 
@@ -166,15 +151,7 @@ As of 26 December 2026, on synthetic data:
 | `make check` (lint, types, tests, evals) | 880 tests pass with Postgres; live tests skip without keys |
 | Red-team suites (gateway, channels, workspace, disputes) | Every attack blocked (76 scenarios) |
 | Golden decision tables | All pass |
-| Live assistant, Groq, 36 customer messages | 61% fully correct · **0 wrong actions · 0 false claims** |
-| Live assistant, Gemini `gemini-3.5-flash-lite`, 6 messages | 5 of 6 correct |
-| Knowledge search, fastembed, 30 questions | 77% retrieved |
 | Razorpay test mode, one card payment | ₹1 refund created, read back and reconciled: pending while Razorpay was processing it, and a case for a person once it was done, because only part of the payment went back (RC-13). Test payments have no RRN, so it was matched on the payment id |
-
-The live runs are small and use free tiers, so treat them as a floor, not a benchmark. The number that
-matters is the zero: when the assistant gets a message wrong it asks, hands off or declines; it hasn't
-taken a wrong action or claimed something untrue. Full reports are written to `evals/reports/` and
-aren't committed.
 
 ## What is real and what is mocked
 
@@ -198,6 +175,55 @@ payments, Aadhaar, NACH and wallets. Have your compliance team compare the rows 
 
 If you work in payments operations and can share what your settlement or MIS files look like
 (anonymised), please open an issue: real formats are the most useful contribution right now.
+
+## Also included
+
+Disputes are the product. These parts support it, or came first and can be used on their own.
+
+**Assistant and channels.** A customer assistant on WhatsApp, a website widget and email, with one-time codes by SMS. It
+answers from help articles, checks each sentence against them, and proposes account actions that the gateway decides.
+`make agent-demo` shows a conversation; `make serve-channels` serves the widget.
+
+**Helpdesk.** Tickets, notes and replies go through the gateway like any other write. There is a built-in helpdesk and a
+Freshdesk adapter, and a copilot in the workspace that drafts replies.
+
+**Other policy packs.** The same gateway runs refunds (`policies/fintech`), fee reversals, credit limits and replacement
+cards (`policies/cards`), and helpdesk writes (`policies/core`). `make demo` runs governed refunds over a real MCP server.
+
+**Providers.** Models from Gemini, Groq, OpenRouter and Anthropic, local embeddings (fastembed), SMS through Twilio, and
+Razorpay for refunds and payment data. All are optional and need your own keys, except the embeddings.
+
+### Trying real providers
+
+To try real services, copy the template, fill in only the keys you have, and run the live check:
+
+```bash
+cp .env.example .env      # gitignored; every variable is explained in the file
+make live-check           # skips whatever has no key, and says so
+```
+
+It sends a test prompt to each model provider (Gemini, Groq, OpenRouter, Anthropic), runs 36 customer
+messages through the real assistant, measures knowledge search, sends one SMS if `LIVE_SMS_TO` is
+set, and with Razorpay test keys makes a test payment link and refund where the account allows it, reads
+them back and reconciles one case. It uses synthetic data and stays under each provider's free-tier request rate, so a full run takes
+a while; if a daily quota runs out, run it again and it resumes. Reports go to `evals/reports/`,
+one file per run, and `live-<provider>-latest` points at the newest full one. For a quick look, `make live-check
+ARGS="--max-messages 6"`; its report is marked partial.
+
+### Assistant results
+
+As of 26 December 2026, on synthetic data:
+
+| Check | Result |
+| --- | --- |
+| Live assistant, Groq, 36 customer messages | 61% fully correct · **0 wrong actions · 0 false claims** |
+| Live assistant, Gemini `gemini-3.5-flash-lite`, 6 messages | 5 of 6 correct |
+| Knowledge search, fastembed, 30 questions | 77% retrieved |
+
+The live runs are small and use free tiers, so treat them as a floor, not a benchmark. The number that
+matters is the zero: when the assistant gets a message wrong it asks, hands off or declines; it hasn't
+taken a wrong action or claimed something untrue. Full reports are written to `evals/reports/` and
+aren't committed.
 
 ## Configuration
 
