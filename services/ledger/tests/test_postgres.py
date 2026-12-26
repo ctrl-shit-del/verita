@@ -21,6 +21,8 @@ from verita_gateway import (
     Gateway,
     InvalidTransition,
     PolicyRegistry,
+    ProviderReversal,
+    RequestState,
     TokenSigner,
     TokenVerifier,
     verify_chain,
@@ -30,6 +32,7 @@ from verita_ledger import (
     PostgresGovernanceStore,
     PostgresNonceStore,
     PostgresRequestStore,
+    PostgresWebhookEvents,
     migrate,
 )
 
@@ -360,3 +363,65 @@ def test_requests_for_a_target_are_all_found_and_only_for_this_tenant() -> None:
     assert sorted(r.request.args["payment_id"] for r in found) == [" PAY_1 ", "pay_1"]
     assert store.for_target(t, "refund_payment", "payment_id", "pay_1", {RequestState.EXECUTING}) == []
     assert store.for_target(t, "other_action", "payment_id", "pay_1", states) == []
+
+
+def test_webhook_events_are_claimed_once_across_servers_and_tenants() -> None:
+    t, a, b = tenant(), PostgresWebhookEvents(APP), PostgresWebhookEvents(APP)
+    got: list[str] = []
+    threads = [threading.Thread(target=lambda: got.append(a.claim(t, "p", "e1", "h1"))) for _ in range(8)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert sorted(got) == ["busy"] * 7 + ["new"]
+    b.release(t, "p", "h1")
+    assert b.claim(t, "p", "e1", "h1") == "new"
+    b.finish(t, "p", "h1")
+    assert a.claim(t, "p", "e2", "h1") == "done" and a.claim(t, "p", "e1", "h2") == "done"
+    assert a.claim(t, "p", "", "h3") == "new" and a.claim(t, "p", "", "h4") == "new"  # no id: only the body counts
+    assert a.claim(tenant(), "p", "e1", "h1") == "new"
+    gone = PostgresWebhookEvents(APP, busy_seconds=0)
+    assert gone.claim(t, "p", "", "h3") == "new"
+    with psycopg.connect(APP) as conn, conn.transaction():
+        conn.execute("SELECT set_config('verita.tenant_id', 'someone-else', true)")
+        assert conn.execute("SELECT count(*) FROM webhook_events WHERE tenant_id = %s", (t,)).fetchone() == (0,)
+
+
+def test_a_provider_reversal_with_and_without_a_later_open_request() -> None:
+    class Bank:
+        n = 0
+
+        def execute(self, action: str, args: dict[str, Any], key: str) -> ExecutionResult:
+            self.n += 1
+            return ExecutionResult(ok=True, reference=f"ref_{self.n}")
+
+    class Facts:
+        def fresh_context(self, request: DecisionRequest) -> dict[str, Any]:
+            return {"profile": {"standing": "good"}, "history": dict(NO_REFUNDS)}
+
+    t, signer = tenant(), TokenSigner()
+    gw = Gateway(registries={t: PolicyRegistry.from_directory("policies/fintech")}, store=PostgresRequestStore(APP),
+                 evidence=PostgresEvidenceStore(APP), signer=signer, connectors={"refund_payment": Bank()},
+                 verifier=TokenVerifier(signer.public_key, PostgresNonceStore(APP)), context_provider=Facts())
+
+    def ask() -> Any:
+        return gw.decide(DecisionRequest(tenant_id=t, action="refund_payment",
+                                         args={"payment_id": "pay_1", "amount": 300}))
+
+    def failed(ref: str, amount: float) -> Any:
+        return gw.provider_reversed(t, "refund_payment", ProviderReversal(reference=ref, target="pay_1", amount=amount,
+                                                                         proof="p"))
+    first = ask()
+    rid = first.decision.request_id
+    assert gw.execute(t, rid, token=first.token, idempotency_key=rid).ok
+    later = ask()
+    assert later.state is RequestState.AWAITING_APPROVAL
+    assert failed("ref_1", 1).state is RequestState.NEEDS_RECONCILIATION  # the target is taken, and that is fine
+    assert gw.get(t, rid).exclusive_key is None
+    gw.reject(t, later.decision.request_id, approver="maya", reason="no")
+    second = ask()
+    sid = second.decision.request_id
+    token = second.token or gw.approve(t, sid, approver="maya", reason="ok")
+    assert gw.execute(t, sid, token=token, idempotency_key=sid).ok
+    assert failed("ref_2", 300).state is RequestState.REVERSED_BY_PROVIDER
+    assert verify_chain(PostgresEvidenceStore(APP).records(t)).ok

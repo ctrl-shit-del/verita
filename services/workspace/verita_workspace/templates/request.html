@@ -119,6 +119,19 @@
     </div>
     {% endif %}
 
+    {% if b.state == 'executed' or provider_said %}
+    <div class="card">
+      <h2>Did it hold?</h2>
+      {% if provider_said %}<p class="note">{{ provider_said }}</p>{% endif %}
+      {% if b.state == 'executed' %}
+      <p class="muted">A payment can still fail at the bank after it was sent.</p>
+      <form method="post" action="{{ base }}/requests/{{ b.request_id }}/confirm-reversal">
+        <input type="hidden" name="csrf" value="{{ user.csrf }}">
+        <button>Check with provider</button>
+      </form>{% endif %}
+    </div>
+    {% endif %}
+
     <div class="card">
       <h2>Evidence trail</h2>
       <ol class="timeline">

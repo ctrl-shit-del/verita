@@ -12,6 +12,8 @@ EXECUTING always ends. Anything that goes wrong before the connector is called b
 outcome after the call needs reconciliation and is never retried. If the process itself dies, the stored
 `connector_called_at` says which of the two applies, and `recover_stalled` (or a retry) settles the request.
 
+EXECUTED can still end in REVERSED_BY_PROVIDER, when the provider itself says the write failed afterwards.
+
 Execution is only possible from AUTHORIZED, only with a valid single-use token bound to
 the request, and the state change to EXECUTING is a compare-and-set, so the same request
 can never execute twice. Every step appends an evidence record.
@@ -29,7 +31,7 @@ from typing import Any, Protocol
 
 from .approvers import ApproverBook
 from .approvers import person as _person
-from .cumulative import with_cumulative
+from .cumulative import hundredths, with_cumulative
 from .evidence import EvidenceStore
 from .governance import GovernanceStore, InMemoryGovernanceStore, PublishedPolicy
 from .models import (
@@ -39,6 +41,7 @@ from .models import (
     DecisionRequest,
     ExecutionResult,
     ProviderCheck,
+    ProviderReversal,
     RequestRecord,
     RequestState,
     RiskClass,
@@ -63,6 +66,14 @@ class InvalidTransition(GatewayError):
     pass
 
 
+class TargetTaken(InvalidTransition):
+    """The state would hold the request's target, but another open request already does."""
+
+
+class StillExecuting(InvalidTransition):
+    """The provider's news arrived before our own call ended. Try again shortly."""
+
+
 class NotSent(Exception):
     """A connector raises this when it is certain nothing reached the provider: bad arguments, missing
     configuration, no connection. The request fails and its target is free again. The message goes into evidence.
@@ -82,7 +93,10 @@ class Connector(Protocol):
     ones left out, for policies with a `cumulative` rule. It must raise when it can't tell.
 
     And `settlement_window: timedelta` (default 48 hours): how long after the call the provider may still show it.
-    After that, "no record of it" is worth suggesting to the reviewers as "it did not happen"."""
+    After that, "no record of it" is worth suggesting to the reviewers as "it did not happen".
+
+    And `reversal(action, args, idempotency_key, reference) -> ProviderReversal | None`: a read that says whether that
+    write failed after it had gone through. None if it hasn't."""
 
     def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult: ...
 
@@ -133,7 +147,8 @@ class RequestStore(Protocol):
     def get(self, tenant_id: str, request_id: str) -> RequestRecord: ...
 
     def transition(self, tenant_id: str, request_id: str, allowed: set[RequestState],
-                   to: RequestState, **updates: Any) -> RequestRecord: ...
+                   to: RequestState, **updates: Any) -> RequestRecord:
+        """Compare-and-set. Raises TargetTaken if `to` holds the target and another open request has it."""
 
     def get_idempotent(self, tenant_id: str, key: str) -> tuple[str, ExecutionResult] | None: ...
 
@@ -192,6 +207,9 @@ class InMemoryRequestStore:
             if rec.state not in allowed:
                 raise InvalidTransition(f"request {request_id} is {rec.state.value}; cannot move to {to.value}")
             new = rec.model_copy(update={"state": to, "updated_at": utcnow(), **updates})
+            if to in HOLDING_STATES and rec.state not in HOLDING_STATES and new.exclusive_key \
+                    and self._holder(tenant_id, new.exclusive_key) is not None:
+                raise TargetTaken(f"another open request holds the target of {request_id}")
             self._records[(tenant_id, request_id)] = new
             return new.model_copy(deep=True)
 
@@ -246,7 +264,20 @@ def _unavailable(cause: str) -> ExecutionResult:
     return ExecutionResult(ok=False, error="fresh check unavailable", detail={"cause": cause})
 
 
+def _same_write(rec: RequestRecord, said: ProviderReversal) -> bool:
+    """Whether the provider is talking about this request's write. Its key only counts while we have no reference."""
+    result = rec.result
+    reference = (result.reference or result.detail.get("reported_reference")) if result else None
+    if reference:
+        return bool(reference == said.reference)
+    return said.key is not None and said.key == rec.idempotency_key
+
+
 NO_VERIFIED_FACTS = "no verified facts"
+
+
+def _reversal_of(rec: RequestRecord) -> dict[str, Any] | None:
+    return rec.result.detail.get("provider_reversal") if rec.result else None
 
 
 @dataclass
@@ -792,7 +823,7 @@ class Gateway:
         for rec in self._store.list(tenant_id, {RequestState.NEEDS_RECONCILIATION}, limit=1000):
             called = rec.connector_called_at or rec.updated_at
             window = getattr(self._connectors.get(rec.decision.action), "settlement_window", SETTLEMENT_WINDOW)
-            if rec.suggested_at or now - called < window \
+            if rec.suggested_at or now - called < window or _reversal_of(rec) \
                     or (rec.provider_asked_at and now - rec.provider_asked_at < ASK_AGAIN_AFTER):
                 continue
             check = self._ask_provider(rec)
@@ -875,6 +906,73 @@ class Gateway:
                                           result=result)
         except InvalidTransition as exc:
             raise refuse("someone else closed this first") from exc
+
+    # ---- undone by the provider ----------------------------------------------------
+    def provider_reversed(self, tenant_id: str, action: str, said: ProviderReversal) -> RequestRecord | None:
+        """A signed event from the provider says that a write failed after it had gone through. `said.proof` is the
+        hash of that event; checking its signature is the caller's job, and no API route may lead here from one of
+        our own callers. Returns the request it was about, or None if there isn't one. Safe to repeat."""
+        if not said.proof:
+            raise GatewayError("a provider's event needs its hash as proof")
+        compiled = self._compiled(tenant_id, action)
+        spec = compiled.action if compiled else None
+        target = spec.cumulative.target if spec and spec.cumulative else spec.exclusive_on[0] \
+            if spec and spec.exclusive_on else None
+        states = {RequestState.EXECUTING, RequestState.EXECUTED, RequestState.NEEDS_RECONCILIATION,
+                  RequestState.REVERSED_BY_PROVIDER}
+        found = self._store.for_target(tenant_id, action, target, said.target, states) if target else []
+        rec = next((r for r in found if _same_write(r, said)), None)
+        if rec is None:
+            self._evidence.append(tenant_id, "provider_reversal_unmatched", "-", {
+                "action": action, "source": "signed_event", **said.model_dump()})
+            return None
+        return self._reverse(rec, said, "signed_event")
+
+    def confirm_reversal(self, tenant_id: str, request_id: str) -> RequestRecord | None:
+        """Ask the provider whether this request's write failed after it had gone through, and record it if so.
+        None: the provider says no, or can't be asked. Raises when it doesn't answer."""
+        rec = self._store.get(tenant_id, request_id)
+        if rec.state not in {RequestState.EXECUTED, RequestState.NEEDS_RECONCILIATION}:
+            raise InvalidTransition(f"request {request_id} is {rec.state.value}; there is nothing to reverse")
+        ask = getattr(self._connectors.get(rec.decision.action), "reversal", None)
+        if ask is None:
+            return None
+        said: ProviderReversal | None = ask(rec.decision.action, rec.request.args, rec.idempotency_key,
+                                            rec.result.reference if rec.result else None)
+        if said is None or not _same_write(rec, said):
+            return None
+        return self._reverse(rec, said, "status_lookup")
+
+    def _reverse(self, rec: RequestRecord, said: ProviderReversal, source: str) -> RequestRecord:
+        tenant_id, request_id = rec.request.tenant_id, rec.request.request_id
+        if rec.state is RequestState.EXECUTING:
+            rec = self._settle_if_stalled(rec)
+            if rec.state is RequestState.EXECUTING:
+                raise StillExecuting(f"request {request_id} is still executing")
+        if rec.state is RequestState.REVERSED_BY_PROVIDER:
+            return rec
+        news = {"source": source, **said.model_dump(), "from_state": rec.state.value}
+        if _reversal_of(rec):  # an earlier one didn't add up, so this stays with a person
+            self._evidence.append(tenant_id, "provider_reversal_repeated", request_id, news)
+            return rec
+        compiled = self._compiled(tenant_id, rec.decision.action)
+        arg = compiled.action.amount_arg if compiled else None
+        ours = rec.request.args.get(arg) if arg else None
+        same = said.amount is not None and ours is not None and hundredths(said.amount) == hundredths(ours)
+        state = RequestState.REVERSED_BY_PROVIDER if same else RequestState.NEEDS_RECONCILIATION
+        self._evidence.append(tenant_id, "provider_reversed" if same else "provider_reversal_mismatch", request_id, {
+            **news, "our_amount": ours, "state": state.value})
+        detail = {**(rec.result.detail if rec.result else {}), "provider_reversal": {"source": source,
+                                                                                     **said.model_dump()}}
+        updates: dict[str, Any] = {  # what people said or were told before was about another question
+            "reconcile_first_by": None, "reconcile_first_reason": None, "suggested_at": None,
+            "result": ExecutionResult(ok=False, reference=said.reference, outcome_unknown=not same, detail=detail,
+                                      error="reversed by the provider" if same
+                                      else "the provider reversed a different amount")}
+        try:
+            return self._store.transition(tenant_id, request_id, {rec.state}, state, **updates)
+        except TargetTaken:  # a later request is open on the same target; this one only has to be looked at
+            return self._store.transition(tenant_id, request_id, {rec.state}, state, exclusive_key=None, **updates)
 
     def recheck(self, req: DecisionRequest, fresh_context: dict[str, Any]) -> Tier:
         try:

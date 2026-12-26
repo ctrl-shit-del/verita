@@ -21,7 +21,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -57,6 +57,7 @@ class Settings:
     evidence: EvidenceStore
     api_keys: dict[str, ApiKey] = field(default_factory=dict)  # sha256(key) -> ApiKey
     token_ttl_seconds: int = 300
+    routers: list[APIRouter] = field(default_factory=list)  # signed webhooks from providers; they check themselves
     sweep_seconds: float = 60  # how often unfinished requests are settled; 0 turns it off
 
 
@@ -220,6 +221,9 @@ def create_app(settings: Settings) -> FastAPI:
         head = records[-1].hash if records else None
         return {"ok": report.ok, "records": report.checked, "head_hash": head, "first_bad_seq": report.first_bad_seq,
                 "reason": report.reason, "erased_payloads": report.erased_payloads}
+
+    for router in settings.routers:
+        app.include_router(router)
 
     @app.get("/healthz")
     def health() -> dict[str, str]:

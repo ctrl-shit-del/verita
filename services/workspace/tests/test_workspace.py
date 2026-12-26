@@ -386,7 +386,7 @@ def test_reviewer_closes_an_unclear_refund_that_went_through(st: Stack) -> None:
     assert st.world.gateway.get(TENANT, rid).state is RequestState.EXECUTED
     assert "initiated" in st.whatsapp.texts_to(ASHA)[-1] and st.world.directory.data["cust_asha"]["refunds_30d"] == 1
     body, sig = st.world.razorpay.settle(ref)  # later provider updates reach the same conversation
-    st.client.post("/webhooks/razorpay", content=body, headers={"X-Razorpay-Signature": sig})
+    st.client.post("/v1/webhooks/razorpay", content=body, headers={"X-Razorpay-Signature": sig})
     assert "has been processed" in st.whatsapp.texts_to(ASHA)[-1]
     assert verify_chain(st.world.evidence.records(TENANT)).ok
 
@@ -502,3 +502,15 @@ def test_trusting_callers_is_switched_by_two_admins_on_the_controls_page(st: Sta
         context={"profile": {"standing": "good"}, "history": {"refunds_30d": 0, "payment_amount": 25000}}))
     page = neha.get(f"{WS}/requests/{out.decision.request_id}").text
     assert "Decided on facts the caller sent. Nothing verified them." in page
+
+
+def test_a_reviewer_can_ask_whether_a_refund_held(st: Stack) -> None:
+    body, sig = st.whatsapp.inbound(ASHA, text="please refund the late fee")
+    st.client.post("/webhooks/whatsapp", content=body, headers={"X-Hub-Signature-256": sig})
+    rec = next(r for r in st.world.gateway.list_requests(TENANT) if r.request.action == "refund_payment")
+    rid, neha = rec.request.request_id, login(st, "adm-neha-dev")
+    assert "doesn&#39;t report a failure" in act(neha, rid, "confirm-reversal")
+    st.world.razorpay.refunds[rec.result.reference]["status"] = "failed"
+    page = act(neha, rid, "confirm-reversal")
+    assert "failed at the provider afterwards" in page and "The provider says it failed afterwards" in page
+    assert st.world.gateway.get(TENANT, rid).state is RequestState.REVERSED_BY_PROVIDER

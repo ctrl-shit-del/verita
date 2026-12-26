@@ -19,7 +19,7 @@ from psycopg.types.json import Jsonb
 
 from verita_gateway.approvers import ApproverSettings
 from verita_gateway.evidence import GENESIS_HASH, build_record
-from verita_gateway.execution import GatewayError, InvalidTransition, NotFound
+from verita_gateway.execution import GatewayError, InvalidTransition, NotFound, TargetTaken
 from verita_gateway.governance import GovernanceState, PublishedPolicy
 from verita_gateway.models import (
     HOLDING_STATES,
@@ -148,11 +148,14 @@ class PostgresRequestStore(_Base):
             if rec.state not in allowed:
                 raise InvalidTransition(f"request {request_id} is {rec.state.value}; cannot move to {to.value}")
             new = rec.model_copy(update={"state": to, "updated_at": utcnow(), **updates})
-            conn.execute(
-                "UPDATE requests SET state = %s, record = %s, updated_at = now() "
-                "WHERE tenant_id = %s AND request_id = %s",
-                (to.value, Jsonb(new.model_dump(mode="json")), tenant_id, request_id),
-            )
+            try:
+                conn.execute(
+                    "UPDATE requests SET state = %s, record = %s, exclusive_key = %s, updated_at = now() "
+                    "WHERE tenant_id = %s AND request_id = %s",
+                    (to.value, Jsonb(new.model_dump(mode="json")), new.exclusive_key, tenant_id, request_id),
+                )
+            except psycopg.errors.UniqueViolation as exc:  # raising rolls the transaction back
+                raise TargetTaken(f"another open request holds the target of {request_id}") from exc
             return new
 
     def holder(self, tenant_id: str, exclusive_key: str) -> RequestRecord | None:
@@ -195,6 +198,42 @@ class PostgresRequestStore(_Base):
                 "ON CONFLICT DO NOTHING",
                 (tenant_id, key, request_id, Jsonb(result.model_dump(mode="json"))),
             )
+
+
+class PostgresWebhookEvents(_Base):
+    """Which events from a provider were already handled, across servers and restarts (verita_connectors.webhooks)."""
+
+    def __init__(self, dsn: str, *, busy_seconds: int = 300) -> None:
+        super().__init__(dsn)
+        self._busy = busy_seconds
+
+    def claim(self, tenant_id: str, provider: str, event_id: str, body_sha256: str) -> str:
+        with self._tx(tenant_id) as conn:
+            cur = conn.execute(
+                "INSERT INTO webhook_events (tenant_id, provider, event_id, body_sha256) VALUES (%s, %s, %s, %s) "
+                "ON CONFLICT DO NOTHING", (tenant_id, provider, event_id or None, body_sha256))
+            if cur.rowcount == 1:
+                return "new"
+            seen = conn.execute(
+                "SELECT done FROM webhook_events WHERE tenant_id = %s AND provider = %s "
+                "AND (body_sha256 = %s OR event_id = %s)", (tenant_id, provider, body_sha256, event_id)).fetchall()
+            if any(r[0] for r in seen):
+                return "done"
+            cur = conn.execute(  # whoever had it is gone, so take it over
+                "UPDATE webhook_events SET claimed_at = now() WHERE tenant_id = %s AND provider = %s "
+                "AND body_sha256 = %s AND NOT done AND claimed_at < now() - make_interval(secs => %s)",
+                (tenant_id, provider, body_sha256, self._busy))
+            return "new" if cur.rowcount == 1 else "busy"
+
+    def finish(self, tenant_id: str, provider: str, body_sha256: str) -> None:
+        with self._tx(tenant_id) as conn:
+            conn.execute("UPDATE webhook_events SET done = true WHERE tenant_id = %s AND provider = %s "
+                         "AND body_sha256 = %s", (tenant_id, provider, body_sha256))
+
+    def release(self, tenant_id: str, provider: str, body_sha256: str) -> None:
+        with self._tx(tenant_id) as conn:
+            conn.execute("DELETE FROM webhook_events WHERE tenant_id = %s AND provider = %s AND body_sha256 = %s "
+                         "AND NOT done", (tenant_id, provider, body_sha256))
 
 
 class PostgresNonceStore:

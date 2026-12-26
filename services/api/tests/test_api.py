@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from pathlib import Path
 from typing import Any
 
@@ -274,3 +275,26 @@ def test_a_report_that_fails_the_check_is_not_lost(env, body, state) -> None:  #
     if state == "needs_reconciliation":
         assert r["result"]["detail"]["reported_reference"] == "rf_1"
         assert ask()["request_id"] == d["request_id"]  # still held: no second refund
+
+
+def test_a_server_set_up_from_the_environment_takes_signed_events(tmp_path: Path,
+                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    from verita_api.config import build_settings
+    from verita_connectors.payments import sign_webhook
+
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps({"tenants": {"acme": str(ROOT / "policies" / "fintech")}, "keys": []}))
+    for name in ("VERITA_DSN", "RAZORPAY_KEY_ID", "RAZORPAY_TENANT", "RAZORPAY_WEBHOOK_SECRET"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("VERITA_CONFIG", str(cfg))
+    body = b'{"event": "payment.captured", "payload": {"payment": {"entity": {"id": "pay_1", "amount": 100, ' \
+           b'"status": "captured"}}}}'
+    path, sig = "/v1/webhooks/razorpay", {"X-Razorpay-Signature": sign_webhook(body, "whsec")}
+    assert TestClient(create_app(build_settings())).post(path, content=body, headers=sig).status_code == 404
+    monkeypatch.setenv("RAZORPAY_WEBHOOK_SECRET", "whsec")
+    settings = build_settings()
+    client = TestClient(create_app(settings))
+    assert client.post(path, content=body).status_code == 400 and settings.evidence.records("acme") == []
+    assert client.post(path, content=body, headers=sig).status_code == 200
+    assert client.post(path, content=body, headers=sig).json()["duplicate"]
+    assert [r.kind for r in settings.evidence.records("acme")] == ["webhook_received"]

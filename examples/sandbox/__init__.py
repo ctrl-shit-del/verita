@@ -171,6 +171,10 @@ class HistoryUpdatingConnector:
         ask = getattr(self.inner, "check", None)
         return ask(action, args, idempotency_key) if ask else None
 
+    def reversal(self, action: str, args: dict[str, Any], idempotency_key: str | None, reference: str | None) -> Any:
+        ask = getattr(self.inner, "reversal", None)
+        return ask(action, args, idempotency_key, reference) if ask else None
+
     def paid_back(self, action: str, payment_id: str) -> list[PaidBack]:
         found: list[PaidBack] = self.inner.paid_back(action, payment_id)
         return found

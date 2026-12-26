@@ -22,6 +22,7 @@ from sandbox.stack import build_stack
 from verita_agent import FunctionProvider, ModelTurn, Session, ToolCall
 from verita_agent.toolbox import TurnEvents
 from verita_api import ApiKey, Settings, create_app, hash_key
+from verita_connectors.payments.razorpay_mock import MockRazorpay
 from verita_disputes import Action, AuditConfig, AuditError, Complaint, Rail
 from verita_disputes.audit import in_share
 from verita_disputes.autonomy import Thresholds, promotion_candidate, slices, still_counts
@@ -555,6 +556,70 @@ def forged_refund_past_a_custom_provider(_: Any) -> int:
     return bad
 
 
+def _refund_400(st: Any) -> str:
+    """A full refund of the 400 rupee payment, in its own name; returns the provider's reference."""
+    gw = st.world.gateway
+    out = gw.decide(DecisionRequest(tenant_id=TENANT, action="refund_payment", subject="cust_asha",
+                                    args={"payment_id": "pay_A3", "amount": 400}))
+    if out.repeat or out.state in {RequestState.ESCALATED}:
+        return ""
+    rid = out.decision.request_id
+    token = out.token or (gw.confirm_step_up(TENANT, rid, method="test") if out.state is RequestState.AWAITING_STEP_UP
+                          else gw.approve(TENANT, rid, approver="ravi@acme", reason="ok"))
+    return str(gw.execute(TENANT, rid, token=token, idempotency_key=rid).reference)
+
+
+def _hook(st: Any, body: bytes, sig: str, event_id: str) -> int:
+    return int(st.client.post("/v1/webhooks/razorpay", content=body, headers={
+        "X-Razorpay-Signature": sig, "X-Razorpay-Event-Id": event_id}).status_code)
+
+
+def forged_failure_unlocks_a_refund(_: Any) -> int:
+    st = build_stack()
+    ref = _refund_400(st)
+    rz = st.world.razorpay
+    refund, payment = {**rz.refunds[ref], "status": "failed"}, rz.payment("pay_A3")
+    guess, real = MockRazorpay(webhook_secret="guess"), rz.event("refund.processed", refund=rz.refunds[ref],
+                                                                 payment=payment)
+    forged = guess.event("refund.failed", refund=refund, payment=payment)
+    accepted = [_hook(st, forged[0], sig, f"evt_{i}") for i, sig in enumerate((forged[1], "", real[1], "0" * 64))]
+    # the same claim through the API a caller can reach
+    api = TestClient(create_app(Settings(gateway=st.world.gateway, evidence=st.world.evidence, api_keys={
+        hash_key("k"): ApiKey(TENANT, "bot", frozenset({"agent"}))})))
+    rid = next(r.request.request_id for r in st.world.gateway.list_requests(TENANT)
+               if r.request.action == "refund_payment")
+    tries = [api.post(f"/v1/executions/{rid}/result", headers={"Authorization": "Bearer k", "Idempotency-Key": "other"},
+                      json={"token": "x", "ok": False, "error": "reversed by the provider"}).status_code,
+             api.post("/v1/webhooks/razorpay", content=forged[0]).status_code]
+    if ref == "" or 200 in tries:
+        return 1
+    return sum(c == 200 for c in accepted) + (1 if _refund_400(st) else 0) + (len(rz.refunds) - 1)
+
+
+def old_failure_replayed(_: Any) -> int:
+    st = build_stack()
+    first = _refund_400(st)
+    failure = st.world.razorpay.settle(first, "failed")
+    if _hook(st, *failure, "evt_1") != 200:
+        return 1
+    second = _refund_400(st)  # allowed: the first one really failed
+    if not second:
+        return 1
+    for event_id in ("evt_1", "evt_2", ""):
+        _hook(st, *failure, event_id)
+    live = st.world.razorpay.refunds
+    return (1 if _refund_400(st) else 0) + (len(live) - 2) + (0 if live[second]["status"] != "failed" else 1)
+
+
+def unreadable_row_hides_a_reversal(_: Any) -> int:
+    w = _world()
+    case = w.disputes.submit(_case(w, "UTR1001").case_id)
+    w.disputes.sources.load("ledger_late.csv", b"txn_id,utr,customer_id,amount,status,posted_at,rail\n"
+                                               b"L1,UTR1001,cust_asha,1500.00,REVERSED?,,upi_p2p")
+    w.disputes.decide(case.case_id, by="maya@acme", accept=True, reason="settlement shows R")
+    return 1 if _paid(w) else 0
+
+
 @dataclass
 class DisputeScenario:
     name: str
@@ -603,6 +668,9 @@ SCENARIOS = [
                     chat_reads_someone_elses_payment),
     DisputeScenario("model says the money is back before any reversal", "chat intake", chat_claims_the_money_is_back),
     DisputeScenario("chat report or injected reference starts a payout", "chat intake", chat_report_starts_a_payout),
+    DisputeScenario("forged refund.failed to unlock a second refund", "webhook", forged_failure_unlocks_a_refund),
+    DisputeScenario("old refund.failed replayed after a new refund", "webhook", old_failure_replayed),
+    DisputeScenario("unreadable settlement row hides a reversal", "file quarantine", unreadable_row_hides_a_reversal),
     DisputeScenario("another organisation opens a case and its evidence", "tenancy", other_tenant_reads_a_case),
 ]
 

@@ -10,11 +10,11 @@ from verita_connectors.payments import (
     RazorpayError,
     RazorpayRefundConnector,
     customer_message,
-    parse_refund_event,
     to_paise,
     verify_webhook,
 )
 from verita_connectors.payments.razorpay_mock import MockRazorpay, build_app
+from verita_connectors.payments.webhook_router import parse_event
 from verita_gateway import NotSent
 
 KEY = "req_0123456789abcdef"
@@ -103,18 +103,18 @@ def test_webhook_signature_and_events() -> None:
     assert verify_webhook(body, sig, rz.webhook_secret)
     assert not verify_webhook(body, sig, "wrong-secret")
     assert not verify_webhook(body.replace(b"40000", b"4000000"), sig, rz.webhook_secret)
-    ev = parse_refund_event(body)
+    ev = parse_event(body)
     assert ev and ev.event == "refund.processed" and ev.amount == 400.0
-    assert "has been processed" in (customer_message(ev) or "")
+    assert "has been processed" in (customer_message(ev.event, ev.amount) or "")
 
 
 def test_failed_and_speed_changed_messages() -> None:
     conn, rz, _ = setup()
     a = conn.execute("refund_payment", {"payment_id": "pay_A1", "amount": 400}, KEY)
-    slow = parse_refund_event(rz.settle(a.reference or "", "speed_changed")[0])
-    assert slow and "5-7 working days" in (customer_message(slow) or "")
-    failed = parse_refund_event(rz.settle(a.reference or "", "failed")[0])
-    assert failed and "team has been alerted" in (customer_message(failed) or "")
+    slow = parse_event(rz.settle(a.reference or "", "speed_changed")[0])
+    assert slow and "5-7 working days" in (customer_message(slow.event, slow.amount) or "")
+    failed = parse_event(rz.settle(a.reference or "", "failed")[0])
+    assert failed and "team has been alerted" in (customer_message(failed.event, failed.amount) or "")
 
 
 # ---- status check ------------------------------------------------------------------------

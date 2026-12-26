@@ -252,6 +252,25 @@ Production entry points: `uvicorn verita_api.main:app` (decision API) and
 `uvicorn verita_workspace.main:app` (API plus workspace; set `VERITA_WORKSPACE_SECRET`, optional
 `VERITA_DSN` and `VERITA_OIDC_*` for SSO).
 
+### Razorpay webhooks on your own machine
+
+Tests never need this. It lets real test-mode events reach a local server, for free:
+
+```bash
+echo '{"tenants": {"demo": "policies/fintech"}, "keys": []}' > /tmp/verita.json
+export VERITA_CONFIG=/tmp/verita.json RAZORPAY_WEBHOOK_SECRET=<a long random secret you make up>
+PYTHONPATH=packages/gateway:services/ledger:services/api:services/connectors uvicorn verita_api.main:app --port 8000
+cloudflared tunnel --url http://localhost:8000      # in a second terminal; no account needed; prints a public URL
+```
+
+In the Razorpay dashboard, in test mode, open **Accounts & Settings → Webhooks → Add New Webhook**. Enter
+`https://<your tunnel>/v1/webhooks/razorpay`, the same secret, and the events `payment.captured`, `payment.failed` and
+the four `refund.*` ones. A refund of ₹24.68 in test mode is accepted and then fails, which sends `refund.failed`.
+
+Razorpay refuses some tunnel addresses (ngrok.io, loca.lt and others) and suggests zrok. Its docs don't say whether
+trycloudflare.com is accepted, so use zrok if it isn't. Anyone who has the address can reach the server while the tunnel
+is open; without the secret they can't make it accept an event.
+
 ## Decision API
 
 | Endpoint | Scope | Does |
@@ -262,6 +281,7 @@ Production entry points: `uvicorn verita_api.main:app` (decision API) and
 | `POST /v1/executions` + `Idempotency-Key` | agent | Managed mode: Verita calls the connector; a retry returns the recorded outcome |
 | `POST /v1/executions/{id}/result` + `Idempotency-Key` | agent | Advisory mode: the caller executed and reports back |
 | `GET /v1/requests/{id}` | agent | State, decision, approver, result |
+| `POST /v1/webhooks/razorpay` | Razorpay's signature | Signed news about payments and refunds. It updates facts and never moves money. Only there when `RAZORPAY_WEBHOOK_SECRET` is set |
 | `POST /v1/kill-switch` | admin | Stop an action, or all actions, for the tenant |
 | `GET /v1/evidence/verify` | admin | Verify the tenant's evidence chain |
 

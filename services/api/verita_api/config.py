@@ -10,6 +10,7 @@ Configuration (environment variables):
     VERITA_DSN           Postgres DSN for the verita_app role (omit for in-memory, dev only)
     VERITA_ADMIN_DSN     optional; if set, the schema is applied at startup
     VERITA_SIGNING_KEY   hex Ed25519 private key (32 bytes). Omit only in dev: tokens die on restart.
+    RAZORPAY_*           see verita_connectors.setup: the connector, and POST /v1/webhooks/razorpay
 """
 
 from __future__ import annotations
@@ -22,6 +23,8 @@ from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from verita_connectors.setup import connectors_from_env, webhooks_from_env
+from verita_connectors.webhooks import InMemoryWebhookEvents, WebhookEvents
 from verita_gateway import (
     Gateway,
     GovernanceStore,
@@ -76,26 +79,30 @@ def build_settings() -> Settings:
     evidence: EvidenceStore
     nonces: NonceStore
     governance: GovernanceStore
+    events: WebhookEvents
     if dsn:
         from verita_ledger import (
             PostgresEvidenceStore,
             PostgresGovernanceStore,
             PostgresNonceStore,
             PostgresRequestStore,
+            PostgresWebhookEvents,
             migrate,
         )
 
         if admin := os.environ.get("VERITA_ADMIN_DSN"):
             migrate(admin)
         store, evidence, nonces = PostgresRequestStore(dsn), PostgresEvidenceStore(dsn), PostgresNonceStore(dsn)
-        governance = PostgresGovernanceStore(dsn)
+        governance, events = PostgresGovernanceStore(dsn), PostgresWebhookEvents(dsn)
     else:
         log.warning("VERITA_DSN not set: in-memory stores (dev only, nothing persists)")
         store, evidence, nonces = InMemoryRequestStore(), InMemoryEvidenceStore(), InMemoryNonceStore()
-        governance = InMemoryGovernanceStore()
+        governance, events = InMemoryGovernanceStore(), InMemoryWebhookEvents()
 
     gateway = Gateway(registries=registries, store=store, evidence=evidence, signer=signer,
-                      verifier=TokenVerifier(signer.public_key, nonces), governance=governance)
+                      verifier=TokenVerifier(signer.public_key, nonces), governance=governance,
+                      connectors=connectors_from_env(os.environ, sorted(registries)))
     for tenant, limits in first_limits(cfg, os.environ.get("VERITA_APPROVAL_LIMITS", "")).items():
         gateway.approvers.seed(tenant, limits)
-    return Settings(gateway=gateway, evidence=evidence, api_keys=keys, token_ttl_seconds=signer.ttl_seconds)
+    return Settings(gateway=gateway, evidence=evidence, api_keys=keys, token_ttl_seconds=signer.ttl_seconds,
+                    routers=webhooks_from_env(os.environ, gateway, events))

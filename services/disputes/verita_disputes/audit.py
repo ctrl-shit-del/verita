@@ -98,7 +98,8 @@ class AutonomyAudit:
         t, store = self._svc.tenant_id, self._svc.store
         reviewed = {r.request_id for r in store.audits(t)}
         return [s for s in store.audit_samples(t) if s.request_id not in reviewed
-                and self._svc.gateway.get(t, s.request_id).state is RequestState.EXECUTED]
+                and self._svc.gateway.get(t, s.request_id).state
+                in {RequestState.EXECUTED, RequestState.REVERSED_BY_PROVIDER}]
 
     # ---- reviewing --------------------------------------------------------------------------
     def _promotion(self, action: str, clause: str) -> tuple[str, set[str]]:

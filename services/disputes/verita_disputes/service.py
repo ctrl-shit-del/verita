@@ -154,6 +154,43 @@ class DisputeService:
         return [self.refresh(c.case_id) for c in self.store.cases(self.tenant_id)
                 if c.status not in {CaseStatus.RESOLVED, CaseStatus.REJECTED}]
 
+    # ---- news from a payment provider -----------------------------------------------------
+    def case_for(self, *references: str) -> Case | None:
+        """The case for a payment, whichever of its references the case was opened with."""
+        for ref in references:
+            if ref.strip() and (case := self.store.by_utr(self.tenant_id, ref.strip().upper())):
+                return case
+        return None
+
+    def provider_event(self, name: str, data: bytes, *, refund_failed: str | None = None) -> Case | None:
+        """An authentic event from a payment provider, as a source file: load it and look at its case again. If it says
+        a refund failed (`refund_failed` is that refund's id), a closed case opens again. Safe to repeat."""
+        report = self.sources.load(name, data)
+        lines = [r for r in self.sources.records if r.file_sha256 == report.sha256]
+        case = self.case_for(*[ref for r in lines for ref in (r.utr, r.rrn)])
+        if case is None:
+            return None
+        if case.status not in {CaseStatus.RESOLVED, CaseStatus.REJECTED}:
+            return self.refresh(case.case_id)
+        return self.reopen(case.case_id, refund_failed) if refund_failed else case
+
+    def reopen(self, case_id: str, failed_reference: str) -> Case:
+        """The money that closed this case never arrived. The clock runs on from the original payment."""
+        case = self.get(case_id)
+        if case.status not in {CaseStatus.RESOLVED, CaseStatus.REJECTED}:
+            return case
+        if any(h["event"] == "refund_failed" and h["reference"] == failed_reference for h in case.history):
+            return case  # it was closed again since, on something else
+        case.log("refund_failed", reference=failed_reference)
+        if self.sources.reconcile(case.utr).outcome is Outcome.ALREADY_REVERSED:
+            self.store.save(case)  # the money came back another way
+            return case
+        case.log("reopened", because="refund_failed", reference=failed_reference, was=case.status.value,
+                 resolution=case.resolution)
+        case.status, case.resolution, case.resolved_on, case.request_id = CaseStatus.OPEN, None, None, None
+        self.store.save(case)
+        return self.refresh(case_id)
+
     # ---- acting ---------------------------------------------------------------------------
     def facts(self, case: Case, author: str) -> dict[str, Any]:
         rec, dl = case.reconciliation, case.deadline
@@ -351,6 +388,11 @@ class DisputeService:
     def _compensate(self, case: Case) -> None:
         dl = case.deadline
         assert dl is not None
+        if any(h["event"] == "compensation" and h["ok"] for h in case.history):
+            case.log("compensation_needs_review", because="some was already paid before the case was opened again",
+                     owed_in_all=dl.compensation_due)
+            self.store.save(case)
+            return
         out = self.gateway.decide(DecisionRequest(
             tenant_id=self.tenant_id, action="pay_compensation", channel="disputes", requested_by=ENGINE,
             subject=case.customer_id or case.utr,

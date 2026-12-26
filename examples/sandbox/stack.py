@@ -28,8 +28,8 @@ from verita_channels import (
 )
 from verita_channels.whatsapp_mock import MockWhatsApp
 from verita_channels.whatsapp_mock import build_app as build_wa
-from verita_connectors.payments import RefundEvent, customer_message
-from verita_connectors.payments.webhook_router import build_razorpay_router
+from verita_connectors.payments import customer_message
+from verita_connectors.payments.webhook_router import RazorpayEvent, RazorpayEvents, build_razorpay_router
 from verita_disputes.autonomy import Thresholds
 from verita_workspace import WorkspaceSettings, create_workspace_app
 
@@ -125,16 +125,37 @@ def build_stack(provider: ModelProvider | None = None, *, tenant: str = TENANT, 
         store=conv_store,
     )
 
-    def on_refund(ev: RefundEvent) -> None:
-        service.on_reference_event(ev.refund_id, customer_message(ev), alert_team=ev.event == "refund.failed",
-                                   alert_flags=["money_at_risk"],
+    def update_case(ev: RazorpayEvent, request: Any) -> None:
+        if (snap := ev.snapshot) is not None:
+            world.disputes.provider_event(snap.name, snap.data,
+                                          refund_failed=ev.refund_id if ev.refund_failed else None)
+
+    def tell_customer(ev: RazorpayEvent, request: Any) -> None:
+        if ev.refund is None:
+            return
+        known = world.disputes.sources.records
+        if ev.event != "refund.failed" and any(r.status == "refund_failed" and r.raw.get("refund_id") == ev.refund_id
+                                               for r in known):
+            return  # an older event that came late; the customer already heard that it failed
+        service.on_reference_event(ev.refund_id, customer_message(ev.event, ev.amount),
+                                   alert_team=ev.event == "refund.failed", alert_flags=["money_at_risk"],
                                    evidence={"provider": "razorpay", "event": ev.event, "refund_id": ev.refund_id,
-                                             "status": ev.status, "speed_processed": ev.speed_processed})
+                                             "status": ev.refund.get("status"),
+                                             "speed_processed": ev.refund.get("speed_processed")})
+
+    webhook_events: Any = None
+    if pg_dsn:
+        from verita_ledger import PostgresWebhookEvents
+
+        webhook_events = PostgresWebhookEvents(pg_dsn)
+    razorpay_route = build_razorpay_router(
+        world.razorpay.webhook_secret, RazorpayEvents(world.gateway, tenant, [update_case, tell_customer]),
+        webhook_events)
 
     app = create_channel_app(
         service, widget_secret=WIDGET_SECRET, whatsapp_verify_token=VERIFY_TOKEN,
         whatsapp_app_secret=wa_state.app_secret, widget_outbox=widget_outbox, on_whatsapp_inbound=window.touch,
-        extra_routers=[build_razorpay_router(world.razorpay.webhook_secret, on_refund)],
+        extra_routers=[razorpay_route],
         demo_token=issue_widget_token(tenant, "cust_asha", WIDGET_SECRET, ttl_seconds=8 * 3600),
         email_secret=EMAIL_SECRET, email_threads=threads,
     )

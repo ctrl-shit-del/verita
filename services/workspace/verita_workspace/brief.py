@@ -29,6 +29,7 @@ STATE_LABEL = {
     RequestState.NEEDS_RECONCILIATION: "outcome unknown, check it",
     RequestState.REJECTED: "rejected",
     RequestState.COMPENSATED: "reversed",
+    RequestState.REVERSED_BY_PROVIDER: "failed at the provider afterwards",
     RequestState.DECIDED: "decided",
 }
 
@@ -46,6 +47,10 @@ EVENT_LABEL = {
     "reconcile_proposed": "Recorded as not happened, needs a second person",
     "reconcile_refused": "Closing refused",
     "reconciled": "Outcome recorded",
+    "provider_reversed": "The provider says it failed afterwards",
+    "provider_reversal_mismatch": "The provider says a different amount failed",
+    "provider_reversal_repeated": "The provider said it again",
+    "webhook_received": "Signed event from the provider",
     "token_rejected": "Token rejected",
     "external_status": "Provider status update",
     "kill_switch_on": "Kill switch on",

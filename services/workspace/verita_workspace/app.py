@@ -33,6 +33,7 @@ from verita_gateway import (
     DecisionRequest,
     Gateway,
     GatewayError,
+    InvalidTransition,
     NotFound,
     PolicyError,
     RequestState,
@@ -328,6 +329,27 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
         brief_for(user, request_id)  # 404 when it isn't this tenant's
         found = gw.check_provider(user.tenant_id, request_id, by=user.principal)
         return reconcile_page(request, user, request_id, checked=True, check=found)
+
+    @app.post("/requests/{request_id}/confirm-reversal", response_class=HTMLResponse)
+    def confirm_reversal(request: Request, request_id: str, session: Session = None,
+                         csrf: Annotated[str, Form()] = "") -> HTMLResponse:
+        """Did something that ran fail afterwards? Only the provider's own answer counts."""
+        user = current(session)
+        check_csrf(user, csrf)
+        brief_for(user, request_id)
+        try:
+            changed = gw.confirm_reversal(user.tenant_id, request_id)
+            said = ("The provider says it failed afterwards." if changed
+                    else "The provider doesn't report a failure, or can't be asked from here.")
+        except InvalidTransition as exc:
+            said = str(exc)
+        except Exception as exc:
+            log.warning("provider lookup failed: %s", type(exc).__name__)
+            said = "The provider didn't answer. Try again shortly."
+        _, brief = brief_for(user, request_id)
+        if brief.can_reconcile:
+            return reconcile_page(request, user, request_id)
+        return render(request, "request.html", user, b=brief, provider_said=said)
 
     @app.post("/requests/{request_id}/reconcile")
     def reconcile(request: Request, request_id: str, session: Session = None, csrf: Annotated[str, Form()] = "",
