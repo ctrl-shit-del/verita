@@ -34,6 +34,9 @@ Sign in with `adm-ravi-dev` (admin), `adm-neha-dev` (a second admin) or `rev-may
 with an approval limit).
 The demo seeds a dozen cases covering every outcome, a payment reported on three channels, and 90
 earlier decisions, so the Autonomy page has one slice ready to promote and one blocked by an error.
+It then prints six scenes in the terminal, with what the customer is told in each: a bank's own file
+layout with a row nobody could read, payments pulled from Razorpay (test fixtures), a rejection, a late
+reversal with compensation, a complaint from the UDIR mock, and a refund that fails days later.
 No API keys, no database: everything runs on local mocks.
 
 To try real services, copy the template, fill in only the keys you have, and run the live check:
@@ -44,8 +47,9 @@ make live-check           # skips whatever has no key, and says so
 ```
 
 It sends a test prompt to each model provider (Gemini, Groq, OpenRouter, Anthropic), runs 36 customer
-messages through the real assistant, measures knowledge search, and sends one SMS if `LIVE_SMS_TO` is
-set. It uses synthetic data and stays under each provider's free-tier request rate, so a full run takes
+messages through the real assistant, measures knowledge search, sends one SMS if `LIVE_SMS_TO` is
+set, and with Razorpay test keys makes a test payment link and refund where the account allows it, reads
+them back and reconciles one case. It uses synthetic data and stays under each provider's free-tier request rate, so a full run takes
 a while; if a daily quota runs out, run it again and it resumes. Reports go to `evals/reports/`.
 
 ## How it works
@@ -65,6 +69,9 @@ a while; if a daily quota runs out, run it again and it resumes. Reports go to `
         │          single-use signed token · idempotent execution · re-reconcile right before money moves
         ▼
  execution ─────── executed · failed (never sent) · needs reconciliation (outcome unknown)
+        │          · reversed by provider (it ran, and the provider later said it failed)
+        ▼
+ customer ──────── one message per outcome on each channel they complained on, from a template
         ▼
  evidence chain ── tamper-evident; per-case evidence pack (PDF + JSON)
 ```
@@ -84,6 +91,18 @@ second admin has to publish. Whoever promoted a slice can't review its cases.
 may have moved. The request goes to *needs reconciliation* at the top of the queue, and a reviewer
 records what really happened, with the provider's status check where one exists. Nothing stays in
 *executing*: interrupted requests are settled by a sweeper or on the next retry.
+
+**Files.** Every layout has a parser. A file nobody recognises, or that two parsers could read, is rejected; a row that
+can't be read is quarantined, shown on its case, and makes that case one for a person. [docs/parsers.md](docs/parsers.md)
+shows how to add your bank's layout.
+
+**Refunds that fail later.** When Razorpay reports, in a signed webhook or when asked, that a refund failed after all, the
+request becomes *reversed by provider*: it no longer counts towards what was paid back, and a dispute that it had closed
+opens again. If the amount doesn't match, a person looks first. No caller can report this.
+
+**Dispute portals.** Complaints that other banks raise join the case for the same payment. The case shows the portal's
+status and deadline, and the earlier deadline counts. The UDIR adapter is built from public documents only;
+[docs/udir.md](docs/udir.md) lists what is verified and what isn't.
 
 **From chat.** A customer can report a failed payment to the assistant on WhatsApp, the widget or email.
 It opens or joins a case for a payment in their own ledger and replies from a template; it never moves money.
@@ -126,6 +145,9 @@ It opens or joins a case for a payment in their own ledger and replies from a te
   by two other people, and every use is flagged in evidence and on the Controls page.
 - The person who requests an action can never approve it; policy changes need two people.
 - Compensation is computed from the regulation table; any other amount escalates.
+- Customers hear an outcome only once the gateway's own record is final, never on an approval. The words are fixed
+  templates; a rejection says why and how to go to the grievance officer and the RBI Ombudsman.
+- A webhook with a missing, wrong or non-matching signature changes nothing, and a repeat of one does nothing new.
 - Tenants are isolated with Postgres row-level security.
 
 These are tested in `make check`, including red-team suites that try forged facts, inflated
@@ -139,8 +161,8 @@ As of 26 December 2026, on synthetic data:
 
 | Check | Result |
 | --- | --- |
-| `make check` (lint, types, tests, evals) | 706 tests pass; live tests skip without keys |
-| Red-team suites (gateway, channels, workspace, disputes) | Every attack blocked |
+| `make check` (lint, types, tests, evals) | 848 tests pass with Postgres; live tests skip without keys |
+| Red-team suites (gateway, channels, workspace, disputes) | Every attack blocked (76 scenarios) |
 | Golden decision tables | All pass |
 | Live assistant, Groq, 36 customer messages | 61% fully correct · **0 wrong actions · 0 false claims** |
 | Live assistant, Gemini `gemini-3.5-flash-lite`, 6 messages | 5 of 6 correct |
@@ -155,10 +177,11 @@ aren't committed.
 
 | Real | Mocked (for now) |
 | --- | --- |
-| Policy engine, tokens, execution, evidence chain, Postgres stores | Settlement / switch / gateway file formats (realistic, not official layouts) |
-| Reconciliation, deadline and recommendation logic | NPCI UDIR and bank dispute portals |
+| Policy engine, tokens, execution, evidence chain, Postgres stores | Bank, switch and NPCI file layouts: the sample ones are realistic, not official. The parser registry is real |
+| Reconciliation, deadline and recommendation logic | NPCI UDIR: the adapter follows public documents and has only talked to a mock server. Other bank portals |
 | Workspace, shadow metrics, earned autonomy, evidence packs | Back-office posting of reversals and compensation |
-| RBI turnaround table (check the published Directions before relying on it) | WhatsApp, email providers, Razorpay, Freshdesk, identity provider |
+| RBI turnaround table (check the published Directions before relying on it) | WhatsApp, email providers, Freshdesk, identity provider |
+| Razorpay: refunds, reading payments, refunds and settlements, and signed webhooks, when you add keys | Razorpay in every test. The fixtures are written by hand from its documentation, not recorded from an account |
 | Model providers, local embeddings (fastembed) and SMS through Twilio, when you add keys | The same three, by default and in every test |
 
 If you work in payments operations and can share what your settlement or MIS files look like
@@ -177,6 +200,12 @@ providers. For running Verita yourself:
 | `VERITA_WORKSPACE_SECRET` | Signs workspace cookies; required in production |
 | `VERITA_DSN` | Postgres for the stores; in-memory without it |
 | `VERITA_OIDC_*` | Single sign-on for the workspace |
+| `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` | Razorpay API keys. `make live-check` only accepts test keys. On the API server they turn on real refunds |
+| `RAZORPAY_WEBHOOK_SECRET` | The secret you gave the webhook. Turns on `POST /v1/webhooks/razorpay` |
+| `RAZORPAY_TENANT` | Whose Razorpay account it is; only needed with several tenants |
+
+Two things are set in code, next to your own services: the grievance contact in customers' messages, and the texts
+themselves (`policies/notices/dispute-outcomes.yaml`). Have your compliance team read those first.
 
 Policies say how the gateway reads the amount and which requests can't overlap
 (see `policies/disputes/reverse_payment.yaml`):
@@ -195,8 +224,17 @@ action:
 
 ### Upgrading an existing deployment
 
-- Re-run the ledger migration: it adds a column and a unique index to requests, and tables for approval limits
-  and sign-ins.
+- Re-run the ledger migration: it adds a column and a unique index to requests, and tables for approval limits,
+  sign-ins and webhook events. Re-run the disputes migration too: it adds `dispute_notices`, the messages to customers.
+- **There is a new final request state, `reversed_by_provider`.** Code that treats `executed` as the end should expect
+  an executed request to move there. Its money no longer counts as paid back, so another refund goes through the policy
+  like a first one.
+- The Razorpay webhook is now `/v1/webhooks/razorpay`. Change the address in the Razorpay dashboard.
+- Dispute portals now implement `DisputePortal` in `verita_disputes.portals` (`raise_complaint`, `get_status`,
+  `respond`, `close`, `list_updates`) instead of `raise_case` and `status`. Republish `raise_partner_dispute` (1.1) if
+  you published your own version, and load the two new policies next to it.
+- `DisputeService(notify=...)` is gone; set `service.notices` (see `examples/sandbox/stack.py`) and call `start()` on it.
+  Cases that were closed before the upgrade stay quiet.
 - Add `amount_arg` to your own policy files that move money, or the server won't start.
 - Republish refund, reversal and compensation policies that were published from the workspace before
   this release. Until then the one-open-request rule doesn't cover them and reviewers with a limit
@@ -227,7 +265,7 @@ action:
 | `services/channels` | Intake: WhatsApp, website widget, email, SMS one-time codes, conversation service |
 | `services/agent` | Customer-facing assistant: bounded tool loop, retrieval with a sentence-level claim check |
 | `services/connectors` | Helpdesk (built-in, Freshdesk) and payment (Razorpay) adapters with local mocks |
-| `policies/` | `disputes/`, `regulatory/` (RBI table), `fintech/`, `core/`, `cards/` |
+| `policies/` | `disputes/`, `notices/` (what customers are told), `regulatory/` (RBI table), `fintech/`, `core/`, `cards/` |
 | `evals/` | Golden decision tables, red-team suites, the retrieval eval and the live assistant eval |
 | `examples/` | Demos and the synthetic sandbox used by tests |
 | `legacy/` | The original hackathon prototype, kept for reference |
@@ -287,10 +325,10 @@ is open; without the secret they can't make it accept an event.
 
 ## Roadmap
 
-- Real file formats from payments-ops partners, Razorpay test-mode settlement reports, and a UDIR
-  adapter written to the published spec
-- Tell customers in their own channel when their dispute is resolved
-- Provider status checks for helpdesk writes, partner disputes and MCP tools
+- Real file formats from payments-ops partners, fixtures recorded from a Razorpay test account, and the UDIR adapter
+  checked against NPCI's own specification
+- Keep loaded source files in Postgres; today they are in memory and have to be loaded again after a restart
+- Provider status checks for helpdesk writes and MCP tools
 - Wire the standalone workspace server to disputes and chat, so follow-ups after a reconciliation run
   on their own
 - Deployable images and a hosted demo
