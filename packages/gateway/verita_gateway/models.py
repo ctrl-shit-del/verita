@@ -195,6 +195,8 @@ class RequestState(StrEnum):
     BLOCKED = "blocked"  # stopped before the connector: stricter on fresh facts, kill switch, or facts unreadable
     REJECTED = "rejected"
     COMPENSATED = "compensated"
+    # Final: it ran, and later the provider itself said that it failed. It no longer counts as done.
+    REVERSED_BY_PROVIDER = "reversed_by_provider"
     # The connector was called but nobody knows whether it worked: a person has to check the system of record.
     NEEDS_RECONCILIATION = "needs_reconciliation"
 
@@ -211,6 +213,19 @@ class ProviderCheck(BaseModel):
     found: bool | None
     reference: str | None = None
     detail: str = ""
+
+
+class ProviderReversal(BaseModel):
+    """The provider says that a write which had gone through failed after all.
+
+    Only a connector's own status lookup, or an event whose signature was checked, may produce one. Never a caller.
+    """
+
+    reference: str  # the provider's id for the write
+    target: str  # what it was made on
+    amount: float | None  # in the unit of the action's amount argument
+    key: str | None = None  # the idempotency key it was made with, if the provider keeps it
+    proof: str = ""  # SHA-256 of the signed event, or what the lookup said
 
 
 class ExecutionResult(BaseModel):

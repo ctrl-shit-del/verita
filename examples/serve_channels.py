@@ -25,6 +25,7 @@ stack = build_stack(provider_from_env(simulated=FunctionProvider(SimulatedModel(
                     embedder=embedder_from_env())
 app = stack.app
 Sweeper(stack.world.gateway).start()
+stack.world.disputes.notices.start(5)
 
 
 @app.get("/dev/sms")
@@ -45,5 +46,5 @@ def dev_refunds() -> list[dict[str, Any]]:
 @app.post("/dev/refunds/{refund_id}/{outcome}")
 def dev_settle(refund_id: str, outcome: str) -> dict[str, Any]:
     body, sig = stack.world.razorpay.settle(refund_id, outcome)
-    r = stack.client.post("/webhooks/razorpay", content=body, headers={"X-Razorpay-Signature": sig})
+    r = stack.client.post("/v1/webhooks/razorpay", content=body, headers={"X-Razorpay-Signature": sig})
     return {"webhook_status": r.status_code}

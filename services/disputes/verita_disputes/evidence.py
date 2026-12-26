@@ -15,6 +15,7 @@ import io
 import json
 from datetime import UTC, datetime
 from typing import Any
+from xml.sax.saxutils import escape
 
 from verita_gateway import Gateway, verify_chain
 from verita_gateway.evidence import EvidenceStore
@@ -36,11 +37,14 @@ def build_pack(case: Case, gateway: Gateway, evidence: EvidenceStore) -> dict[st
                  "transaction_date": str(case.txn_date) if case.txn_date else None, "status": case.status.value,
                  "resolution": case.resolution},
         "complaints": [c.model_dump(mode="json") for c in case.complaints],
+        "portal_complaints": [p.model_dump(mode="json") for p in case.portal_cases],
         "reconciliation": None if rec is None else {
             "outcome": rec.outcome.value, "rule": rec.rule, "statuses": rec.statuses,
             "sources_agree": rec.sources_agree, "findings": [f.model_dump() for f in rec.findings],
             "lines": [{"source": r.source, "file": r.file, "line": r.line, "file_sha256": r.file_sha256,
-                       "status": r.status, "amount": r.amount_paise / 100, "at": r.at} for r in rec.records]},
+                       "status": r.status, "amount": r.amount_paise / 100, "at": r.at, "also_in": r.also_in}
+                      for r in rec.records],
+            "unreadable_rows": [q.model_dump() for q in rec.quarantined]},
         "deadline": None if dl is None else {**dl.model_dump(mode="json")},
         "recommendation": case.recommendation.model_dump(mode="json") if case.recommendation else None,
         "decisions": [{
@@ -91,6 +95,11 @@ def pack_pdf(pack: dict[str, Any]) -> bytes:
         story += [table([["Source", "Status", "Amount", "File : line", "File SHA-256"]] + [
             [ln["source"], ln["status"], f"{ln['amount']:,.2f}", f"{ln['file']} : {ln['line']}",
              ln["file_sha256"][:16] + "…"] for ln in rec["lines"]], [22 * mm, 24 * mm, 22 * mm, 50 * mm, 58 * mm])]
+        if rec["unreadable_rows"]:
+            story += [Paragraph("Rows about this payment that couldn't be read", styles["Heading3"]),
+                      table([["Source", "File : line", "Reason"]] + [
+                          [q["source"], f"{q['file']} : {q['line']}", escape(q["reason"])]
+                          for q in rec["unreadable_rows"]])]
     dl = pack["deadline"]
     if dl:
         story += [Spacer(1, 4 * mm), Paragraph("Turnaround time", styles["Heading2"]),

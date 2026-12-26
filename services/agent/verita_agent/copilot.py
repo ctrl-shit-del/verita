@@ -209,7 +209,9 @@ class Copilot:
             if rq.request.subject == customer_id:
                 amount = rq.request.args.get("amount")
                 state = {"executed": "completed", "awaiting_approval": "waiting for approval",
-                         "escalated": "with our team", "rejected": "declined"}.get(rq.state.value, rq.state.value)
+                         "escalated": "with our team", "rejected": "declined",
+                         "reversed_by_provider": "not completed: it failed at the bank afterwards",
+                         }.get(rq.state.value, rq.state.value)
                 out.append((f"record:{rq.request.request_id}",
                             f"Your {rq.request.action.replace('_', ' ')} request"
                             f"{f' for Rs {amount}' if amount is not None else ''} is {state}."))

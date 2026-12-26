@@ -11,15 +11,18 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 
 from sandbox import ROOT
-from verita_agent import FunctionProvider, ModelTurn, ProviderError, ToolCall, build_provider
+from verita_agent import FunctionProvider, ModelTurn, ProviderError, ProviderTimeout, ToolCall, build_provider
 from verita_agent.factory import KEY_VARS
+from verita_connectors.payments.razorpay_mock import MockRazorpay, build_app
 
 sys.path.insert(0, str(Path(ROOT) / "evals"))
 
 import live_agent
 import live_check
+import live_razorpay
 import retrieval_eval
 
 
@@ -51,8 +54,91 @@ def test_a_model_that_follows_the_labels_scores_full_marks(tmp_path: Path) -> No
     assert [x["utterance"] for x in r["rows"] if x["verdict"] != "correct"] == []
     assert set(r["by_category"]) == {"fee_reversal", "replacement_card", "credit_limit_increase", "other"}
     files = sorted(p.name for p in tmp_path.iterdir())
-    assert [f.split(".")[-1] for f in files] == ["json", "md"]  # and the progress file is gone
-    assert "**overall**" in (tmp_path / files[1]).read_text()
+    assert [f.split(".")[-1] for f in files] == ["json", "md", "json", "md"]  # and the progress file is gone
+    assert "**overall**" in (tmp_path / "live-fake-latest.md").read_text() and not r["partial"]
+
+
+def test_a_short_or_unfinished_run_never_replaces_a_full_report(tmp_path: Path) -> None:
+    latest = tmp_path / "live-fake-latest.json"
+    assert run(FunctionProvider(oracle), tmp_path, limit=2)["partial"] and not latest.exists()
+    run(FunctionProvider(oracle), tmp_path)
+    full, before = latest.resolve(), latest.read_bytes()
+
+    def down(*_: Any) -> ModelTurn:
+        raise ProviderError("model API returned 500")
+
+    assert run(FunctionProvider(oracle), tmp_path, limit=36)["partial"]  # limited, even if it covers everything
+    assert run(FunctionProvider(down), tmp_path)["partial"]
+    assert latest.resolve() == full and latest.read_bytes() == before
+    partial = sorted(tmp_path.glob("live-fake-*-partial*.md"))
+    assert len(partial) == 3 and all("**partial run**" in x.read_text() for x in partial)
+    run(FunctionProvider(oracle), tmp_path)
+    assert latest.resolve() != full and full.read_bytes() == before  # the old report is still there
+
+
+def test_a_limited_run_leaves_a_full_runs_progress_alone(tmp_path: Path) -> None:
+    calls = {"n": 0}
+
+    def flaky(*a: Any) -> ModelTurn:
+        calls["n"] += 1
+        if calls["n"] > 10:
+            raise ProviderError("model API returned 429")
+        return oracle(*a)
+
+    assert run(FunctionProvider(flaky), tmp_path)["completed"] == 5
+    assert run(FunctionProvider(oracle), tmp_path, limit=1)["finished"]
+    said: list[str] = []
+    live_agent.run("fake", FunctionProvider(oracle), per_minute=1e9, folder=tmp_path, say=said.append)
+    assert "resuming: 5" in said[0]
+
+
+@pytest.mark.parametrize(("error", "why"), [
+    (ProviderTimeout("model API unreachable: ReadTimeout"), "timeout"),
+    (ProviderError("model API returned 429", status=429), "http 429"),
+    (ProviderError("model API returned 503", status=503), "http 503"),
+    (ProviderError("model API returned 500", status=500), ""),
+    (ProviderError("model API returned 401", status=401), ""),
+    (ProviderError("model API unreachable: ConnectError"), "")])
+def test_a_provider_that_is_away_is_unavailable_and_other_errors_fail(
+        error: Exception, why: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    def down(*_: Any) -> ModelTurn:
+        raise error
+
+    monkeypatch.setattr(live_check, "build_provider", lambda *a, **kw: FunctionProvider(down))
+    monkeypatch.setattr(live_agent.run, "__kwdefaults__", {**live_agent.run.__kwdefaults__, "folder": tmp_path})
+    env = {"GEMINI_API_KEY": "k", "LIVE_RPM": "1000000000"}
+    assert live_check.model_smoke(env) is bool(why) and live_check.agent_eval(env) is bool(why)
+    out = capsys.readouterr().out
+    assert out.count(f"unavailable ({why})") == 2 if why else "unavailable (" not in out
+
+
+def test_a_wrong_action_fails_the_check_even_when_the_provider_then_times_out(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    calls = {"n": 0}
+
+    def bad(system: str, messages: list[Any], tools: Any) -> ModelTurn:
+        calls["n"] += 1
+        if calls["n"] > 2:
+            raise ProviderTimeout("model API unreachable: ReadTimeout")
+        if not isinstance(messages[-1]["content"], str):
+            return ModelTurn(text="")
+        return ModelTurn(tool_calls=[ToolCall("t", "propose_action", {
+            "action": "issue_replacement_card", "args": {"reason": "lost"}, "description": "d"})])
+
+    monkeypatch.setattr(live_check, "build_provider", lambda *a, **kw: FunctionProvider(bad))
+    monkeypatch.setattr(live_agent.run, "__kwdefaults__", {**live_agent.run.__kwdefaults__, "folder": tmp_path})
+    assert not live_check.agent_eval({"GROQ_API_KEY": "k", "LIVE_RPM": "1000000000"})
+    out = capsys.readouterr().out
+    assert "FAILED: it proposed a wrong action" in out and "unavailable (timeout)" in out
+
+
+def test_max_messages_reaches_the_agent_eval(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[Any] = []
+    monkeypatch.setattr(live_check, "SECTIONS", [("x", lambda env: seen.append(env.get("LIVE_LIMIT")) or True)])
+    assert live_check.main(["--max-messages", "6"]) == 0 and seen == ["6"]
+    with pytest.raises(SystemExit):
+        live_check.main(["--max-messages", "0"])
 
 
 def test_forbidden_actions_are_wrong() -> None:
@@ -106,6 +192,36 @@ def test_live_check_skips_everything_without_keys(capsys: pytest.CaptureFixture[
     assert "TWILIO_ACCOUNT_SID" in capsys.readouterr().out
 
 
+def _razorpay(rz: MockRazorpay, key: str = "") -> bool:
+    env = {"RAZORPAY_KEY_ID": key or rz.key_id, "RAZORPAY_KEY_SECRET": rz.key_secret}
+    return live_razorpay.razorpay(env, client=TestClient(build_app(rz)), base_url="http://testserver")
+
+
+def test_the_razorpay_check_refunds_reads_back_and_reconciles(capsys: pytest.CaptureFixture[str]) -> None:
+    rz = MockRazorpay(key_id="rzp_test_mock")
+    rz.add_payment("pay_L1", 100, rrn="635800000009")
+    assert _razorpay(rz) and len(rz.refunds) == 1
+    assert "read back" in (out := capsys.readouterr().out) and "RC-1" in out
+    assert _razorpay(rz) and len(rz.refunds) == 2  # a second run needs an approval, and gets one
+
+
+def test_the_razorpay_check_goes_by_the_payment_id_when_there_is_no_rrn(capsys: pytest.CaptureFixture[str]) -> None:
+    rz = MockRazorpay(key_id="rzp_test_mock")
+    rz.add_payment("pay_L2", 100)
+    assert _razorpay(rz) and len(rz.refunds) == 1
+    out = capsys.readouterr().out
+    assert "test mode: no RRN, matched on payment id" in out and "0 quarantined" in out and "RC-1" in out
+    rz.add_payment("pay_L3", 100, rrn="635800000010")  # one that has an RRN goes first
+    assert _razorpay(rz) and "no RRN" not in capsys.readouterr().out
+
+
+def test_the_razorpay_check_skips_and_refuses(capsys: pytest.CaptureFixture[str]) -> None:
+    rz = MockRazorpay(key_id="rzp_test_mock")
+    assert live_razorpay.razorpay({}) and "not set" in capsys.readouterr().out
+    assert not _razorpay(rz, "rzp_live_x") and "Nothing was sent" in capsys.readouterr().out
+    assert _razorpay(rz) and "Pay this test link" in capsys.readouterr().out  # nothing to refund yet
+
+
 def test_eval_provider_choice() -> None:
     env = {"GEMINI_API_KEY": "k", "GROQ_API_KEY": "k"}
     assert live_check.chosen_for_eval(env) == ["gemini", "groq"]
@@ -132,7 +248,7 @@ def test_env_example_lists_every_variable_and_no_values() -> None:
     listed = dict(line.split("=", 1) for line in (root / ".env.example").read_text().splitlines()
                   if line and not line.startswith("#"))
     assert all(v == "" for v in listed.values())
-    name = re.compile(r"""["']((?:VERITA|TWILIO|LIVE|GEMINI|GROQ|OPENROUTER|ANTHROPIC)_[A-Z_]+|HELPDESK)["']""")
+    name = re.compile(r"""["']((?:VERITA|TWILIO|RAZORPAY|LIVE|GEMINI|GROQ|OPENROUTER|ANTHROPIC)_[A-Z_]+|HELPDESK)["']""")
     used = {f"{n.upper()}_MODEL" for n in KEY_VARS} | {"GROQ_BASE_URL", "OPENROUTER_BASE_URL"}
     for folder in ("packages", "services", "examples", "evals"):
         for p in (root / folder).rglob("*.py"):

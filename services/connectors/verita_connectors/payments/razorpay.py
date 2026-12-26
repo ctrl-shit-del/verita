@@ -15,28 +15,21 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import json
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 import httpx
 
-from verita_gateway import ExecutionResult, NotSent, PaidBack, ProviderCheck
+from verita_gateway import ExecutionResult, NotSent, PaidBack, ProviderCheck, ProviderReversal
 
 from ..transport import NOT_SENT_ERRORS, TRANSPORT_ERRORS, refused
+from .razorpay_source import API_BASE, PAYMENT_ID, RazorpayError, RazorpayReader
 
-API_BASE = "https://api.razorpay.com"
-_PAGE = 100  # the most Razorpay returns at once
 _IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9_-]{10,}$")
-
-
-class RazorpayError(Exception):
-    pass
 
 
 def to_paise(rupees: Any) -> int:
@@ -76,6 +69,8 @@ class RazorpayRefundConnector:
         self._speed = speed
         self._max_attempts = max_attempts
         self._sleep = sleep
+        self.reader = RazorpayReader(key_id, key_secret, base_url=base_url, client=self._client, sleep=sleep,
+                                     max_attempts=max_attempts)
 
     def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult:
         if not self._configured:
@@ -90,7 +85,7 @@ class RazorpayRefundConnector:
         except RazorpayError as exc:
             return ExecutionResult(ok=False, error=str(exc))
         payment_id = str(args.get("payment_id", ""))
-        if not re.fullmatch(r"pay_[A-Za-z0-9]+", payment_id):
+        if not PAYMENT_ID.fullmatch(payment_id):
             return ExecutionResult(ok=False, error="invalid payment id")
 
         headers = {"Authorization": self._auth, "Content-Type": "application/json",
@@ -137,36 +132,39 @@ class RazorpayRefundConnector:
     def check(self, action: str, args: dict[str, Any], idempotency_key: str) -> ProviderCheck | None:
         """Look for the refund this attempt would have created, by the key stored in its notes. Read only."""
         payment_id = str(args.get("payment_id", ""))
-        if action != "refund_payment" or not re.fullmatch(r"pay_[A-Za-z0-9]+", payment_id):
+        if action != "refund_payment" or not PAYMENT_ID.fullmatch(payment_id):
             return None
         try:
-            resp = self._client.get(f"{self._base}/v1/payments/{payment_id}/refunds", params={"count": _PAGE},
-                                    headers={"Authorization": self._auth})
-        except TRANSPORT_ERRORS as exc:
-            return ProviderCheck(found=None, detail=f"network: {type(exc).__name__}")
-        if resp.status_code != 200:
-            return ProviderCheck(found=None, detail=f"http {resp.status_code}")
-        items = resp.json().get("items", [])
+            items = self.reader.refunds_of(payment_id)
+        except RazorpayError as exc:
+            return ProviderCheck(found=None, detail=str(exc))
         for r in items:
             notes = r.get("notes")  # Razorpay sends [] when there are none
             if isinstance(notes, dict) and notes.get("verita_request") == idempotency_key:
                 failed = r.get("status") == "failed"  # created, but the bank refused it: no money moved
                 return ProviderCheck(found=not failed, reference=str(r["id"]), detail=str(r.get("status", "")))
-        if len(items) >= _PAGE:
-            return ProviderCheck(found=None, detail="too many refunds on this payment to be sure")
         return ProviderCheck(found=False, detail="no refund with this request's key")
+
+    def reversal(self, action: str, args: dict[str, Any], idempotency_key: str | None,
+                 reference: str | None) -> ProviderReversal | None:
+        """Whether this refund failed after Razorpay had accepted it. Raises when Razorpay doesn't answer."""
+        payment_id = str(args.get("payment_id", ""))
+        if action != "refund_payment" or not PAYMENT_ID.fullmatch(payment_id):
+            return None
+        for r in self.reader.refunds_of(payment_id):
+            notes = r.get("notes")
+            key = notes.get("verita_request") if isinstance(notes, dict) else None
+            ours = r["id"] == reference if reference else key is not None and key == idempotency_key
+            if ours and r.get("status") == "failed":
+                return ProviderReversal(reference=str(r["id"]), target=payment_id, amount=from_paise(int(r["amount"])),
+                                        key=key, proof="refund status: failed")
+        return None
 
     def paid_back(self, action: str, payment_id: str) -> list[PaidBack]:
         """Every refund Razorpay has for a payment, except failed ones. Raises when the list can't be read in full."""
-        if action != "refund_payment" or not re.fullmatch(r"pay_[A-Za-z0-9]+", payment_id):
+        if action != "refund_payment" or not PAYMENT_ID.fullmatch(payment_id):
             return []  # no such payment there
-        resp = self._client.get(f"{self._base}/v1/payments/{payment_id}/refunds", params={"count": _PAGE},
-                                headers={"Authorization": self._auth})
-        if resp.status_code != 200:
-            raise RazorpayError(f"could not list refunds: http {resp.status_code}")
-        items = resp.json()["items"]
-        if len(items) >= _PAGE:
-            raise RazorpayError("too many refunds on this payment to be sure")
+        items = self.reader.refunds_of(payment_id)  # partial and pending ones too
         out = []
         for r in items:
             if r.get("status") != "failed":
@@ -185,41 +183,18 @@ def sign_webhook(raw_body: bytes, secret: str) -> str:
 def verify_webhook(raw_body: bytes, signature: str | None, secret: str) -> bool:
     if not signature:
         return False
-    return hmac.compare_digest(sign_webhook(raw_body, secret), signature)
+    return hmac.compare_digest(sign_webhook(raw_body, secret).encode(), signature.encode())  # as text, "é" would raise
 
 
-@dataclass(frozen=True)
-class RefundEvent:
-    event: str  # refund.created | refund.processed | refund.failed | refund.speed_changed
-    refund_id: str
-    payment_id: str
-    amount: float  # rupees
-    status: str
-    speed_processed: str | None
-
-
-REFUND_EVENTS = {"refund.created", "refund.processed", "refund.failed", "refund.speed_changed"}
-
-
-def parse_refund_event(raw_body: bytes) -> RefundEvent | None:
-    doc = json.loads(raw_body)
-    if doc.get("event") not in REFUND_EVENTS:
-        return None
-    r = doc["payload"]["refund"]["entity"]
-    return RefundEvent(event=doc["event"], refund_id=str(r["id"]), payment_id=str(r.get("payment_id", "")),
-                       amount=from_paise(int(r.get("amount", 0))), status=str(r.get("status", "")),
-                       speed_processed=r.get("speed_processed"))
-
-
-def customer_message(ev: RefundEvent) -> str | None:
+def customer_message(event: str, amount: float) -> str | None:
     """What the customer is told for each refund state. Never 'refunded' before it is processed."""
-    amt = f"Rs {ev.amount:,.0f}" if ev.amount.is_integer() else f"Rs {ev.amount:,.2f}"
-    if ev.event == "refund.processed":
+    amt = f"Rs {amount:,.0f}" if float(amount).is_integer() else f"Rs {amount:,.2f}"
+    if event == "refund.processed":
         return f"Your refund of {amt} has been processed. It should reflect in your account shortly."
-    if ev.event == "refund.speed_changed":
+    if event == "refund.speed_changed":
         return (f"Update on your refund of {amt}: an instant refund wasn't possible, so it will reach your "
                 f"account in 5-7 working days.")
-    if ev.event == "refund.failed":
+    if event == "refund.failed":
         return (f"Your refund of {amt} couldn't be completed by the bank. Our team has been alerted and will "
                 f"sort this out with you.")
     return None  # refund.created: the customer was already told it was initiated

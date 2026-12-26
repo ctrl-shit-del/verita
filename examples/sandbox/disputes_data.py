@@ -61,10 +61,10 @@ def sample_files(base: date) -> dict[str, bytes]:
 def dispute_sources(clock: Callable[[], datetime] | None = None) -> Sources:
     s = Sources()
     files = sample_files(_yesterday(clock))
-    s.load_ledger("ledger_day.csv", files["ledger_day.csv"])
-    s.load_gateway("gateway_day.csv", files["gateway_day.csv"])
-    s.load_switch("switch_day.jsonl", files["switch_day.jsonl"])
-    s.load_settlement("settlement_day.csv", files["settlement_day.csv"])
+    s.load("ledger_day.csv", files["ledger_day.csv"])
+    s.load("gateway_day.csv", files["gateway_day.csv"])
+    s.load("switch_day.jsonl", files["switch_day.jsonl"])
+    s.load("settlement_day.csv", files["settlement_day.csv"])
     return s
 
 
@@ -84,7 +84,7 @@ def add_settlement(sources: Sources, utr: str, credit_status: str) -> None:
     base = next(r for r in sources.records if r.utr == utr and r.source == "ledger")
     data = f"utr,rrn,amount,credit_status,settlement_date\n{utr},,{base.amount_paise / 100:.2f},{credit_status}," \
            f"{date.today()}".encode()
-    sources.load_settlement(f"settlement_late_{utr}.csv", data)
+    sources.load(f"settlement_late_{utr}.csv", data)
 
 
 def synthetic_cases(sources: Sources, n: int, *, base: date, start: int = 5000, amount: str = "400.00",
@@ -102,10 +102,10 @@ def synthetic_cases(sources: Sources, n: int, *, base: date, start: int = 5000, 
         gw.append(f"{utr},,{amount},FAILED,{base}T09:00:05+05:30")
         sw.append(json.dumps({"utr": utr, "amount": amount, "resp_code": "U30", "ts": f"{base}T09:00:04+05:30"}))
         settle.append(f"{utr},,{amount},R,{base + timedelta(days=1)}")
-    sources.load_ledger(f"ledger_synth_{start}.csv", "\n".join(lines).encode())
-    sources.load_gateway(f"gateway_synth_{start}.csv", "\n".join(gw).encode())
-    sources.load_switch(f"switch_synth_{start}.jsonl", "\n".join(sw).encode())
-    sources.load_settlement(f"settlement_synth_{start}.csv", "\n".join(settle).encode())
+    sources.load(f"ledger_synth_{start}.csv", "\n".join(lines).encode())
+    sources.load(f"gateway_synth_{start}.csv", "\n".join(gw).encode())
+    sources.load(f"switch_synth_{start}.jsonl", "\n".join(sw).encode())
+    sources.load(f"settlement_synth_{start}.csv", "\n".join(settle).encode())
     return utrs
 
 

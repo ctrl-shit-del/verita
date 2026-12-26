@@ -34,6 +34,10 @@ class ProviderError(Exception):
         self.status, self.code = status, code
 
 
+class ProviderTimeout(ProviderError):
+    """The model API didn't answer in time."""
+
+
 _deadline: ContextVar[float | None] = ContextVar("verita_model_deadline", default=None)
 
 

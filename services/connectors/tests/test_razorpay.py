@@ -10,11 +10,11 @@ from verita_connectors.payments import (
     RazorpayError,
     RazorpayRefundConnector,
     customer_message,
-    parse_refund_event,
     to_paise,
     verify_webhook,
 )
 from verita_connectors.payments.razorpay_mock import MockRazorpay, build_app
+from verita_connectors.payments.webhook_router import parse_event
 from verita_gateway import NotSent
 
 KEY = "req_0123456789abcdef"
@@ -103,18 +103,18 @@ def test_webhook_signature_and_events() -> None:
     assert verify_webhook(body, sig, rz.webhook_secret)
     assert not verify_webhook(body, sig, "wrong-secret")
     assert not verify_webhook(body.replace(b"40000", b"4000000"), sig, rz.webhook_secret)
-    ev = parse_refund_event(body)
+    ev = parse_event(body)
     assert ev and ev.event == "refund.processed" and ev.amount == 400.0
-    assert "has been processed" in (customer_message(ev) or "")
+    assert "has been processed" in (customer_message(ev.event, ev.amount) or "")
 
 
 def test_failed_and_speed_changed_messages() -> None:
     conn, rz, _ = setup()
     a = conn.execute("refund_payment", {"payment_id": "pay_A1", "amount": 400}, KEY)
-    slow = parse_refund_event(rz.settle(a.reference or "", "speed_changed")[0])
-    assert slow and "5-7 working days" in (customer_message(slow) or "")
-    failed = parse_refund_event(rz.settle(a.reference or "", "failed")[0])
-    assert failed and "team has been alerted" in (customer_message(failed) or "")
+    slow = parse_event(rz.settle(a.reference or "", "speed_changed")[0])
+    assert slow and "5-7 working days" in (customer_message(slow.event, slow.amount) or "")
+    failed = parse_event(rz.settle(a.reference or "", "failed")[0])
+    assert failed and "team has been alerted" in (customer_message(failed.event, failed.amount) or "")
 
 
 # ---- status check ------------------------------------------------------------------------
@@ -136,13 +136,21 @@ def test_check_admits_when_it_cannot_tell() -> None:
     _, rz, _ = setup()
     wrong = RazorpayRefundConnector(rz.key_id, "nope", base_url="http://testserver", client=TestClient(build_app(rz)))
     res = wrong.check("refund_payment", {"payment_id": "pay_A1"}, KEY)
-    assert res is not None and res.found is None and res.detail == "http 401"
-    rz.refunds = {f"r{i}": {"id": f"r{i}", "payment_id": "pay_A1", "notes": []} for i in range(100)}
+    assert res is not None and res.found is None and "http 401" in res.detail
     conn = RazorpayRefundConnector(rz.key_id, rz.key_secret, base_url="http://testserver",
                                    client=TestClient(build_app(rz)))
-    full = conn.check("refund_payment", {"payment_id": "pay_A1"}, KEY)
-    assert full is not None and full.found is None
     assert conn.check("something_else", {}, KEY) is None
+
+
+def test_check_looks_through_every_page() -> None:
+    conn, _, _ = setup()
+    conn.execute("refund_payment", {"payment_id": "pay_A1", "amount": 1}, KEY)
+    for i in range(250):
+        conn.execute("refund_payment", {"payment_id": "pay_A1", "amount": 1}, f"req_{i:010d}")
+    found = conn.check("refund_payment", {"payment_id": "pay_A1"}, KEY)  # the oldest, so on the last page
+    missing = conn.check("refund_payment", {"payment_id": "pay_A1"}, "req_not_there")
+    assert found is not None and found.found and missing is not None and missing.found is False
+    assert len(conn.paid_back("refund_payment", "pay_A1")) == 251
 
 
 # ---- not sent, refused, or unknown -------------------------------------------------------------

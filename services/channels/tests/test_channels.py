@@ -32,7 +32,7 @@ def last(stack: Stack, wa_id: str = ASHA) -> str:
 
 def razorpay_event(stack: Stack, refund_id: str, outcome: str, *, signature: str | None = None) -> int:
     body, sig = stack.world.razorpay.settle(refund_id, outcome)
-    return stack.client.post("/webhooks/razorpay", content=body,
+    return stack.client.post("/v1/webhooks/razorpay", content=body,
                              headers={"X-Razorpay-Signature": signature or sig}).status_code
 
 
@@ -82,7 +82,7 @@ def test_small_refund_then_processed_webhook_notifies_customer(s: Stack) -> None
     assert razorpay_event(s, rid, "processed") == 200
     assert "has been processed" in last(s)
     kinds = [r.kind for r in s.world.evidence.records(TENANT)]
-    assert kinds[-1] == "external_status"
+    assert kinds[-2:] == ["external_status", "webhook_received"]
     assert verify_chain(s.world.evidence.records(TENANT), s.world.evidence.payloads(TENANT)).ok
 
 

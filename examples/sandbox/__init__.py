@@ -93,6 +93,10 @@ class Directory:
         c = self.data.get(customer_id)
         return str(c["profile"]["phone"]) if c else None
 
+    def email_of(self, customer_id: str) -> str | None:
+        c = self.data.get(customer_id)
+        return str(c["profile"]["email"]) if c else None
+
     def customer_by_phone(self, wa_id: str) -> str | None:
         return next((cid for cid, c in self.data.items() if c["profile"].get("phone") == wa_id), None)
 
@@ -171,6 +175,10 @@ class HistoryUpdatingConnector:
         ask = getattr(self.inner, "check", None)
         return ask(action, args, idempotency_key) if ask else None
 
+    def reversal(self, action: str, args: dict[str, Any], idempotency_key: str | None, reference: str | None) -> Any:
+        ask = getattr(self.inner, "reversal", None)
+        return ask(action, args, idempotency_key, reference) if ask else None
+
     def paid_back(self, action: str, payment_id: str) -> list[PaidBack]:
         found: list[PaidBack] = self.inner.paid_back(action, payment_id)
         return found
@@ -193,13 +201,13 @@ class World:
     razorpay: Any = None  # MockRazorpay when payments="razorpay"
     disputes: Any = None  # verita_disputes.DisputeService
     dispute_ops: Any = None  # MockPaymentOps
-    dispute_portal: Any = None  # MockDisputePortal
+    dispute_portal: Any = None  # MockDisputePortal, or the `portal` passed in
 
 
 def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None, payments: str = "sandbox", *,
                 tenant: str = TENANT, pg_dsn: str | None = None, reuse: World | None = None,
                 dispute_clock: Any = None, embedder: Any = None, audit: Any = None,
-                directory: Any = None, extra_policies: tuple[str, ...] = (),
+                portal: Any = None, directory: Any = None, extra_policies: tuple[str, ...] = (),
                 actions: dict[str, Any] | None = None, **runtime_kw: Any) -> World:
     """Build the sandbox. `pg_dsn` puts the gateway's state in Postgres; `reuse` keeps the previous world's
     directory, helpdesk and mock providers, which is how tests simulate a server restart. `directory`,
@@ -255,7 +263,7 @@ def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None
     # disputes: sample settlement files, mock back office and dispute portal
     sources = reuse.disputes.sources if reuse and reuse.disputes else dispute_sources(clock=dispute_clock)
     ops = reuse.dispute_ops if reuse and reuse.dispute_ops else MockPaymentOps(on_reversal=_post_reversal(sources))
-    portal = reuse.dispute_portal if reuse and reuse.dispute_portal else MockDisputePortal()
+    portal = reuse.dispute_portal if reuse and reuse.dispute_portal else portal or MockDisputePortal()
     holder: dict[str, Any] = {}
     gateway = Gateway(
         registries={tenant: reg}, store=store, evidence=evidence, signer=signer,
@@ -274,7 +282,7 @@ def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None
         case_store = PostgresCaseStore(pg_dsn)
     disputes = DisputeService(tenant_id=tenant, gateway=gateway, sources=sources,
                               tat=TatTable.load(ROOT / "policies" / "regulatory" / "rbi-dpcp-2026.yaml"),
-                              store=case_store, clock=dispute_clock, audit=audit)
+                              store=case_store, clock=dispute_clock, audit=audit, portal=portal)
     holder[tenant] = disputes
     toolbox = Toolbox(gateway=gateway, directory=directory, helpdesk=hconn,
                       knowledge=HybridRetriever.build(ARTICLES, embedder), allowed_actions=set(offered),

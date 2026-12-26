@@ -1,0 +1,52 @@
+{
+ "entity": "collection",
+ "count": 1,
+ "items": [
+  {
+   "acquirer_data": {
+    "auth_code": "521694"
+   },
+   "amount": 10000,
+   "amount_refunded": 100,
+   "bank": null,
+   "captured": true,
+   "card": {
+    "emi": false,
+    "entity": "card",
+    "id": "card_UGg8JBneBo094B",
+    "international": false,
+    "issuer": "UTIB",
+    "last4": "1111",
+    "name": "",
+    "network": "MasterCard",
+    "sub_type": "consumer",
+    "token_iin": "411111",
+    "type": "credit"
+   },
+   "card_id": "card_UGg8JBneBo094B",
+   "contact": "+919000090000",
+   "created_at": 1798288818,
+   "currency": "INR",
+   "description": "Test Transaction",
+   "email": "void@razorpay.com",
+   "entity": "payment",
+   "error_code": null,
+   "error_description": null,
+   "error_reason": null,
+   "error_source": null,
+   "error_step": null,
+   "fee": 220,
+   "id": "pay_UGg8IxkPWfy71D",
+   "international": false,
+   "invoice_id": null,
+   "method": "card",
+   "notes": [],
+   "order_id": "order_UGg25JQwL5hRHZ",
+   "refund_status": "partial",
+   "status": "captured",
+   "tax": 0,
+   "vpa": null,
+   "wallet": null
+  }
+ ]
+}

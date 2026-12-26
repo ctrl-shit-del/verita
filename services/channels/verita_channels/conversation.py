@@ -16,6 +16,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import re
 import time
 from collections.abc import Callable
@@ -25,8 +26,10 @@ from typing import Any, Protocol
 from verita_agent import AgentReply, AgentRuntime, Session
 from verita_gateway import InvalidTransition, RequestState
 
-from .otp import OtpService, SmsError, VerifyResult
+from .otp import OtpService, SmsError, SmsSender, VerifyResult
 from .stores import ConversationStore, InMemoryConversationStore, InMemoryOutboxStore, OutboxStore
+
+log = logging.getLogger("verita.channels")
 
 CODE = re.compile(r"^\s*(\d{6})\s*$")
 RESEND = {"resend code", "resend", "resend_otp", "send again"}
@@ -71,6 +74,16 @@ class WhatsAppOutbox:
             self._wa.send_buttons(user_key, message.text, message.buttons[:3])
         else:
             self._wa.send_text(user_key, message.text)
+
+
+class SmsOutbox:
+    """Plain text to a phone number, for messages the customer is owed. Nobody chats with us by SMS."""
+
+    def __init__(self, sender: SmsSender) -> None:
+        self._sender = sender
+
+    def deliver(self, user_key: str, message: OutMessage, *, proactive: bool = False) -> None:
+        self._sender.send(user_key, message.text)
 
 
 # ---- widget identity tokens ----------------------------------------------------------------
@@ -130,6 +143,7 @@ class ConversationService:
                  phone_of: Callable[[str], str | None], outboxes: dict[str, Outbox],
                  whatsapp_customer: Callable[[str], str | None] | None = None,
                  email_customer: Callable[[str], str | None] | None = None,
+                 email_of: Callable[[str], str | None] | None = None,
                  store: ConversationStore | None = None) -> None:
         self.tenant_id = tenant_id
         self.runtime = runtime
@@ -139,6 +153,7 @@ class ConversationService:
         self.outboxes = outboxes
         self.whatsapp_customer = whatsapp_customer
         self.email_customer = email_customer
+        self.email_of = email_of
         self.store: ConversationStore = store or InMemoryConversationStore()
 
     # -- entry points --
@@ -258,11 +273,48 @@ class ConversationService:
         self.outboxes[target[0]].deliver(target[1], OutMessage(text, meta={"request_id": request_id}), proactive=True)
         return True
 
+    # -- messages from another service (verita_disputes.Notices) --
+    @property
+    def channels(self) -> set[str]:
+        return set(self.outboxes)
+
+    def address_for(self, channel: str, reference: str, customer_id: str) -> str | None:
+        """Where this customer reads a channel: the conversation `reference` (a session id) belongs to, or else the
+        address on their account. Never a conversation of someone else."""
+        if channel not in self.outboxes:
+            return None
+        target = self.store.target(reference)
+        if target is not None and target[0] == channel:
+            loaded = self.store.load(*target)
+            if loaded is not None and loaded[0].customer_id == customer_id:
+                return target[1]
+        if channel == "widget":
+            return customer_id
+        if channel == "email":
+            return self.email_of(customer_id) if self.email_of else None
+        return self.phone_of(customer_id)
+
+    def tell(self, channel: str, address: str, customer_id: str, text: str, *, reference: str) -> None:
+        """Send a message and keep it in the conversation, so the customer's next message builds on it. Raises when it
+        wasn't sent."""
+        with self.store.lock(channel, address):
+            conv = self._conv(channel, address, customer_id)
+            self.outboxes[channel].deliver(address, OutMessage(text, meta={"reference": reference}), proactive=True)
+            try:
+                if not conv.session.messages:  # models expect the customer to speak first
+                    conv.session.messages.append({"role": "user", "content": "(I reported a problem earlier.)"})
+                conv.session.messages.append({"role": "assistant", "content": text})
+                self.store.save(channel, address, conv.session, conv.awaiting_code_for)
+            except Exception as exc:  # it was sent: an error here would send it twice
+                log.warning("sent message not kept: %s", type(exc).__name__)
+
     # -- internals --
     def _conv(self, channel: str, user_key: str, customer_id: str) -> _Conv:
         loaded = self.store.load(channel, user_key)
         if loaded is None or loaded[0].customer_id != customer_id:
-            return _Conv(Session(tenant_id=self.tenant_id, customer_id=customer_id, channel=channel), channel, user_key)
+            session = Session(tenant_id=self.tenant_id, customer_id=customer_id, channel=channel)
+            self.store.watch(session.session_id, channel, user_key)
+            return _Conv(session, channel, user_key)
         return _Conv(loaded[0], channel, user_key, loaded[1])
 
     def _after_reply(self, conv: _Conv, reply: AgentReply) -> list[OutMessage]:

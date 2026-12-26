@@ -6,8 +6,9 @@ from .stores import (
     PostgresGovernanceStore,
     PostgresNonceStore,
     PostgresRequestStore,
+    PostgresWebhookEvents,
     migrate,
 )
 
 __all__ = ["PostgresDocStore", "PostgresEvidenceStore", "PostgresGovernanceStore", "PostgresNonceStore",
-           "PostgresRequestStore", "migrate"]
+           "PostgresRequestStore", "PostgresWebhookEvents", "migrate"]

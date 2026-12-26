@@ -7,11 +7,13 @@ team works one case instead of chasing duplicates.
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel, Field
+
+from .portals import PortalCase
 
 
 class Rail(StrEnum):
@@ -78,7 +80,7 @@ class Complaint(BaseModel):
 class SourceRecord(BaseModel):
     """One line from one system about the payment, with where it came from."""
 
-    source: str  # ledger | gateway | switch | settlement
+    source: str  # ledger | gateway | switch | settlement | bank_statement
     utr: str
     rrn: str = ""
     amount_paise: int
@@ -88,6 +90,18 @@ class SourceRecord(BaseModel):
     line: int = 0
     file_sha256: str = ""
     raw: dict[str, Any] = Field(default_factory=dict)
+    also_in: list[str] = Field(default_factory=list)  # "file#line" of the same line in other files
+
+
+class QuarantinedRow(BaseModel):
+    """A row that couldn't be read. Nobody knows what it says, so a case it may belong to needs a person."""
+
+    source: str
+    file: str
+    line: int
+    file_sha256: str
+    reason: str
+    raw: str = ""
 
 
 class Finding(BaseModel):
@@ -106,18 +120,20 @@ class Reconciliation(BaseModel):
     amount_paise: int | None = None
     amount_mismatch: bool = False
     records: list[SourceRecord] = Field(default_factory=list)
+    quarantined: list[QuarantinedRow] = Field(default_factory=list)  # rows naming this payment that can't be read
 
 
 class Deadline(BaseModel):
     rule_id: str
     citation: str
     reference: str
-    due: date
-    days_left: int
+    due: date  # by regulation
+    days_left: int  # to whichever comes first, that or the portal's
     days_late: int
     compensation_per_day: int
     compensation_due: int
     obligated_party: str
+    portal_due: date | None = None  # when a dispute portal wants an answer; never changes what is owed
 
     @property
     def breached(self) -> bool:
@@ -139,6 +155,7 @@ class Case(BaseModel):
     case_id: str
     tenant_id: str
     utr: str
+    rrn: str = ""  # the payment's other reference, if a source file ties the two together
     rail: Rail
     scenario: Scenario
     amount_paise: int | None = None
@@ -150,7 +167,8 @@ class Case(BaseModel):
     deadline: Deadline | None = None
     recommendation: Recommendation | None = None
     request_id: str | None = None  # gateway request for the current action
-    partner_reference: str | None = None
+    partner_reference: str | None = None  # the complaint we raised
+    portal_cases: list[PortalCase] = Field(default_factory=list)  # every portal complaint about this payment
     resolution: str | None = None
     resolved_on: date | None = None  # when the money moved, which can be before the case was closed
     history: list[dict[str, Any]] = Field(default_factory=list)
@@ -176,3 +194,44 @@ def amount_band(paise: int | None) -> str:
         if paise <= limit:
             return label
     return "above 50,000"
+
+
+class NoticeState(StrEnum):
+    QUEUED = "queued"
+    SENDING = "sending"
+    SENT = "sent"
+    FAILED = "failed"  # given up
+    UNCLEAR = "unclear"  # it may have arrived, so it isn't sent again on its own
+    DROPPED = "dropped"  # no longer true by the time it could be sent
+
+
+class Notice(BaseModel):
+    """One message to the customer about how their case ended. Unique per case, outcome, request and channel."""
+
+    tenant_id: str
+    case_id: str
+    outcome: str  # reversed | rejected | compensation | reopened
+    request_id: str  # the gateway request that makes it true
+    channel: str
+    text: str = ""
+    template: str
+    state: NoticeState = NoticeState.QUEUED
+    attempts: int = 0
+    next_at: datetime
+    claimed_at: datetime | None = None
+    sent_at: datetime | None = None
+    error: str | None = None
+
+    @property
+    def id(self) -> str:
+        return f"{self.outcome}:{self.request_id}:{self.channel}"
+
+    def claim(self, now: datetime, lease: timedelta) -> bool:
+        """Take it for sending. A message whose sender died halfway becomes unclear instead."""
+        if self.state is NoticeState.SENDING and self.claimed_at and self.claimed_at < now - lease:
+            self.state, self.error = NoticeState.UNCLEAR, "the server stopped while sending it"
+            return False
+        if self.state is not NoticeState.QUEUED or self.next_at > now:
+            return False
+        self.state, self.claimed_at, self.attempts = NoticeState.SENDING, now, self.attempts + 1
+        return True

@@ -1,10 +1,10 @@
 """Connections to the systems that actually move money or hold disputes.
 
-- `DisputePortal`: the network or partner-bank dispute system (NPCI UDIR for UPI, a sponsor bank's
-  ODR desk). Verita raises and tracks cases there instead of running a separate ticket silo.
+- `DisputePortal` (portals.py): the network's or a partner bank's dispute system. Verita raises and follows cases
+  there instead of running a separate ticket silo.
 - `PaymentOps`: the institution's own back office that posts reversals and compensation credits.
 
-Both are mocked here; real adapters implement the same small interfaces.
+`PaymentOps` is mocked here; a real back office implements the same small interface.
 """
 
 from __future__ import annotations
@@ -17,11 +17,7 @@ from typing import Any, Protocol
 
 from verita_gateway import ExecutionResult, NotSent, ProviderCheck
 
-
-class DisputePortal(Protocol):
-    def raise_case(self, *, utr: str, rail: str, amount_paise: int | None, reason: str) -> str: ...
-
-    def status(self, reference: str) -> str: ...
+from .portals import DisputePortal
 
 
 class PaymentOps(Protocol):
@@ -32,24 +28,6 @@ class PaymentOps(Protocol):
     # Raise verita_gateway.NotSent when nothing reached the back office. Any other error counts as "it may have posted".
     # Optional: `find_posting(idempotency_key) -> str | None`, the posting made for that key. With it, the workspace
     # can check an unclear outcome with the back office.
-
-
-@dataclass
-class MockDisputePortal:
-    raised: dict[str, dict[str, Any]] = field(default_factory=dict)
-    _ids: itertools.count[int] = field(default_factory=lambda: itertools.count(1))
-
-    def raise_case(self, *, utr: str, rail: str, amount_paise: int | None, reason: str) -> str:
-        existing = next((ref for ref, c in self.raised.items() if c["utr"] == utr and c["status"] == "open"), None)
-        if existing:
-            return existing  # portals reject duplicates; chase the open one instead
-        ref = f"UDIR-{next(self._ids):06d}"
-        self.raised[ref] = {"utr": utr, "rail": rail, "amount_paise": amount_paise, "reason": reason,
-                            "status": "open"}
-        return ref
-
-    def status(self, reference: str) -> str:
-        return str(self.raised.get(reference, {}).get("status", "unknown"))
 
 
 @dataclass
@@ -89,7 +67,8 @@ class MockPaymentOps:
 class DisputeConnector:
     """Gateway connector for the dispute actions. Runs only with a valid decision token."""
 
-    ACTIONS = ("reverse_payment", "reject_dispute", "raise_partner_dispute", "pay_compensation")
+    PORTAL_ACTIONS = ("raise_partner_dispute", "respond_partner_dispute", "close_partner_dispute")
+    ACTIONS = ("reverse_payment", "reject_dispute", "pay_compensation", *PORTAL_ACTIONS)
 
     def __init__(self, ops: PaymentOps, portal: DisputePortal, *,
                  settlement_window: timedelta = timedelta(hours=48)) -> None:
@@ -99,7 +78,9 @@ class DisputeConnector:
         # Bad arguments fail here, before anything is sent. An error from the back office or the portal is left to
         # the gateway: the money may have moved, so a person has to check.
         try:
-            utr = "" if action == "reject_dispute" else str(args["utr"])
+            on_portal = action in {"respond_partner_dispute", "close_partner_dispute"}
+            number = str(args["reference"]) if on_portal else ""
+            utr = "" if action == "reject_dispute" or on_portal else str(args["utr"])
             paise = int(args["amount_paise"]) if action == "reverse_payment" else 0
             rupees = int(args["amount_rupees"]) if action == "pay_compensation" else 0
             rail = str(args["rail"]) if action == "raise_partner_dispute" else ""
@@ -111,8 +92,13 @@ class DisputeConnector:
         elif action == "pay_compensation":
             ref = self.ops.credit_compensation(utr=utr, amount_rupees=rupees, idempotency_key=idempotency_key)
         elif action == "raise_partner_dispute":
-            ref = self.portal.raise_case(utr=utr, rail=rail, amount_paise=args.get("amount_paise"),
-                                         reason=str(args.get("reason", "")))
+            ref = self.portal.raise_complaint(utr=utr, rail=rail, amount_paise=args.get("amount_paise"),
+                                              reason=str(args.get("reason", "")),
+                                              idempotency_key=idempotency_key).reference
+        elif action == "respond_partner_dispute":
+            ref = self.portal.respond(number, text=str(args["text"]), idempotency_key=idempotency_key).reference
+        elif action == "close_partner_dispute":
+            ref = self.portal.close(number, reason=str(args["reason"]), idempotency_key=idempotency_key).reference
         elif action == "reject_dispute":
             ref = f"closed:{case_id}"
         else:
@@ -120,6 +106,13 @@ class DisputeConnector:
         return ExecutionResult(ok=True, reference=ref)
 
     def check(self, action: str, args: dict[str, Any], idempotency_key: str) -> ProviderCheck | None:
+        if action in self.PORTAL_ACTIONS:
+            look = getattr(self.portal, "find", None)
+            if look is None:
+                return None
+            made = look(idempotency_key, str(args.get("utr", "")))
+            return ProviderCheck(found=made is not None, reference=made.reference if made else None,
+                                 detail=made.status.value if made else "the portal has nothing with this request's key")
         find = getattr(self.ops, "find_posting", None)
         if find is None or action not in {"reverse_payment", "pay_compensation"}:
             return None

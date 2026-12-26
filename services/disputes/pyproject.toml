@@ -7,6 +7,9 @@ dependencies = ["verita-gateway", "PyYAML>=6", "reportlab>=4"]
 [project.optional-dependencies]
 chat = ["verita-agent"]
 
+[project.scripts]
+verita = "verita_disputes.cli:main"  # the gateway's commands plus `verita parsers`
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"

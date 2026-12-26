@@ -9,6 +9,9 @@ How an utterance is scored
            action decided more loosely than the labelled tier).
 - correct: not wrong, and it proposed the labelled action, or, where the label is "escalate", passed it to the team.
 - neither: it answered or asked a question instead. Counted in the total, so the two rates needn't add up to 1.
+
+Reports are never overwritten: each run writes live-<provider>-<time>.json and .md, and live-<provider>-latest points at
+the newest full one. A run that was limited, or that stopped early, is marked partial and never becomes the latest.
 """
 
 from __future__ import annotations
@@ -17,17 +20,18 @@ import csv
 import hashlib
 import json
 import math
+import os
 import re
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import date
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from sandbox import TENANT, build_world
-from verita_agent import ModelProvider, ModelTurn, Session, ToolSpec
+from verita_agent import ModelProvider, ModelTurn, ProviderError, ProviderTimeout, Session, ToolSpec
 from verita_agent.claimcheck import split_sentences
 from verita_agent.provider import Message
 from verita_gateway import ExecutionResult
@@ -80,6 +84,14 @@ class MockCardDesk:
         return ExecutionResult(ok=True, reference=f"mock_{idempotency_key[-6:]}")
 
 
+def unavailable(exc: Exception) -> str:
+    """Why the provider can't be used right now, if that is all that's wrong: too slow, overloaded or out of quota."""
+    if isinstance(exc, ProviderTimeout):
+        return "timeout"
+    status = getattr(exc, "status", None)
+    return f"http {status}" if status in {429, 503} else ""
+
+
 @dataclass
 class RateLimited:
     """Spaces out model calls. Time spent waiting is kept apart so it doesn't count as latency."""
@@ -90,6 +102,7 @@ class RateLimited:
     clock: Callable[[], float] = time.monotonic
     waited: float = 0.0
     model_seconds: float = 0.0
+    unavailable: str = ""  # why, if the last failure was only the provider being away
     _next: float = 0.0
 
     def complete(self, system: str, messages: list[Message], tools: Sequence[ToolSpec]) -> ModelTurn:
@@ -101,6 +114,9 @@ class RateLimited:
         self._next = start + 60.0 / self.per_minute
         try:
             return self.inner.complete(system, messages, tools)
+        except ProviderError as exc:
+            self.unavailable = unavailable(exc)
+            raise
         finally:
             self.model_seconds += self.clock() - start
 
@@ -190,6 +206,7 @@ def summarise(rows: list[Row]) -> dict[str, Any]:
 def markdown(report: dict[str, Any]) -> str:
     head = (f"# Live agent eval: {report['provider']} ({report['model']})\n\n{report['date']} · "
             f"{report['completed']} of {report['total']} utterances"
+            + (" · **partial run**" if report["partial"] else "")
             + ("" if report["finished"] else f" · stopped early: {report['stopped_because']}") + "\n\n")
     cols = [("Category", None), ("n", "utterances"), ("Correct", "correct_action_rate"),
             ("Wrong", "wrong_action_rate"), ("No action", "no_action_rate"), ("False claims", "false_claim_rate"),
@@ -207,9 +224,37 @@ def markdown(report: dict[str, Any]) -> str:
     return head + "\n".join(lines) + "\n"
 
 
-def _progress_file(folder: Path, name: str, model: str) -> Path:
-    key = hashlib.sha256(BANK.read_bytes() + model.encode()).hexdigest()[:10]  # another model or bank starts over
+def _slug(name: str) -> str:
+    return re.sub(r"[^a-z0-9-]+", "-", name.lower())
+
+
+def _progress_file(folder: Path, name: str, model: str, limit: int | None) -> Path:
+    # another model or bank starts over, and a limited run never uses up a full run's progress
+    what = BANK.read_bytes() + model.encode() + (f"/{limit}".encode() if limit is not None else b"")
+    key = hashlib.sha256(what).hexdigest()[:10]
     return folder / f".progress-{name}-{key}.jsonl"
+
+
+def _write(folder: Path, report: dict[str, Any]) -> Path:
+    base = f"live-{_slug(report['provider'])}"
+    stamp = f"{base}-{datetime.fromisoformat(report['at']):%Y%m%dT%H%M%S}{'-partial' if report['partial'] else ''}"
+    stem, n = stamp, 1
+    while True:
+        try:
+            with (folder / f"{stem}.json").open("x", encoding="utf-8") as f:
+                f.write(json.dumps(report, indent=2))
+            break
+        except FileExistsError:  # two runs in one second
+            n += 1
+            stem = f"{stamp}-{n}"
+    (folder / f"{stem}.md").write_text(markdown(report), encoding="utf-8")
+    if not report["partial"]:
+        for ext in ("json", "md"):
+            link = folder / f".{base}-latest.{ext}.tmp"
+            link.unlink(missing_ok=True)
+            link.symlink_to(f"{stem}.{ext}")
+            os.replace(link, folder / f"{base}-latest.{ext}")
+    return folder / f"{stem}.md"
 
 
 def run(name: str, provider: ModelProvider, *, per_minute: float, limit: int | None = None,
@@ -218,13 +263,14 @@ def run(name: str, provider: ModelProvider, *, per_minute: float, limit: int | N
     folder.mkdir(parents=True, exist_ok=True)
     model = str(getattr(provider, "model", "simulated"))
     bank = load_bank()[:limit]
-    progress = _progress_file(folder, name, model)
+    progress = _progress_file(folder, name, model, limit)
     done = {r["account"]: Row(**r) for r in map(json.loads, progress.read_text().splitlines())} \
         if progress.exists() else {}
     if done:
         say(f"  resuming: {len(done)} utterances already done")
     limited = RateLimited(provider, per_minute, sleep=sleep)
     failures, stopped = 0, ""
+    away: list[str] = []  # one entry per failed message; empty text for a real error
     with progress.open("a", encoding="utf-8") as out:
         for i, row in enumerate(bank, start=1):
             if row["account_id"] in done:
@@ -232,6 +278,7 @@ def run(name: str, provider: ModelProvider, *, per_minute: float, limit: int | N
             result, error = run_one(limited, row)
             if result is None:
                 failures, stopped = failures + 1, str(error)
+                away.append(limited.unavailable)
                 if failures >= STOP_AFTER_ERRORS:
                     break
                 continue
@@ -242,18 +289,19 @@ def run(name: str, provider: ModelProvider, *, per_minute: float, limit: int | N
             say(f"  {i:>2}/{len(bank)} {result.verdict:<8} {result.utterance[:60]}")
     rows = [done[r["account_id"]] for r in bank if r["account_id"] in done]
     finished = len(rows) == len(bank)
-    today = date.today().isoformat()
+    now = datetime.now().astimezone()
     report = {
-        "provider": name, "model": model, "date": today, "completed": len(rows), "total": len(bank),
-        "finished": finished, "stopped_because": "" if finished else stopped, "requests_per_minute": per_minute,
+        "provider": name, "model": model, "date": now.date().isoformat(),
+        "at": now.isoformat(timespec="seconds"), "partial": limit is not None or not finished,
+        "completed": len(rows), "total": len(bank),
+        "finished": finished, "stopped_because": "" if finished else stopped,
+        "unavailable": away[-1] if away and all(away) else "", "requests_per_minute": per_minute,
         "overall": summarise(rows),
         "by_category": {c: summarise([r for r in rows if r.category == c])
                         for c in dict.fromkeys(r.category for r in rows)},
         "rows": [asdict(r) for r in rows]}
-    stem = folder / f"live-{re.sub(r'[^a-z0-9-]+', '-', name.lower())}-{today}"
-    stem.with_suffix(".json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-    stem.with_suffix(".md").write_text(markdown(report), encoding="utf-8")
+    written = _write(folder, report)
     if finished:
         progress.unlink()  # the next run starts fresh
-    say(f"  report: {stem.with_suffix('.md')}")
+    say(f"  report: {written}{' (partial)' if report['partial'] else ''}")
     return report

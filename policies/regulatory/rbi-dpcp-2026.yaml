@@ -9,6 +9,18 @@ reference: "RBI/DPSS/2026-27/484"
 issued: "2026-12-24"
 day_basis: calendar
 timezone: "Asia/Kolkata"
+# What a customer whose complaint is rejected must be told about going further. From RBI's FAQ on the Reserve Bank -
+# Integrated Ombudsman Scheme, 2026 (in force from 1 July 2026),
+# https://www.rbi.org.in/commonman/english/scripts/FAQs.aspx?Id=3407: first the bank itself; the Ombudsman if there is
+# no reply within 30 days (or the longer time RBI, NPCI or card network rules allow) or the customer isn't satisfied
+# (Q17); within 90 days of that time running out or of the bank's last message, whichever is later (Q17); free of
+# charge (Q21). Read on 26 December 2026; compare with the Scheme itself before relying on it.
+escalation:
+  text: >-
+    If you don't agree, write to our grievance officer at {grievance_contact}. If you aren't satisfied with the answer,
+    or get none within 30 days (or the longer time that payment rules allow), you can complain to the RBI Ombudsman free
+    of charge at https://cms.rbi.org.in, within 90 days of our last message or of that time running out, whichever is
+    later.
 rules:
   - id: DPCP-UPI-P2P
     rail: upi_p2p

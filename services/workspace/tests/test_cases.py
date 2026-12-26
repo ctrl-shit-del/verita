@@ -51,6 +51,17 @@ def test_case_list_is_sorted_by_deadline_with_compensation(st: Stack) -> None:
     assert "4d late · ₹400" in page and "₹400" in page and "due today" in page
 
 
+def test_unreadable_rows_are_shown_on_the_case_and_the_list(st: Stack) -> None:
+    st.world.disputes.sources.load("late.csv", b"utr,rrn,amount,credit_status,settlement_date\n"
+                                               b"UTR1001,,1500.00,<b>?</b>,\n")
+    cid = open_case(st, "UTR1001")
+    c = login(st, "rev-maya-dev")
+    page = c.get(f"{WS}/cases/{cid}").text
+    assert "couldn&#39;t be read" in page or "couldn't be read" in page
+    assert "late.csv#2" in page and "&lt;b&gt;?" in page and "<b>?" not in page and "RC-10" in page
+    assert "late.csv#2" in c.get(f"{WS}/cases").text
+
+
 def test_case_page_shows_matrix_clock_citation_and_lets_a_person_decide(st: Stack) -> None:
     cid = open_case(st, "UTR1001")
     c = login(st, "rev-maya-dev")
@@ -316,3 +327,54 @@ def test_limits_hold_on_every_route(st: Stack, route: str, key: str, rupees: str
     assert len(st.world.dispute_ops.reversals) == int(allowed)
     refusals = [r for r in st.world.evidence.records(TENANT) if r.kind == "approval_refused"]
     assert len(refusals) == int(not allowed)
+
+
+def test_the_dispute_portal_on_the_case_page() -> None:
+    from datetime import timedelta
+
+    from verita_disputes import UdirPortal
+    from verita_disputes.udir_mock import MockUdir, build_app
+
+    udir = MockUdir()
+    portal = UdirPortal("http://testserver", udir.org_id, client=TestClient(build_app(udir)))
+    st = build_stack(portal=portal)
+    cid = open_case(st, "UTR1002")
+    crn = udir.receive("UTR1002", within=timedelta(minutes=1))
+    maya, neha = login(st, "rev-maya-dev"), login(st, "adm-neha-dev")
+
+    def post(c: TestClient, path: str, page: str, **data: str) -> str:
+        return c.post(f"{WS}{path}", data={"csrf": csrf(c.get(f"{WS}{page}").text), **data}).text
+
+    assert "portal was read" in post(maya, "/portal/poll", "/cases")
+    page = maya.get(f"{WS}/cases/{cid}").text
+    assert crn in page and "another bank" in page and "Portal wants an answer by" in page
+    assert "Withdraw it" not in page  # it isn't ours
+    held = post(maya, f"/cases/{cid}/portal", f"/cases/{cid}", step="respond", reference=crn, text="Credited: line 3")
+    assert "Someone else has to confirm" in held and udir.complaints[crn]["status"] == "OPEN"
+    rid = next(r.request.request_id for r in st.world.gateway.list_requests(TENANT)
+               if r.request.action == "respond_partner_dispute")
+    post(neha, f"/requests/{rid}/approve", f"/requests/{rid}", code="documents_checked")
+    assert udir.complaints[crn]["status"] == "PENDING"
+    udir.down = True
+    assert "The portal didn&#39;t answer" in post(maya, f"/cases/{cid}/portal", f"/cases/{cid}", step="check")
+    assert "didn&#39;t answer" in post(maya, "/portal/poll", "/cases")
+
+
+def test_messages_to_the_customer_show_on_the_case() -> None:
+    st = build_stack()
+    svc = st.world.disputes
+    cid = svc.intake(Complaint(channel="email", reference="m1", customer_id="cust_asha"), utr="UTR1001",
+                     rail=Rail.UPI_P2P).case_id
+    svc.submit(cid)
+    svc.decide(cid, by="neha@acme", accept=True, reason="ok")
+    real = st.service.outboxes["email"].deliver
+    st.service.outboxes["email"].deliver = lambda *a, **kw: (_ for _ in ()).throw(TimeoutError())  # type: ignore[method-assign]
+    svc.notices.run_once()
+    st.service.outboxes["email"].deliver = real  # type: ignore[method-assign]
+    maya = login(st, "rev-maya-dev")
+    page = maya.get(f"{WS}/cases/{cid}").text
+    assert "may not have arrived" in page and "Send again" in page
+    data = {"csrf": csrf(page), "notice": svc.notices.for_case(cid)[0].id}
+    assert "sent again shortly" in maya.post(f"{WS}/cases/{cid}/send-again", data=data).text
+    assert svc.notices.run_once() >= 1 and "sent " in maya.get(f"{WS}/cases/{cid}").text
+    assert "can&#39;t be sent again" in maya.post(f"{WS}/cases/{cid}/send-again", data=data).text

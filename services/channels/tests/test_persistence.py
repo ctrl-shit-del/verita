@@ -79,7 +79,7 @@ def test_webhook_after_restart_still_reaches_the_customer() -> None:
     rid = next(iter(st.world.razorpay.refunds))
     restarted = build_stack(tenant=tenant, pg_dsn=APP, reuse=st)
     body, sig = restarted.world.razorpay.settle(rid, "processed")
-    assert restarted.client.post("/webhooks/razorpay", content=body,
+    assert restarted.client.post("/v1/webhooks/razorpay", content=body,
                                  headers={"X-Razorpay-Signature": sig}).status_code == 200
     assert "has been processed" in restarted.whatsapp.texts_to(ASHA)[-1]
 
@@ -91,7 +91,7 @@ def test_widget_outbox_survives_a_restart() -> None:
     st.client.post("/v1/widget/messages", json={"text": "please refund the late fee"}, headers=h)
     rid = next(iter(st.world.razorpay.refunds))
     body, sig = st.world.razorpay.settle(rid, "processed")
-    st.client.post("/webhooks/razorpay", content=body, headers={"X-Razorpay-Signature": sig})
+    st.client.post("/v1/webhooks/razorpay", content=body, headers={"X-Razorpay-Signature": sig})
     restarted = build_stack(tenant=tenant, pg_dsn=APP, reuse=st)  # widget polls after the restart
     events = restarted.client.get("/v1/widget/events", headers=h).json()["messages"]
     assert events and "has been processed" in events[0]["text"]

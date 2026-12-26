@@ -54,6 +54,19 @@ CREATE TABLE IF NOT EXISTS idempotency (
     PRIMARY KEY (tenant_id, key)
 );
 
+-- Signed events from providers, so one that is sent again changes nothing. The body's hash is what the signature
+-- covers; the event id comes in a header that isn't signed.
+CREATE TABLE IF NOT EXISTS webhook_events (
+    tenant_id    text NOT NULL,
+    provider     text NOT NULL,
+    body_sha256  text NOT NULL,
+    event_id     text,
+    done         boolean NOT NULL DEFAULT false,
+    claimed_at   timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, provider, body_sha256),
+    UNIQUE (tenant_id, provider, event_id)
+);
+
 CREATE TABLE IF NOT EXISTS token_nonces (
     jti  text PRIMARY KEY,
     exp  bigint NOT NULL
@@ -62,7 +75,8 @@ CREATE TABLE IF NOT EXISTS token_nonces (
 DO $$
 DECLARE t text;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['evidence_head', 'evidence', 'evidence_payload', 'requests', 'idempotency'] LOOP
+    FOREACH t IN ARRAY ARRAY['evidence_head', 'evidence', 'evidence_payload', 'requests', 'idempotency',
+                             'webhook_events'] LOOP
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON %I', t);
         EXECUTE format(
@@ -80,6 +94,7 @@ END $$;
 
 GRANT SELECT, INSERT, UPDATE ON evidence_head, evidence, requests, idempotency, token_nonces TO verita_app;
 GRANT SELECT, INSERT, DELETE ON evidence_payload TO verita_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON webhook_events TO verita_app;
 GRANT DELETE ON token_nonces TO verita_app;
 -- Evidence rows are append-only for the application: no UPDATE or DELETE on evidence.
 REVOKE UPDATE, DELETE ON evidence FROM verita_app;

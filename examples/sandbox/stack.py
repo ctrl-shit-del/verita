@@ -20,6 +20,7 @@ from verita_channels import (
     OtpService,
     RecordingSms,
     ServiceWindow,
+    SmsOutbox,
     WhatsAppClient,
     WhatsAppOutbox,
     create_channel_app,
@@ -28,12 +29,13 @@ from verita_channels import (
 )
 from verita_channels.whatsapp_mock import MockWhatsApp
 from verita_channels.whatsapp_mock import build_app as build_wa
-from verita_connectors.payments import RefundEvent, customer_message
-from verita_connectors.payments.webhook_router import build_razorpay_router
+from verita_connectors.payments import customer_message
+from verita_connectors.payments.webhook_router import RazorpayEvent, RazorpayEvents, build_razorpay_router
+from verita_disputes import Notices, NoticeTemplates
 from verita_disputes.autonomy import Thresholds
 from verita_workspace import WorkspaceSettings, create_workspace_app
 
-from . import TENANT, World, build_world
+from . import ROOT, TENANT, World, build_world
 from .simulated_model import SimulatedModel
 
 WIDGET_SECRET = "widget-secret-for-dev-only"
@@ -87,12 +89,13 @@ def _doc_store(pg_dsn: str | None) -> Any:
 def build_stack(provider: ModelProvider | None = None, *, tenant: str = TENANT, pg_dsn: str | None = None,
                 reuse: Stack | None = None, copilot_provider: ModelProvider | None = None,
                 sso: bool = False, key_login: bool = True, dispute_clock: Any = None,
-                autonomy_samples: int = 200, embedder: Any = None, audit: Any = None) -> Stack:
+                autonomy_samples: int = 200, embedder: Any = None, audit: Any = None,
+                portal: Any = None) -> Stack:
     """The full channel stack. With `pg_dsn`, all state lives in Postgres; `reuse` keeps the previous stack's
     mock providers (WhatsApp, SMS, Razorpay, directory, helpdesk) to simulate restarting the servers."""
     world = build_world(provider or FunctionProvider(SimulatedModel()), payments="razorpay", tenant=tenant,
                         pg_dsn=pg_dsn, reuse=reuse.world if reuse else None, dispute_clock=dispute_clock,
-                        embedder=embedder, audit=audit)
+                        embedder=embedder, audit=audit, portal=portal)
     wa_state = reuse.whatsapp if reuse else MockWhatsApp()
     window = reuse.window if reuse else ServiceWindow()
     wa = WhatsAppClient("PNID", wa_state.token, base_url="http://testserver",
@@ -120,21 +123,56 @@ def build_stack(provider: ModelProvider | None = None, *, tenant: str = TENANT, 
     service = ConversationService(
         tenant_id=tenant, runtime=world.runtime, otp=otp, phone_of=world.directory.phone_of,
         outboxes={"whatsapp": WhatsAppOutbox(wa), "widget": widget_outbox,
-                  "email": EmailOutbox(mail, threads, brand="Acme Lending")},
+                  "email": EmailOutbox(mail, threads, brand="Acme Lending"), "sms": SmsOutbox(sms)},
         whatsapp_customer=world.directory.customer_by_phone, email_customer=world.directory.customer_by_email,
+        email_of=world.directory.email_of,
         store=conv_store,
     )
 
-    def on_refund(ev: RefundEvent) -> None:
-        service.on_reference_event(ev.refund_id, customer_message(ev), alert_team=ev.event == "refund.failed",
-                                   alert_flags=["money_at_risk"],
+    disputes = world.disputes
+    notices = disputes.notices = Notices(
+        tenant_id=tenant, gateway=world.gateway, store=disputes.store, messenger=service,
+        templates=NoticeTemplates.load(ROOT / "policies" / "notices" / "dispute-outcomes.yaml", disputes.tat,
+                                       grievance_contact="grievance@acme-lending.example"))
+
+    def update_case(ev: RazorpayEvent, request: Any) -> None:
+        if (snap := ev.snapshot) is not None:
+            world.disputes.provider_event(snap.name, snap.data,
+                                          refund_failed=ev.refund_id if ev.refund_failed else None,
+                                          request_id=request.request.request_id if request else None)
+
+    def tell_customer(ev: RazorpayEvent, request: Any) -> None:
+        if ev.refund is None:
+            return
+        known = world.disputes.sources.records
+        if ev.event != "refund.failed" and any(r.status == "refund_failed" and r.raw.get("refund_id") == ev.refund_id
+                                               for r in known):
+            return  # an older event that came late; the customer already heard that it failed
+        text = customer_message(ev.event, ev.amount)
+        target = service.store.target(ev.refund_id)
+        if request is not None and target is not None and any(
+                notices.will_tell(c, request.request.request_id, *target)
+                for c in disputes.store.cases(tenant) if any(h["event"] == "reopened" for h in c.history)):
+            text = None  # the message about their case says it
+        service.on_reference_event(ev.refund_id, text,
+                                   alert_team=ev.event == "refund.failed", alert_flags=["money_at_risk"],
                                    evidence={"provider": "razorpay", "event": ev.event, "refund_id": ev.refund_id,
-                                             "status": ev.status, "speed_processed": ev.speed_processed})
+                                             "status": ev.refund.get("status"),
+                                             "speed_processed": ev.refund.get("speed_processed")})
+
+    webhook_events: Any = None
+    if pg_dsn:
+        from verita_ledger import PostgresWebhookEvents
+
+        webhook_events = PostgresWebhookEvents(pg_dsn)
+    razorpay_route = build_razorpay_router(
+        world.razorpay.webhook_secret, RazorpayEvents(world.gateway, tenant, [update_case, tell_customer]),
+        webhook_events)
 
     app = create_channel_app(
         service, widget_secret=WIDGET_SECRET, whatsapp_verify_token=VERIFY_TOKEN,
         whatsapp_app_secret=wa_state.app_secret, widget_outbox=widget_outbox, on_whatsapp_inbound=window.touch,
-        extra_routers=[build_razorpay_router(world.razorpay.webhook_secret, on_refund)],
+        extra_routers=[razorpay_route],
         demo_token=issue_widget_token(tenant, "cust_asha", WIDGET_SECRET, ttl_seconds=8 * 3600),
         email_secret=EMAIL_SECRET, email_threads=threads,
     )

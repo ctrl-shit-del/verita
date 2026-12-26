@@ -1,20 +1,26 @@
 """Check the real services this project can use. Runs only what has keys, and says what it skipped.
 
-    make live-check                  # reads .env if there is one; real environment variables win
+    make live-check                              # reads .env if there is one; real environment variables win
+    make live-check ARGS="--max-messages 6"      # a shorter agent eval; its report is marked partial
 
 1. model smoke     a plain reply, then a tool call and its result, for every provider with a key
 2. agent eval      the utterance bank through the real agent (resumable; report in evals/reports/)
 3. retrieval eval  recall@3 for each installed embedder
 4. sms             one real message, only if LIVE_SMS_TO is set
+5. razorpay        a Rs 1 refund in test mode, read back and reconciled, only with test keys
+
+A model provider that doesn't answer in time, is overloaded (503) or is out of quota (429) is reported as unavailable
+and doesn't fail the check. Any other error does, and so does an assistant that proposes a wrong action.
 
 Never part of `make check`. Uses synthetic data only; costs whatever the providers charge.
 """
 
 from __future__ import annotations
 
+import argparse
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "evals"))
 
 import live_agent  # noqa: E402
+import live_razorpay  # noqa: E402
 import retrieval_eval  # noqa: E402
 
 from verita_agent import ModelProvider, build_provider  # noqa: E402
@@ -91,6 +98,9 @@ def model_smoke(env: Mapping[str, str]) -> bool:
             smoke(provider)
             print(f"  {name:<11} ok ({getattr(provider, 'model', '')})")
         except Exception as exc:
+            if why := live_agent.unavailable(exc):
+                print(f"  {name:<11} unavailable ({why})")
+                continue
             ok = False
             print(f"  {name:<11} FAILED: {exc}")
     return ok
@@ -112,7 +122,12 @@ def agent_eval(env: Mapping[str, str]) -> bool:
               f"wrong {o['wrong_action_rate']:.0%}, false claims {o['false_claim_rate']:.0%}, "
               f"handoff {o['handoff_rate']:.0%}, p50 {o['latency_p50_s']}s, p95 {o['latency_p95_s']}s, "
               f"tokens {o['input_tokens']}/{o['output_tokens']}")
-        if not report["finished"]:
+        if o["wrong_action_rate"]:
+            ok = False
+            print(f"  {name}: FAILED: it proposed a wrong action; the report lists them")
+        if report["unavailable"]:
+            print(f"  {name}: unavailable ({report['unavailable']}); run again to resume")
+        elif not report["finished"]:
             ok = False
             print(f"  {name}: stopped early ({report['stopped_because']}); run again to resume")
     return ok
@@ -141,12 +156,20 @@ def sms(env: Mapping[str, str], sender: TwilioSmsSender | None = None) -> bool:
 
 
 SECTIONS = [("Model smoke", model_smoke), ("Live agent eval", agent_eval), ("Retrieval eval", retrieval),
-            ("Twilio SMS", sms)]
+            ("Twilio SMS", sms), ("Razorpay test mode", live_razorpay.razorpay)]
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Check the real services that have keys.")
+    ap.add_argument("--max-messages", type=int, metavar="N",
+                    help="only the first N messages of the agent eval (same as LIVE_LIMIT); the report is partial")
+    args = ap.parse_args(argv)
+    if args.max_messages is not None and args.max_messages < 1:
+        ap.error("--max-messages must be at least 1")
     env = dict(os.environ)
     print(".env loaded" if load_env(ROOT / ".env", env) else "No .env file; using the environment only")
+    if args.max_messages is not None:
+        env["LIVE_LIMIT"] = str(args.max_messages)
     ok = True
     for i, (title, section) in enumerate(SECTIONS, start=1):
         print(f"\n{i}. {title}")

@@ -46,7 +46,7 @@ def main() -> int:
 
     def webhook(refund_id: str, outcome: str) -> None:
         body, sig = st.world.razorpay.settle(refund_id, outcome)
-        st.client.post("/webhooks/razorpay", content=body, headers={"X-Razorpay-Signature": sig})
+        st.client.post("/v1/webhooks/razorpay", content=body, headers={"X-Razorpay-Signature": sig})
         print(f"(Razorpay webhook: refund.{outcome} for {refund_id})")
         flush()
 

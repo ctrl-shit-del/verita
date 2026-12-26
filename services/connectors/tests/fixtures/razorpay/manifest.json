@@ -1,0 +1,8 @@
+{
+ "origin": "documented",
+ "note": "Scenarios written by hand in the shape https://razorpay.com/docs/api/ documents. Real test-mode answers are in recorded/ (make record-razorpay); a test checks that every field seen there also exists here.",
+ "checked": "2026-12-26",
+ "from": 1798086600,
+ "to": 1798172999,
+ "recon_day": "2026-12-25"
+}

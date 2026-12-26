@@ -13,7 +13,7 @@ from typing import Any
 
 import httpx
 
-from .provider import ProviderError, time_left
+from .provider import ProviderError, ProviderTimeout, time_left
 
 RETRY_STATUS = frozenset({408, 409, 429})
 MAX_BACKOFF_SECONDS = 20.0
@@ -47,7 +47,8 @@ class ModelHttp:
             try:
                 resp = self._client.post(url, json=body, headers=headers, timeout=remaining)
             except httpx.TransportError as exc:  # includes timeouts
-                failure = ProviderError(f"model API unreachable: {type(exc).__name__}")
+                kind = ProviderTimeout if isinstance(exc, httpx.TimeoutException) else ProviderError
+                failure = kind(f"model API unreachable: {type(exc).__name__}")
             else:
                 parsed = self._json(resp)
                 status, code = resp.status_code, _error_code(parsed)
