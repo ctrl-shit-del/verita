@@ -331,7 +331,9 @@ def _date_of(r: SourceRecord) -> date | None:
 
 
 class DisputeContextProvider:
-    """Right before money moves, reconcile again from the latest files.
+    """Reconcile from the latest files when a request is decided and again right before money moves.
+
+    The caller's version of these facts is never used, so a forged one can't reach the policy.
 
     If a settlement line arrived after the decision showing the beneficiary was credited, the
     reversal's tier rises and the gateway blocks it.
@@ -349,7 +351,7 @@ class DisputeContextProvider:
         if svc is None:
             return {"recon": {"outcome": "unknown", "sources_agree": 0, "amount_mismatch": True,
                               "amount_paise": -1}}
-        case = svc.get(str(request.args["case_id"]))
+        case = svc.get(str(request.args["case_id"])).model_copy()  # reading facts must not change the case
         recon = reconcile(svc.sources.for_reference(case.utr))
         case.reconciliation = recon
         if case.txn_date is not None and request.action == "pay_compensation":

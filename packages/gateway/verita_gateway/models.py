@@ -167,6 +167,8 @@ class RequestRecord(BaseModel):
     approval_reason: str | None = None
     result: ExecutionResult | None = None
     updated_at: datetime = Field(default_factory=utcnow)
+    # Sections of the facts only the caller knew when it was decided. `request.context` holds all facts used.
+    caller_facts: dict[str, Any] = Field(default_factory=dict)
 
 
 class EvidenceRecord(BaseModel):

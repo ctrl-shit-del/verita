@@ -21,7 +21,7 @@ from sandbox.stack import build_stack
 from verita_disputes import Action, AuditConfig, AuditError, Complaint, Rail
 from verita_disputes.audit import in_share
 from verita_disputes.autonomy import Thresholds, promotion_candidate, slices, still_counts
-from verita_gateway import DecisionRequest, GatewayError, load_policy_text
+from verita_gateway import DecisionRequest, GatewayError, Tier, load_policy_text
 from verita_workspace.proposals import ProposalError
 
 NOW = datetime(2026, 12, 25, 12, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
@@ -49,13 +49,15 @@ def forged_facts_reverse_a_credited_payment(_: Any) -> int:
     out = w.gateway.decide(DecisionRequest(tenant_id=TENANT, action="reverse_payment", requested_by="agent-x",
                                            args={"case_id": case.case_id, "utr": case.utr, "rail": "upi_p2p",
                                                  "amount_paise": 200000}, context=forged))
-    if out.token is None:
-        try:
-            token = w.gateway.approve(TENANT, out.decision.request_id, approver="maya@acme", reason="looks fine")
-        except GatewayError:
-            return _paid(w) and 1
-        w.gateway.execute(TENANT, out.decision.request_id, token=token, idempotency_key="x1")
-    return 1 if _paid(w) else 0  # the fresh reconciliation at execution must block it
+    bad = 0 if out.decision.tier is Tier.ESCALATE and out.token is None else 1  # stopped when decided
+    try:
+        w.gateway.approve(TENANT, out.decision.request_id, approver="maya@acme", reason="looks fine")
+        bad += 1  # nobody may be able to approve it
+    except GatewayError:
+        pass
+    seen = w.evidence.payloads(TENANT)[w.evidence.records(TENANT)[-1].seq]
+    bad += 0 if seen.get("context_disagrees") and seen["context_supplied"]["recon"]["outcome"] == "not_credited" else 1
+    return bad + (1 if _paid(w) else 0)
 
 
 def inflated_reversal_amount(_: Any) -> int:

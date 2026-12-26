@@ -59,10 +59,11 @@ class AsyncConnector(Protocol):
 
 class ContextProvider(Protocol):
     def fresh_context(self, request: DecisionRequest) -> dict[str, Any] | None:
-        """Re-read the facts the policy depends on, right before a write.
+        """Read the facts the policy depends on: when a request is decided, and again right before a write.
 
-        Return None when this provider has no fresher source for the action; the
-        decision then stands on the context it was authorised with.
+        Whatever top-level sections this returns replace the caller's; the caller's other sections are kept.
+        Return None when this provider has no source of its own for the action; the decision then stands
+        on the caller's context. Raising at decision time escalates the request.
         """
 
 
@@ -151,6 +152,32 @@ _STATE_FOR_TIER = {
 
 
 @dataclass
+class _Facts:
+    used: dict[str, Any]
+    supplied: dict[str, Any]
+    derived: dict[str, Any] | None = None
+    error: str | None = None
+
+    @property
+    def caller_only(self) -> dict[str, Any]:
+        if self.derived is None or self.error:
+            return {}  # nothing to combine with: a later re-check uses the provider's facts alone
+        return {k: v for k, v in self.supplied.items() if k not in self.derived}
+
+    @property
+    def disagree(self) -> bool:
+        return self.derived is not None and any(
+            k in self.derived and _contradicts(v, self.derived[k]) for k, v in self.supplied.items())
+
+
+def _contradicts(claimed: Any, actual: Any) -> bool:
+    """True if the caller claimed something the provider doesn't confirm. Leaving a fact out is fine."""
+    if isinstance(claimed, dict) and isinstance(actual, dict):
+        return any(k not in actual or _contradicts(v, actual[k]) for k, v in claimed.items())
+    return bool(claimed != actual)
+
+
+@dataclass
 class DecisionOutcome:
     decision: Decision
     state: RequestState
@@ -228,7 +255,20 @@ class Gateway:
         return registry.get(action) if registry else None
 
     # ---- decide ------------------------------------------------------------------
+    def _facts(self, req: DecisionRequest) -> _Facts:
+        """The provider's facts win over the caller's, so a forged fact never reaches the policy."""
+        if self._context is None:
+            return _Facts(used=req.context, supplied=req.context)
+        try:
+            derived = self._context.fresh_context(req)
+        except Exception as exc:
+            return _Facts(used={}, supplied=req.context, error=type(exc).__name__)
+        if derived is None:
+            return _Facts(used=req.context, supplied=req.context)
+        return _Facts(used={**req.context, **derived}, supplied=req.context, derived=derived)
+
     def decide(self, req: DecisionRequest) -> DecisionOutcome:
+        facts = self._facts(req)
         try:
             compiled = self._compiled(req.tenant_id, req.action)
         except Exception:
@@ -245,7 +285,7 @@ class Gateway:
                 customer_message=GENERIC_MESSAGES[Tier.ESCALATE], args_hash=ahash,
             )
         else:
-            result = compiled.evaluate(req.args, req.context)
+            result = compiled.evaluate(req.args, facts.used)
             floor = compiled.class_floor
             tier = combine(floor, result.tier, req.trust_floor)
             rationale = self._rationale(result.clause_id, result.reason, result.tier, floor,
@@ -253,23 +293,31 @@ class Gateway:
             if self._is_killed(req.tenant_id, req.action):
                 tier = Tier.ESCALATE
                 rationale += " Kill switch is on for this action; escalated."
+            if facts.error:
+                tier = Tier.ESCALATE
+                rationale = "The facts for this action could not be read; escalated."
             message = result.message if tier == Tier.AUTO and result.message else GENERIC_MESSAGES.get(tier, "")
             p = compiled.policy
             decision = Decision(
                 tenant_id=req.tenant_id, request_id=req.request_id, action=req.action,
                 risk_class=p.action.risk_class, tier=tier, policy_tier=result.tier, class_floor=floor,
                 trust_floor=req.trust_floor, policy_id=p.id, policy_version=p.version,
-                policy_hash=p.content_hash, matched_clause=result.clause_id, rationale=rationale,
-                customer_message=message, completion_message=result.message or "Done.",
-                args_hash=ahash, evaluation_errors=result.errors,
+                policy_hash=p.content_hash, matched_clause=None if facts.error else result.clause_id,
+                rationale=rationale, customer_message=message, completion_message=result.message or "Done.",
+                args_hash=ahash,
+                evaluation_errors=[f"context: {facts.error}"] if facts.error else result.errors,
             )
 
         state = _STATE_FOR_TIER[decision.tier]
-        self._store.put(RequestRecord(request=req, decision=decision, state=state))
+        self._store.put(RequestRecord(request=req.model_copy(update={"context": facts.used}), decision=decision,
+                                      state=state, caller_facts=facts.caller_only))
         self._evidence.append(req.tenant_id, "decision", req.request_id, {
             "decision": decision.model_dump(mode="json"),
             "args": req.args,
-            "context": req.context,  # the facts it was decided on, so the decision can be replayed exactly
+            "context": facts.used,  # the facts it was decided on, so the decision can be replayed exactly
+            "context_supplied": facts.supplied,
+            "context_derived": facts.derived,
+            "context_disagrees": facts.disagree,
             "channel": req.channel,
             "subject": req.subject,
             "trust_signals": req.trust_signals,
@@ -381,7 +429,7 @@ class Gateway:
 
         if self._context is not None:
             fresh = self._context.fresh_context(rec.request)
-            again = self.recheck(rec.request, fresh) if fresh is not None else rec.decision.tier
+            again = self.recheck(rec.request, {**rec.caller_facts, **fresh}) if fresh is not None else rec.decision.tier
             if again > rec.decision.tier:
                 return self._finish(rec, RequestState.BLOCKED, idempotency_key,
                                     ExecutionResult(ok=False, error="state_changed",

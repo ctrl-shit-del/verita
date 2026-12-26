@@ -38,10 +38,16 @@ class FakeConnector:
 
 
 class FakeContext:
+    """Facts that change after the decision: unknown while deciding, `context` on every later read."""
+
     def __init__(self, context: dict[str, Any]) -> None:
         self.context = context
+        self._decided: set[str] = set()
 
-    def fresh_context(self, request: DecisionRequest) -> dict[str, Any]:
+    def fresh_context(self, request: DecisionRequest) -> dict[str, Any] | None:
+        if request.request_id not in self._decided:
+            self._decided.add(request.request_id)
+            return None
         return self.context
 
 
