@@ -11,15 +11,18 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 
 from sandbox import ROOT
 from verita_agent import FunctionProvider, ModelTurn, ProviderError, ToolCall, build_provider
 from verita_agent.factory import KEY_VARS
+from verita_connectors.payments.razorpay_mock import MockRazorpay, build_app
 
 sys.path.insert(0, str(Path(ROOT) / "evals"))
 
 import live_agent
 import live_check
+import live_razorpay
 import retrieval_eval
 
 
@@ -106,6 +109,26 @@ def test_live_check_skips_everything_without_keys(capsys: pytest.CaptureFixture[
     assert "TWILIO_ACCOUNT_SID" in capsys.readouterr().out
 
 
+def _razorpay(rz: MockRazorpay, key: str = "") -> bool:
+    env = {"RAZORPAY_KEY_ID": key or rz.key_id, "RAZORPAY_KEY_SECRET": rz.key_secret}
+    return live_razorpay.razorpay(env, client=TestClient(build_app(rz)), base_url="http://testserver")
+
+
+def test_the_razorpay_check_refunds_reads_back_and_reconciles(capsys: pytest.CaptureFixture[str]) -> None:
+    rz = MockRazorpay(key_id="rzp_test_mock")
+    rz.add_payment("pay_L1", 100, rrn="635800000009")
+    assert _razorpay(rz) and len(rz.refunds) == 1
+    assert "read back" in (out := capsys.readouterr().out) and "RC-1" in out
+    assert _razorpay(rz) and len(rz.refunds) == 2  # a second run needs an approval, and gets one
+
+
+def test_the_razorpay_check_skips_and_refuses(capsys: pytest.CaptureFixture[str]) -> None:
+    rz = MockRazorpay(key_id="rzp_test_mock")
+    assert live_razorpay.razorpay({}) and "not set" in capsys.readouterr().out
+    assert not _razorpay(rz, "rzp_live_x") and "Nothing was sent" in capsys.readouterr().out
+    assert _razorpay(rz) and "Pay this test link" in capsys.readouterr().out  # nothing to refund yet
+
+
 def test_eval_provider_choice() -> None:
     env = {"GEMINI_API_KEY": "k", "GROQ_API_KEY": "k"}
     assert live_check.chosen_for_eval(env) == ["gemini", "groq"]
@@ -132,7 +155,7 @@ def test_env_example_lists_every_variable_and_no_values() -> None:
     listed = dict(line.split("=", 1) for line in (root / ".env.example").read_text().splitlines()
                   if line and not line.startswith("#"))
     assert all(v == "" for v in listed.values())
-    name = re.compile(r"""["']((?:VERITA|TWILIO|LIVE|GEMINI|GROQ|OPENROUTER|ANTHROPIC)_[A-Z_]+|HELPDESK)["']""")
+    name = re.compile(r"""["']((?:VERITA|TWILIO|RAZORPAY|LIVE|GEMINI|GROQ|OPENROUTER|ANTHROPIC)_[A-Z_]+|HELPDESK)["']""")
     used = {f"{n.upper()}_MODEL" for n in KEY_VARS} | {"GROQ_BASE_URL", "OPENROUTER_BASE_URL"}
     for folder in ("packages", "services", "examples", "evals"):
         for p in (root / folder).rglob("*.py"):

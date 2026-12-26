@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from ..parsers import Parser, ParserRegistry
+from .razorpay import RAZORPAY
 from .samples import SAMPLES
 
-BUILTIN: list[Parser] = [*SAMPLES]
+BUILTIN: list[Parser] = [*SAMPLES, *RAZORPAY]
 
 
 def default_registry() -> ParserRegistry:

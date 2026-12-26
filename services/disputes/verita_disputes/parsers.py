@@ -34,12 +34,15 @@ class Kind(StrEnum):
     BANK_STATEMENT = "bank_statement"  # the institution's account at its bank
 
 
+# Lines about money going back. They need raw["refund_id"], and are never taken for the status of the payment itself.
+REFUND_STATUSES = frozenset({"refund_pending", "refunded", "refund_failed"})
+
 # What a line of each kind may say. Reconciliation knows only these words.
 STATUSES: dict[Kind, frozenset[str]] = {
     Kind.LEDGER: frozenset({"debited", "reversed"}),
-    Kind.GATEWAY: frozenset({"success", "failed", "pending"}),
+    Kind.GATEWAY: frozenset({"success", "failed", "pending", *REFUND_STATUSES}),
     Kind.SWITCH: frozenset({"success", "failed", "pending"}),
-    Kind.SETTLEMENT: frozenset({"credited", "not_credited"}),
+    Kind.SETTLEMENT: frozenset({"credited", "not_credited", "refunded"}),
     Kind.BANK_STATEMENT: frozenset({"debited", "credited"}),
 }
 
@@ -193,6 +196,8 @@ class ParserRegistry:
             if r.source != parser.kind or r.status not in STATUSES[Kind(parser.kind)]:
                 raise FileRejected(f"{file.name}: {label(parser)} returned {r.source}/{r.status} on line {r.line}, "
                                    "which isn't allowed for its kind")
+            if r.status in REFUND_STATUSES and not r.raw.get("refund_id"):
+                raise FileRejected(f"{file.name}: {label(parser)} returned a refund without its id on line {r.line}")
         return parser, parsed
 
 

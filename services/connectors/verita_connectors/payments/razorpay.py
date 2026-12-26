@@ -29,14 +29,9 @@ import httpx
 from verita_gateway import ExecutionResult, NotSent, PaidBack, ProviderCheck
 
 from ..transport import NOT_SENT_ERRORS, TRANSPORT_ERRORS, refused
+from .razorpay_source import API_BASE, PAYMENT_ID, RazorpayError, RazorpayReader
 
-API_BASE = "https://api.razorpay.com"
-_PAGE = 100  # the most Razorpay returns at once
 _IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9_-]{10,}$")
-
-
-class RazorpayError(Exception):
-    pass
 
 
 def to_paise(rupees: Any) -> int:
@@ -76,6 +71,8 @@ class RazorpayRefundConnector:
         self._speed = speed
         self._max_attempts = max_attempts
         self._sleep = sleep
+        self.reader = RazorpayReader(key_id, key_secret, base_url=base_url, client=self._client, sleep=sleep,
+                                     max_attempts=max_attempts)
 
     def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult:
         if not self._configured:
@@ -90,7 +87,7 @@ class RazorpayRefundConnector:
         except RazorpayError as exc:
             return ExecutionResult(ok=False, error=str(exc))
         payment_id = str(args.get("payment_id", ""))
-        if not re.fullmatch(r"pay_[A-Za-z0-9]+", payment_id):
+        if not PAYMENT_ID.fullmatch(payment_id):
             return ExecutionResult(ok=False, error="invalid payment id")
 
         headers = {"Authorization": self._auth, "Content-Type": "application/json",
@@ -137,36 +134,24 @@ class RazorpayRefundConnector:
     def check(self, action: str, args: dict[str, Any], idempotency_key: str) -> ProviderCheck | None:
         """Look for the refund this attempt would have created, by the key stored in its notes. Read only."""
         payment_id = str(args.get("payment_id", ""))
-        if action != "refund_payment" or not re.fullmatch(r"pay_[A-Za-z0-9]+", payment_id):
+        if action != "refund_payment" or not PAYMENT_ID.fullmatch(payment_id):
             return None
         try:
-            resp = self._client.get(f"{self._base}/v1/payments/{payment_id}/refunds", params={"count": _PAGE},
-                                    headers={"Authorization": self._auth})
-        except TRANSPORT_ERRORS as exc:
-            return ProviderCheck(found=None, detail=f"network: {type(exc).__name__}")
-        if resp.status_code != 200:
-            return ProviderCheck(found=None, detail=f"http {resp.status_code}")
-        items = resp.json().get("items", [])
+            items = self.reader.refunds_of(payment_id)
+        except RazorpayError as exc:
+            return ProviderCheck(found=None, detail=str(exc))
         for r in items:
             notes = r.get("notes")  # Razorpay sends [] when there are none
             if isinstance(notes, dict) and notes.get("verita_request") == idempotency_key:
                 failed = r.get("status") == "failed"  # created, but the bank refused it: no money moved
                 return ProviderCheck(found=not failed, reference=str(r["id"]), detail=str(r.get("status", "")))
-        if len(items) >= _PAGE:
-            return ProviderCheck(found=None, detail="too many refunds on this payment to be sure")
         return ProviderCheck(found=False, detail="no refund with this request's key")
 
     def paid_back(self, action: str, payment_id: str) -> list[PaidBack]:
         """Every refund Razorpay has for a payment, except failed ones. Raises when the list can't be read in full."""
-        if action != "refund_payment" or not re.fullmatch(r"pay_[A-Za-z0-9]+", payment_id):
+        if action != "refund_payment" or not PAYMENT_ID.fullmatch(payment_id):
             return []  # no such payment there
-        resp = self._client.get(f"{self._base}/v1/payments/{payment_id}/refunds", params={"count": _PAGE},
-                                headers={"Authorization": self._auth})
-        if resp.status_code != 200:
-            raise RazorpayError(f"could not list refunds: http {resp.status_code}")
-        items = resp.json()["items"]
-        if len(items) >= _PAGE:
-            raise RazorpayError("too many refunds on this payment to be sure")
+        items = self.reader.refunds_of(payment_id)  # partial and pending ones too
         out = []
         for r in items:
             if r.get("status") != "failed":

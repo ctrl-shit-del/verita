@@ -6,6 +6,7 @@
 2. agent eval      the utterance bank through the real agent (resumable; report in evals/reports/)
 3. retrieval eval  recall@3 for each installed embedder
 4. sms             one real message, only if LIVE_SMS_TO is set
+5. razorpay        a Rs 1 refund in test mode, read back and reconciled, only with test keys
 
 Never part of `make check`. Uses synthetic data only; costs whatever the providers charge.
 """
@@ -22,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "evals"))
 
 import live_agent  # noqa: E402
+import live_razorpay  # noqa: E402
 import retrieval_eval  # noqa: E402
 
 from verita_agent import ModelProvider, build_provider  # noqa: E402
@@ -141,7 +143,7 @@ def sms(env: Mapping[str, str], sender: TwilioSmsSender | None = None) -> bool:
 
 
 SECTIONS = [("Model smoke", model_smoke), ("Live agent eval", agent_eval), ("Retrieval eval", retrieval),
-            ("Twilio SMS", sms)]
+            ("Twilio SMS", sms), ("Razorpay test mode", live_razorpay.razorpay)]
 
 
 def main() -> int:

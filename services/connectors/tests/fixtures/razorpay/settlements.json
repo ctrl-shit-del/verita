@@ -1,0 +1,28 @@
+{
+ "entity": "collection",
+ "count": 2,
+ "items": [
+  {
+   "id": "setl_Test0000000001",
+   "entity": "settlement",
+   "amount": 137000,
+   "currency": "INR",
+   "status": "processed",
+   "fees": 3000,
+   "tax": 0,
+   "utr": "TESTSETTLEUTR0001",
+   "created_at": 1798176600
+  },
+  {
+   "id": "setl_Test0000000002",
+   "entity": "settlement",
+   "amount": 117600,
+   "currency": "INR",
+   "status": "failed",
+   "fees": 2400,
+   "tax": 0,
+   "utr": "TESTSETTLEUTR0002",
+   "created_at": 1798176600
+  }
+ ]
+}

@@ -282,12 +282,8 @@ def test_razorpay_lists_refunds_without_the_failed_ones() -> None:
     assert conn.paid_back("refund_payment", "not a payment") == []
 
 
-def test_an_incomplete_razorpay_answer_is_an_error() -> None:
+def test_an_unreadable_razorpay_answer_is_an_error() -> None:
     rz, conn = razorpay()
-    for i in range(100):
-        conn.execute("refund_payment", {"payment_id": "pay_1", "amount": 1}, f"req_{i:010d}")
-    with pytest.raises(RazorpayError, match="too many"):
-        conn.paid_back("refund_payment", "pay_1")
     rz.key_secret = "rotated"
     with pytest.raises(RazorpayError, match="401"):
         conn.paid_back("refund_payment", "pay_1")

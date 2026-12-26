@@ -136,13 +136,21 @@ def test_check_admits_when_it_cannot_tell() -> None:
     _, rz, _ = setup()
     wrong = RazorpayRefundConnector(rz.key_id, "nope", base_url="http://testserver", client=TestClient(build_app(rz)))
     res = wrong.check("refund_payment", {"payment_id": "pay_A1"}, KEY)
-    assert res is not None and res.found is None and res.detail == "http 401"
-    rz.refunds = {f"r{i}": {"id": f"r{i}", "payment_id": "pay_A1", "notes": []} for i in range(100)}
+    assert res is not None and res.found is None and "http 401" in res.detail
     conn = RazorpayRefundConnector(rz.key_id, rz.key_secret, base_url="http://testserver",
                                    client=TestClient(build_app(rz)))
-    full = conn.check("refund_payment", {"payment_id": "pay_A1"}, KEY)
-    assert full is not None and full.found is None
     assert conn.check("something_else", {}, KEY) is None
+
+
+def test_check_looks_through_every_page() -> None:
+    conn, _, _ = setup()
+    conn.execute("refund_payment", {"payment_id": "pay_A1", "amount": 1}, KEY)
+    for i in range(250):
+        conn.execute("refund_payment", {"payment_id": "pay_A1", "amount": 1}, f"req_{i:010d}")
+    found = conn.check("refund_payment", {"payment_id": "pay_A1"}, KEY)  # the oldest, so on the last page
+    missing = conn.check("refund_payment", {"payment_id": "pay_A1"}, "req_not_there")
+    assert found is not None and found.found and missing is not None and missing.found is False
+    assert len(conn.paid_back("refund_payment", "pay_A1")) == 251
 
 
 # ---- not sent, refused, or unknown -------------------------------------------------------------

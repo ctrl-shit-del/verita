@@ -1,0 +1,8 @@
+{
+ "origin": "documented",
+ "note": "Written by hand in the shape https://razorpay.com/docs/api/ documents, not recorded from the API: there were no test keys. Replace with evals/record_razorpay.py, which sets origin to recorded.",
+ "checked": "2026-12-26",
+ "from": 1798086600,
+ "to": 1798172999,
+ "recon_day": "2026-12-25"
+}

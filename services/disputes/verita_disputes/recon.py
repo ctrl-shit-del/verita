@@ -22,7 +22,7 @@ from pathlib import Path
 
 from .formats import default_registry
 from .models import Finding, Outcome, QuarantinedRow, Reconciliation, SourceRecord
-from .parsers import FileRejected, Kind, ParserRegistry, SourceFile, label
+from .parsers import REFUND_STATUSES, FileRejected, Kind, ParserRegistry, SourceFile, label
 
 
 @dataclass
@@ -88,9 +88,10 @@ class Sources:
 
     # ---- lookup ---------------------------------------------------------------------
     def for_reference(self, utr: str, rrn: str = "") -> list[SourceRecord]:
-        u, r = utr.strip().upper(), rrn.strip().upper()
-        return [x for x in self.records
-                if (u and x.utr.upper() == u) or (r and x.rrn and x.rrn.upper() == r)]
+        """Lines that carry either reference, in either column: for UPI the UTR and the RRN are the same number, and a
+        card case may be opened with the RRN or the ARN."""
+        refs = {utr.strip().upper(), rrn.strip().upper()} - {""}
+        return [x for x in self.records if x.utr.upper() in refs or x.rrn.upper() in refs]
 
     def quarantined_for(self, records: list[SourceRecord], utr: str, rrn: str = "") -> list[QuarantinedRow]:
         """Unreadable rows that mention this payment anywhere in their text, by any reference it is known by."""
@@ -107,11 +108,39 @@ def _ref(r: SourceRecord) -> str:
     return f"{r.source}:{r.file}#{r.line}"
 
 
+_FINAL = {"pending": 0, "failed": 1, "success": 2}  # one payment only moves this way: a failure can still be captured
+_REFUND_FINAL = {"refund_pending": 0, "refunded": 1, "refund_failed": 2}
+
+
+def _payment_lines(records: list[SourceRecord]) -> list[SourceRecord]:
+    """Without the refunds. Where a provider names its payment, an old status that arrives late can't replace the one
+    the payment ended in."""
+    best: dict[str, SourceRecord] = {}
+    for r in records:
+        if r.source == "gateway" and (pid := r.raw.get("payment_id")) and r.status in _FINAL:
+            if pid not in best or _FINAL[r.status] >= _FINAL[best[pid].status]:
+                best[pid] = r
+    return [r for r in records if r.status not in REFUND_STATUSES
+            and (r.source != "gateway" or not r.raw.get("payment_id") or best.get(r.raw["payment_id"]) is r)]
+
+
+def _refund_lines(records: list[SourceRecord]) -> list[SourceRecord]:
+    """One line per refund, in the state it ended in, whichever sources and snapshots mention it."""
+    best: dict[str, SourceRecord] = {}
+    for r in records:
+        if r.status in REFUND_STATUSES:
+            rid = str(r.raw["refund_id"])
+            if rid not in best or _REFUND_FINAL[r.status] > _REFUND_FINAL[best[rid].status]:
+                best[rid] = r
+    return list(best.values())
+
+
 def reconcile(records: list[SourceRecord], quarantined: list[QuarantinedRow] | None = None) -> Reconciliation:
     unreadable = quarantined or []
     by: dict[str, list[SourceRecord]] = {}
-    for r in records:
+    for r in _payment_lines(records):
         by.setdefault(r.source, []).append(r)
+    refunds = _refund_lines(records)
     latest = {s: rs[-1] for s, rs in by.items()}
     ledger = by.get("ledger", [])
     statement = by.get("bank_statement", [])
@@ -144,6 +173,19 @@ def reconcile(records: list[SourceRecord], quarantined: list[QuarantinedRow] | N
     if reversal is not None:
         return result(Outcome.ALREADY_REVERSED, "RC-1", "The ledger already shows a reversal for this payment.",
                       [debit, reversal])
+
+    pending = [r for r in refunds if r.status == "refund_pending"]
+    refunded = [r for r in refunds if r.status == "refunded"]
+    if pending:
+        return result(Outcome.PENDING, "RC-12", "The provider is still processing a refund of this payment.",
+                      [debit, *pending, *refunded])
+    if refunded:
+        back = sum(r.amount_paise for r in refunded)
+        if back >= debit.amount_paise:
+            return result(Outcome.ALREADY_REVERSED, "RC-11", "The provider has refunded this payment in full.",
+                          [debit, *refunded])
+        return result(Outcome.CONFLICT, "RC-13", f"The provider has refunded only Rs {back / 100:,.2f} of this "
+                      "payment, so a person must decide about the rest.", [debit, *refunded])
 
     amounts = {r.source: r.amount_paise for r in latest.values()}
     if len(set(amounts.values())) > 1:
