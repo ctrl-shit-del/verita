@@ -4,13 +4,30 @@ version = "0.1.0"
 description = "Governed actions for AI agents: policy tiers, signed single-use tokens, idempotent execution, tamper-evident evidence."
 readme = "README.md"
 license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
+keywords = ["ai-agents", "policy", "authorization", "mcp", "audit", "fintech", "guardrails"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Financial and Insurance Industry",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Security",
+  "Topic :: Office/Business :: Financial",
+  "Typing :: Typed",
+]
 dependencies = [
   "pydantic>=2.7",
   "PyYAML>=6",
   "cel-python>=0.4",
   "cryptography>=42",
 ]
+
+[project.urls]
+Homepage = "https://github.com/ctrl-shit-del/verita/tree/main/packages/gateway"
+Source = "https://github.com/ctrl-shit-del/verita"
+Issues = "https://github.com/ctrl-shit-del/verita/issues"
 
 [project.optional-dependencies]
 mcp = ["mcp>=1.2"]

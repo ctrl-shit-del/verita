@@ -1,0 +1,18 @@
+name: File format
+description: Share what a settlement, switch, MIS or gateway report looks like (anonymised)
+labels: [file-format, data]
+body:
+  - type: input
+    id: source
+    attributes: {label: Which system produces it, placeholder: "e.g. NPCI UPI settlement, sponsor bank MIS, PG daily report"}
+    validations: {required: true}
+  - type: textarea
+    id: sample
+    attributes:
+      label: Anonymised sample
+      description: A few lines with the real column layout and codes. Replace UTRs, RRNs, account numbers, names and amounts with fakes.
+      render: text
+    validations: {required: true}
+  - type: textarea
+    id: notes
+    attributes: {label: Quirks, description: "Status codes, timezones, late or corrected files, duplicates..."}
