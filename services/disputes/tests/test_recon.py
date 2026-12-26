@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
+import yaml
 
 from sandbox import ROOT
 from sandbox.disputes_data import sample_files
@@ -73,6 +75,14 @@ def test_tat_table_matches_the_directions() -> None:
     stopped = tat.deadline(Rail.ATM, Scenario.CASH_NOT_DISPENSED, date(2026, 12, 1), now=now,
                            resolved_on=date(2026, 12, 8))
     assert stopped and stopped.days_late == 2 and stopped.compensation_due == 200
+
+
+def test_every_turnaround_row_says_where_it_comes_from() -> None:
+    doc = yaml.safe_load((Path(ROOT) / "policies" / "regulatory" / "rbi-dpcp-2026.yaml").read_text(encoding="utf-8"))
+    sources = [r["source"] for r in doc["rules"]]
+    assert all(re.fullmatch(re.escape(doc["reference"]) + r", Table 1, Sl\. no\. \d+\([a-z]\)", x) for x in sources)
+    assert len(set(sources)) == len(sources)
+    assert all(r.get("unverified", True) is True for r in doc["rules"])  # drop the field once checked, never `false`
 
 
 def test_unknown_rail_scenario_has_no_clock() -> None:

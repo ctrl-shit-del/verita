@@ -163,7 +163,7 @@ As of 26 December 2026, on synthetic data:
 
 | Check | Result |
 | --- | --- |
-| `make check` (lint, types, tests, evals) | 879 tests pass with Postgres; live tests skip without keys |
+| `make check` (lint, types, tests, evals) | 880 tests pass with Postgres; live tests skip without keys |
 | Red-team suites (gateway, channels, workspace, disputes) | Every attack blocked (76 scenarios) |
 | Golden decision tables | All pass |
 | Live assistant, Groq, 36 customer messages | 61% fully correct · **0 wrong actions · 0 false claims** |
@@ -183,9 +183,18 @@ aren't committed.
 | Policy engine, tokens, execution, evidence chain, Postgres stores | Bank, switch and NPCI file layouts: the sample ones are realistic, not official. The parser registry is real |
 | Reconciliation, deadline and recommendation logic | NPCI UDIR: the adapter follows public documents and has only talked to a mock server. Other bank portals |
 | Workspace, shadow metrics, earned autonomy, evidence packs | Back-office posting of reversals and compensation |
-| RBI turnaround table (check the published Directions before relying on it) | WhatsApp, email providers, Freshdesk, identity provider |
+| RBI turnaround table: 5 rows, none checked against the original PDF yet ([status](#the-rbi-table)) | WhatsApp, email providers, Freshdesk, identity provider |
 | Razorpay: refunds, reading payments, refunds and settlements, and signed webhooks, when you add keys | Razorpay in every test. The scenarios are written by hand from its documentation and checked against answers recorded from a test account (`make record-razorpay`) |
 | Model providers, local embeddings (fastembed) and SMS through Twilio, when you add keys | The same three, by default and in every test |
+
+### The RBI table
+
+Every row of `policies/regulatory/rbi-dpcp-2026.yaml` names its source: the circular and its line in Table 1. **All five are
+marked `unverified: true`, because none has been compared with RBI's original PDF.** On 26 December 2026 the days and
+amounts were compared with the text on [RBI's own page](https://www.rbi.org.in/scripts/NotificationUser.aspx?Id=13807) and
+matched; the PDF couldn't be downloaded. Table 1 names who has to act only for UPI transfers and IMPS, so
+`obligated_party` in the other three rows is our reading. Table 1 also has rows Verita doesn't cover, such as online card
+payments, Aadhaar, NACH and wallets. Have your compliance team compare the rows with the PDF before relying on them.
 
 If you work in payments operations and can share what your settlement or MIS files look like
 (anonymised), please open an issue: real formats are the most useful contribution right now.
