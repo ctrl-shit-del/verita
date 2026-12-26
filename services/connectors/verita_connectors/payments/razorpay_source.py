@@ -115,7 +115,12 @@ class RazorpayReader:
     def __init__(self, key_id: str, key_secret: str, *, base_url: str = API_BASE, client: httpx.Client | None = None,
                  page: int = PAGE, recon_page: int = RECON_PAGE, max_attempts: int = 5,
                  sleep: Callable[[float], None] = time.sleep, jitter: Callable[[], float] = random.random,
-                 timeout: float = 15.0) -> None:
+                 timeout: float = 15.0, match_on_payment_id: bool = False) -> None:
+        """`match_on_payment_id`: test mode doesn't always give a payment an RRN. Its snapshots then say that such a
+        payment goes by its payment id. Refused for live keys, where a missing RRN needs a person."""
+        if match_on_payment_id and not key_id.startswith("rzp_test_"):
+            raise ValueError("matching on the payment id is only for test keys")
+        self._head = {"match_on": "payment_id"} if match_on_payment_id else {}
         self._base = base_url.rstrip("/")
         self._client = client or httpx.Client(timeout=timeout)
         self._auth = "Basic " + base64.b64encode(f"{key_id}:{key_secret}".encode()).decode()
@@ -204,7 +209,7 @@ class RazorpayReader:
         by_time = [clean(x) for group in (payments, refunds)
                    for x in sorted(group.values(), key=lambda x: (int(x.get("created_at") or 0), str(x["id"])))]
         return Snapshot(f"razorpay_payments_{pull.start}_{pull.end}.jsonl",
-                        snapshot_lines("payments", by_time, start=pull.start, end=pull.end))
+                        snapshot_lines("payments", by_time, start=pull.start, end=pull.end, **self._head))
 
     # ---- settlements ------------------------------------------------------------------------
     def start_settlement(self, day: str) -> SettlementPull:
@@ -226,4 +231,4 @@ class RazorpayReader:
         items = [clean(v) for _, v in sorted(pull.settlements.items())] \
             + [clean(v) for _, v in sorted(pull.payments.items())] \
             + [clean(x) for x in sorted(lines, key=lambda x: (str(x["type"]), str(x["entity_id"])))]
-        return Snapshot(f"razorpay_recon_{pull.day}.jsonl", snapshot_lines("recon", items, day=pull.day))
+        return Snapshot(f"razorpay_recon_{pull.day}.jsonl", snapshot_lines("recon", items, day=pull.day, **self._head))

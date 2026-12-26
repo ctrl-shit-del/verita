@@ -5,7 +5,8 @@
   settlement is processed; until then the line is skipped, because it says nothing final.
 
 Both files also hold the payments that the other lines name, because only a payment carries the bank's reference (the
-RRN for UPI and cards, the bank's own number for netbanking).
+RRN for UPI and cards, the bank's own number for netbanking). A payment without one is quarantined, unless the snapshot
+was made with test keys and says to go by the payment id ("match_on"). The RRN stays empty then: it is never made up.
 """
 
 from __future__ import annotations
@@ -76,11 +77,17 @@ class _Snapshot:
         return out
 
     @staticmethod
-    def _references(payment: dict[str, Any] | None) -> tuple[str, str]:
+    def _by_payment_id(file: SourceFile) -> bool:
+        return _quiet(next((t for _, t in file.lines() if t.strip()), "")).get("match_on") == "payment_id"
+
+    @staticmethod
+    def _references(payment: dict[str, Any] | None, by_payment_id: bool) -> tuple[str, str]:
         if payment is None:
             raise BadRow("its payment isn't in the file")
         bank = payment.get("acquirer_data") or {}
         rrn = str(bank.get("rrn") or "")
+        if by_payment_id and not rrn:
+            return str(payment["id"]), ""
         return str(bank.get("arn") or bank.get("bank_transaction_id") or rrn), rrn
 
     def _rows(self, file: SourceFile, kind: Kind,
@@ -99,7 +106,7 @@ class RazorpayApi(_Snapshot):
     marker = "verita.razorpay.payments"
 
     def parse(self, file: SourceFile) -> ParsedFile:
-        payments = self._payments(file)
+        payments, by_id = self._payments(file), self._by_payment_id(file)
 
         def read(r: dict[str, Any], line: int) -> SourceRecord | None:
             common: dict[str, Any] = {"source": self.kind.value, "file": file.name, "line": line,
@@ -108,7 +115,7 @@ class RazorpayApi(_Snapshot):
                 status = PAYMENT_STATUS.get(str(r["status"]))
                 if status is None:
                     raise BadRow(f"unknown payment status {r['status']!r}")
-                utr, rrn = self._references(r)
+                utr, rrn = self._references(r, by_id)
                 if not utr and not rrn and status != "success":
                     return None  # it never got as far as the bank, so no complaint can name it
                 return SourceRecord(**common, utr=utr, rrn=rrn, amount_paise=_paise(r), status=status,
@@ -118,7 +125,7 @@ class RazorpayApi(_Snapshot):
                 status = REFUND_STATUS.get(str(r["status"]))
                 if status is None:
                     raise BadRow(f"unknown refund status {r['status']!r}")
-                utr, rrn = self._references(payments.get(str(r["payment_id"])))
+                utr, rrn = self._references(payments.get(str(r["payment_id"])), by_id)
                 bank = r.get("acquirer_data") or {}
                 return SourceRecord(**common, utr=utr, rrn=rrn, amount_paise=_paise(r), status=status,
                                     at=_time(r.get("created_at")),
@@ -135,7 +142,7 @@ class RazorpayRecon(_Snapshot):
     marker = "verita.razorpay.recon"
 
     def parse(self, file: SourceFile) -> ParsedFile:
-        payments = self._payments(file)
+        payments, by_id = self._payments(file), self._by_payment_id(file)
         paid_out = {str(r.get("id")) for _, t in file.lines() if '"settlement"' in t
                     and (r := _quiet(t)).get("entity") == "settlement" and r.get("status") == "processed"}
 
@@ -148,7 +155,7 @@ class RazorpayRecon(_Snapshot):
             if not r.get("settled") or r.get("on_hold") or str(r.get("settlement_id")) not in paid_out:
                 return None  # not final yet
             payment_id = str(r.get("payment_id") or (r["entity_id"] if what == "payment" else ""))
-            utr, rrn = self._references(payments.get(payment_id))
+            utr, rrn = self._references(payments.get(payment_id), by_id)
             raw = {"payment_id": payment_id, "settlement_id": r["settlement_id"],
                    "settlement_utr": r.get("settlement_utr")}
             if what == "refund":

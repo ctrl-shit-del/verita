@@ -153,6 +153,25 @@ def test_lines_it_cannot_be_sure_of_are_quarantined(line: str) -> None:
     assert len(report.quarantined) == 1 and not s.records
 
 
+def test_without_an_rrn_only_test_mode_goes_by_the_payment_id() -> None:
+    replay = Replay()
+    for p in replay.data["payments"]:
+        p["acquirer_data"] = {}
+    client = httpx.Client(transport=replay)
+    plain = RazorpayReader("rzp_test_x", "s", client=client)
+    s = Sources()
+    snap = plain.run(plain.start(*WINDOW))
+    assert s.load(snap.name, snap.data).quarantined and not s.for_reference("pay_Test0000000002")
+    byid = RazorpayReader("rzp_test_x", "s", client=client, match_on_payment_id=True)
+    s = Sources()
+    for snap in (byid.run(byid.start(*WINDOW)), byid.run_settlement(byid.start_settlement(MANIFEST["recon_day"]))):
+        assert not s.load(snap.name, snap.data).quarantined
+    lines = s.for_reference("pay_Test0000000002")
+    assert {x.status for x in lines} >= {"success", "refunded"} and all(x.rrn == "" for x in s.records)
+    with pytest.raises(ValueError, match="only for test keys"):
+        RazorpayReader("rzp_live_x", "s", match_on_payment_id=True)
+
+
 def test_the_cumulative_rule_reads_the_same_source() -> None:
     replay = Replay()
     conn = RazorpayRefundConnector("rzp_test_x", "s", client=httpx.Client(transport=replay), sleep=lambda _: None)

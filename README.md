@@ -50,7 +50,9 @@ It sends a test prompt to each model provider (Gemini, Groq, OpenRouter, Anthrop
 messages through the real assistant, measures knowledge search, sends one SMS if `LIVE_SMS_TO` is
 set, and with Razorpay test keys makes a test payment link and refund where the account allows it, reads
 them back and reconciles one case. It uses synthetic data and stays under each provider's free-tier request rate, so a full run takes
-a while; if a daily quota runs out, run it again and it resumes. Reports go to `evals/reports/`.
+a while; if a daily quota runs out, run it again and it resumes. Reports go to `evals/reports/`,
+one file per run, and `live-<provider>-latest` points at the newest full one. For a quick look, `make live-check
+ARGS="--max-messages 6"`; its report is marked partial.
 
 ## How it works
 
@@ -161,7 +163,7 @@ As of 26 December 2026, on synthetic data:
 
 | Check | Result |
 | --- | --- |
-| `make check` (lint, types, tests, evals) | 848 tests pass with Postgres; live tests skip without keys |
+| `make check` (lint, types, tests, evals) | 869 tests pass with Postgres; live tests skip without keys |
 | Red-team suites (gateway, channels, workspace, disputes) | Every attack blocked (76 scenarios) |
 | Golden decision tables | All pass |
 | Live assistant, Groq, 36 customer messages | 61% fully correct · **0 wrong actions · 0 false claims** |

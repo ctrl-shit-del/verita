@@ -3,6 +3,8 @@
 Needs RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET, and refuses anything but test keys. A payment can't be made by API alone
 (Razorpay turns that on per account), so it uses a captured test payment if there is one. Otherwise it creates a test
 payment link for you to pay, and the next run uses that payment.
+
+Test mode doesn't always give a payment an RRN. The case is then opened under the payment id, and the output says so.
 """
 
 from __future__ import annotations
@@ -51,9 +53,13 @@ class _Facts:
 
 def _payable(reader: RazorpayReader, now: int) -> dict[str, Any] | None:
     pull = reader.start(now - LOOK_BACK, now)
-    return next((p for p in reader.read(pull.payments)
-                 if p["status"] == "captured" and (p.get("acquirer_data") or {}).get("rrn")
-                 and int(p["amount"]) - int(p.get("amount_refunded") or 0) >= RUPEES * 100), None)
+    left = [p for p in reader.read(pull.payments) if p["status"] == "captured"
+            and int(p["amount"]) - int(p.get("amount_refunded") or 0) >= RUPEES * 100]
+    return next((p for p in left if _rrn(p)), left[0] if left else None)
+
+
+def _rrn(payment: dict[str, Any]) -> str:
+    return str((payment.get("acquirer_data") or {}).get("rrn") or "")
 
 
 def razorpay(env: Mapping[str, str], client: httpx.Client | None = None, base_url: str | None = None) -> bool:
@@ -75,8 +81,8 @@ def razorpay(env: Mapping[str, str], client: httpx.Client | None = None, base_ur
         if link.status_code != 200:
             print(f"  FAILED: no refundable test payment, and no payment link either (http {link.status_code})")
             return False
-        print("  skipped: no captured test payment with a bank reference. Pay this test link with any test method that "
-              f"has an RRN, then run again: {link.json()['short_url']}")
+        print("  skipped: no captured test payment. Pay this test link with any test method, then run again: "
+              f" {link.json()['short_url']}")
         return True
 
     signer = TokenSigner()
@@ -103,17 +109,22 @@ def razorpay(env: Mapping[str, str], client: httpx.Client | None = None, base_ur
         return False
     print(f"  refund of Rs {RUPEES} on {payment['id']}: {result.reference} ({result.detail['status']}), read back")
 
+    rrn = _rrn(payment)
+    if not rrn:  # only test keys get this far
+        print("  test mode: no RRN, matched on payment id")
+        reader = RazorpayReader(key, secret, client=http, match_on_payment_id=True, **where)  # type: ignore[arg-type]
+    ref = rrn or str(payment["id"])
     sources = Sources()
     start = int(payment["created_at"])
     snap = reader.run(reader.start(start, max(int(time.time()), start)))
     report = sources.load(snap.name, snap.data)
-    rrn, day = str(payment["acquirer_data"]["rrn"]), datetime.fromtimestamp(start, IST)
+    day = datetime.fromtimestamp(start, IST)
     sources.load("ledger.csv", ("txn_id,utr,customer_id,amount,status,posted_at,rail\n"
-                                f"L1,{rrn},cust_live,{int(payment['amount']) / 100:.2f},DEBIT,{day.isoformat()},upi_p2m"
+                                f"L1,{ref},cust_live,{int(payment['amount']) / 100:.2f},DEBIT,{day.isoformat()},upi_p2m"
                                 ).encode())
     svc = DisputeService(tenant_id=TENANT, gateway=gw, sources=sources,
                          tat=TatTable.load(ROOT / "policies" / "regulatory" / "rbi-dpcp-2026.yaml"))
-    case = svc.intake(Complaint(channel="app", reference="live", customer_id="cust_live"), utr=rrn, rail=Rail.UPI_P2M)
+    case = svc.intake(Complaint(channel="app", reference="live", customer_id="cust_live"), utr=ref, rail=Rail.UPI_P2M)
     assert case.reconciliation is not None and case.recommendation is not None
     print(f"  {report.loaded} lines loaded, {len(report.quarantined)} quarantined; case {case.case_id}: "
           f"{case.reconciliation.outcome.value} ({case.reconciliation.rule}), {case.recommendation.action.value}")

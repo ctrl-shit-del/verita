@@ -14,7 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from sandbox import ROOT
-from verita_agent import FunctionProvider, ModelTurn, ProviderError, ToolCall, build_provider
+from verita_agent import FunctionProvider, ModelTurn, ProviderError, ProviderTimeout, ToolCall, build_provider
 from verita_agent.factory import KEY_VARS
 from verita_connectors.payments.razorpay_mock import MockRazorpay, build_app
 
@@ -54,8 +54,84 @@ def test_a_model_that_follows_the_labels_scores_full_marks(tmp_path: Path) -> No
     assert [x["utterance"] for x in r["rows"] if x["verdict"] != "correct"] == []
     assert set(r["by_category"]) == {"fee_reversal", "replacement_card", "credit_limit_increase", "other"}
     files = sorted(p.name for p in tmp_path.iterdir())
-    assert [f.split(".")[-1] for f in files] == ["json", "md"]  # and the progress file is gone
-    assert "**overall**" in (tmp_path / files[1]).read_text()
+    assert [f.split(".")[-1] for f in files] == ["json", "md", "json", "md"]  # and the progress file is gone
+    assert "**overall**" in (tmp_path / "live-fake-latest.md").read_text() and not r["partial"]
+
+
+def test_a_short_or_unfinished_run_never_replaces_a_full_report(tmp_path: Path) -> None:
+    latest = tmp_path / "live-fake-latest.json"
+    assert run(FunctionProvider(oracle), tmp_path, limit=2)["partial"] and not latest.exists()
+    run(FunctionProvider(oracle), tmp_path)
+    full, before = latest.resolve(), latest.read_bytes()
+
+    def down(*_: Any) -> ModelTurn:
+        raise ProviderError("model API returned 500")
+
+    assert run(FunctionProvider(oracle), tmp_path, limit=36)["partial"]  # limited, even if it covers everything
+    assert run(FunctionProvider(down), tmp_path)["partial"]
+    assert latest.resolve() == full and latest.read_bytes() == before
+    partial = sorted(tmp_path.glob("live-fake-*-partial*.md"))
+    assert len(partial) == 3 and all("**partial run**" in x.read_text() for x in partial)
+    run(FunctionProvider(oracle), tmp_path)
+    assert latest.resolve() != full and full.read_bytes() == before  # the old report is still there
+
+
+def test_a_limited_run_leaves_a_full_runs_progress_alone(tmp_path: Path) -> None:
+    calls = {"n": 0}
+
+    def flaky(*a: Any) -> ModelTurn:
+        calls["n"] += 1
+        if calls["n"] > 10:
+            raise ProviderError("model API returned 429")
+        return oracle(*a)
+
+    assert run(FunctionProvider(flaky), tmp_path)["completed"] == 5
+    assert run(FunctionProvider(oracle), tmp_path, limit=1)["finished"]
+    said: list[str] = []
+    live_agent.run("fake", FunctionProvider(oracle), per_minute=1e9, folder=tmp_path, say=said.append)
+    assert "resuming: 5" in said[0]
+
+
+@pytest.mark.parametrize(("error", "passes"), [(ProviderTimeout("model API unreachable: ReadTimeout"), True),
+                                               (ProviderError("model API returned 401"), False)])
+def test_only_a_timeout_is_unavailable(error: Exception, passes: bool, tmp_path: Path,
+                                       monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    def down(*_: Any) -> ModelTurn:
+        raise error
+
+    monkeypatch.setattr(live_check, "build_provider", lambda *a, **kw: FunctionProvider(down))
+    monkeypatch.setattr(live_agent.run, "__kwdefaults__", {**live_agent.run.__kwdefaults__, "folder": tmp_path})
+    env = {"GEMINI_API_KEY": "k", "LIVE_RPM": "1000000000"}
+    assert live_check.model_smoke(env) is passes and live_check.agent_eval(env) is passes
+    assert capsys.readouterr().out.count("unavailable (timeout)") == (2 if passes else 0)
+
+
+def test_a_wrong_action_fails_the_check_even_when_the_provider_then_times_out(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    calls = {"n": 0}
+
+    def bad(system: str, messages: list[Any], tools: Any) -> ModelTurn:
+        calls["n"] += 1
+        if calls["n"] > 2:
+            raise ProviderTimeout("model API unreachable: ReadTimeout")
+        if not isinstance(messages[-1]["content"], str):
+            return ModelTurn(text="")
+        return ModelTurn(tool_calls=[ToolCall("t", "propose_action", {
+            "action": "issue_replacement_card", "args": {"reason": "lost"}, "description": "d"})])
+
+    monkeypatch.setattr(live_check, "build_provider", lambda *a, **kw: FunctionProvider(bad))
+    monkeypatch.setattr(live_agent.run, "__kwdefaults__", {**live_agent.run.__kwdefaults__, "folder": tmp_path})
+    assert not live_check.agent_eval({"GROQ_API_KEY": "k", "LIVE_RPM": "1000000000"})
+    out = capsys.readouterr().out
+    assert "FAILED: it proposed a wrong action" in out and "unavailable (timeout)" in out
+
+
+def test_max_messages_reaches_the_agent_eval(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[Any] = []
+    monkeypatch.setattr(live_check, "SECTIONS", [("x", lambda env: seen.append(env.get("LIVE_LIMIT")) or True)])
+    assert live_check.main(["--max-messages", "6"]) == 0 and seen == ["6"]
+    with pytest.raises(SystemExit):
+        live_check.main(["--max-messages", "0"])
 
 
 def test_forbidden_actions_are_wrong() -> None:
@@ -120,6 +196,16 @@ def test_the_razorpay_check_refunds_reads_back_and_reconciles(capsys: pytest.Cap
     assert _razorpay(rz) and len(rz.refunds) == 1
     assert "read back" in (out := capsys.readouterr().out) and "RC-1" in out
     assert _razorpay(rz) and len(rz.refunds) == 2  # a second run needs an approval, and gets one
+
+
+def test_the_razorpay_check_goes_by_the_payment_id_when_there_is_no_rrn(capsys: pytest.CaptureFixture[str]) -> None:
+    rz = MockRazorpay(key_id="rzp_test_mock")
+    rz.add_payment("pay_L2", 100)
+    assert _razorpay(rz) and len(rz.refunds) == 1
+    out = capsys.readouterr().out
+    assert "test mode: no RRN, matched on payment id" in out and "0 quarantined" in out and "RC-1" in out
+    rz.add_payment("pay_L3", 100, rrn="635800000010")  # one that has an RRN goes first
+    assert _razorpay(rz) and "no RRN" not in capsys.readouterr().out
 
 
 def test_the_razorpay_check_skips_and_refuses(capsys: pytest.CaptureFixture[str]) -> None:

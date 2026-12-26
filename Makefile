@@ -21,7 +21,7 @@ evals:
 
 # Real services, only when their keys are in .env or the environment. Never part of `make check`.
 live-check:
-	$(PY) evals/live_check.py
+	$(PY) evals/live_check.py $(ARGS)
 
 retrieval-eval:
 	$(PY) evals/retrieval_eval.py
