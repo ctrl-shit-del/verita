@@ -10,21 +10,22 @@ from typing import Any
 import httpx
 
 FOLDER = Path(__file__).parent / "fixtures" / "razorpay"
+RECORDED = FOLDER / "recorded"  # real answers, from make record-razorpay
 MANIFEST = json.loads((FOLDER / "manifest.json").read_text())
 
 
-def items(name: str) -> list[dict[str, Any]]:
-    return list(json.loads((FOLDER / f"{name}.json").read_text())["items"])
+def items(name: str, folder: Path = FOLDER) -> list[dict[str, Any]]:
+    return list(json.loads((folder / f"{name}.json").read_text())["items"])
 
 
 class Replay(httpx.MockTransport):
     """`trouble` holds status codes or exceptions to answer with first, keyed by how many requests came before."""
 
-    def __init__(self, trouble: dict[int, int | Exception] | None = None) -> None:
+    def __init__(self, trouble: dict[int, int | Exception] | None = None, folder: Path = FOLDER) -> None:
         super().__init__(self._answer)
         self.trouble = trouble or {}
         self.paths: list[str] = []
-        self.data = {n: items(n) for n in ("payments", "refunds", "settlements", "recon")}
+        self.data = {n: items(n, folder) for n in ("payments", "refunds", "settlements", "recon")}
 
     def _answer(self, request: httpx.Request) -> httpx.Response:
         assert request.method == "GET", "the source must never write"

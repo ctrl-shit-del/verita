@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx
 import pytest
-from razorpay_replay import MANIFEST, Replay
+from razorpay_replay import MANIFEST, RECORDED, Replay, items
 
 from verita_connectors.payments import Interrupted, RazorpayError, RazorpayReader, RazorpayRefundConnector
 from verita_disputes import Outcome, Sources
@@ -182,4 +182,31 @@ def test_the_cumulative_rule_reads_the_same_source() -> None:
 
 
 def test_fixtures_say_where_they_came_from() -> None:
-    assert MANIFEST["origin"] in {"documented", "recorded"}
+    assert MANIFEST["origin"] == "documented"
+    assert json.loads((RECORDED / "manifest.json").read_text())["origin"] == "recorded"
+
+
+def _fields(value: Any, path: str = "") -> set[str]:
+    if isinstance(value, list):
+        return set().union(*(_fields(x, path) for x in value))
+    if not isinstance(value, dict):
+        return set()
+    return {f"{path}{k}" for k in value} | set().union(*(_fields(v, f"{path}{k}.") for k, v in value.items()))
+
+
+@pytest.mark.parametrize("name", ["payments", "refunds", "recon", "settlements"])
+def test_the_scenarios_have_every_field_the_real_api_returned(name: str) -> None:
+    assert _fields(items(name, RECORDED)) - _fields(items(name)) == set()
+
+
+def test_the_real_answers_can_be_read() -> None:
+    about = json.loads((RECORDED / "manifest.json").read_text())
+    replay = Replay(folder=RECORDED)
+    r, _ = reader(replay, match_on_payment_id=True)  # test payments don't always have an RRN
+    s = Sources()
+    snap = r.run(r.start(about["from"], about["to"]))
+    assert s.load(snap.name, snap.data).quarantined == []
+    assert len(s.records) >= len(replay.data["refunds"]) and replay.data["payments"]
+    for p in replay.data["payments"]:
+        for private in ("name", "last4", "token_iin"):
+            assert not p.get("card") or f'"{private}"'.encode() not in snap.data

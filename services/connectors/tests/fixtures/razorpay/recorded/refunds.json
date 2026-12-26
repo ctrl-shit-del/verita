@@ -1,0 +1,25 @@
+{
+ "entity": "collection",
+ "count": 1,
+ "items": [
+  {
+   "acquirer_data": {
+    "arn": "10000000000000"
+   },
+   "amount": 100,
+   "batch_id": null,
+   "created_at": 1798289047,
+   "currency": "INR",
+   "entity": "refund",
+   "id": "rfnd_UGgCMIu50Ehme5",
+   "notes": {
+    "verita_request": "req_8d2cd0aaa5a14018814d"
+   },
+   "payment_id": "pay_UGg8IxkPWfy71D",
+   "receipt": null,
+   "speed_processed": "normal",
+   "speed_requested": "normal",
+   "status": "processed"
+  }
+ ]
+}

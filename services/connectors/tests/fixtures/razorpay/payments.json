@@ -83,7 +83,7 @@
    "refund_status": null,
    "captured": false,
    "description": "Test Transaction",
-   "card_id": null,
+   "card_id": "card_Test0000000004",
    "bank": null,
    "wallet": null,
    "vpa": null,
@@ -100,7 +100,20 @@
    "acquirer_data": {
     "auth_code": "828553"
    },
-   "created_at": 1798086780
+   "created_at": 1798086780,
+   "card": {
+    "id": "card_Test0000000004",
+    "entity": "card",
+    "name": "Test Customer",
+    "last4": "1111",
+    "network": "Visa",
+    "type": "credit",
+    "issuer": null,
+    "international": false,
+    "emi": false,
+    "sub_type": "consumer",
+    "token_iin": null
+   }
   },
   {
    "id": "pay_Test0000000003",

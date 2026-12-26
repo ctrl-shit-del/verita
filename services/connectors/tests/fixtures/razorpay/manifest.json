@@ -1,6 +1,6 @@
 {
  "origin": "documented",
- "note": "Written by hand in the shape https://razorpay.com/docs/api/ documents, not recorded from the API: there were no test keys. Replace with evals/record_razorpay.py, which sets origin to recorded.",
+ "note": "Scenarios written by hand in the shape https://razorpay.com/docs/api/ documents. Real test-mode answers are in recorded/ (make record-razorpay); a test checks that every field seen there also exists here.",
  "checked": "2026-12-26",
  "from": 1798086600,
  "to": 1798172999,

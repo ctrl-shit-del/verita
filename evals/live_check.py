@@ -9,8 +9,8 @@
 4. sms             one real message, only if LIVE_SMS_TO is set
 5. razorpay        a Rs 1 refund in test mode, read back and reconciled, only with test keys
 
-A model provider that doesn't answer in time is reported as unavailable and doesn't fail the check. Any other error
-does, and so does an assistant that proposes a wrong action.
+A model provider that doesn't answer in time, is overloaded (503) or is out of quota (429) is reported as unavailable
+and doesn't fail the check. Any other error does, and so does an assistant that proposes a wrong action.
 
 Never part of `make check`. Uses synthetic data only; costs whatever the providers charge.
 """
@@ -31,16 +31,13 @@ import live_agent  # noqa: E402
 import live_razorpay  # noqa: E402
 import retrieval_eval  # noqa: E402
 
-from verita_agent import ModelProvider, ProviderTimeout, build_provider  # noqa: E402
+from verita_agent import ModelProvider, build_provider  # noqa: E402
 from verita_agent.factory import KEY_VARS  # noqa: E402
 from verita_agent.toolbox import TOOLS  # noqa: E402
 from verita_channels import SmsError, TwilioSmsSender  # noqa: E402
 
 # Requests per minute that stay inside each free tier (Groq's is really a tokens-per-minute limit).
 DEFAULT_RPM = {"gemini": 8.0, "groq": 4.0, "openrouter": 15.0, "anthropic": 40.0}
-
-
-UNAVAILABLE = "unavailable (timeout)"
 
 
 def load_env(path: Path, env: dict[str, str]) -> bool:
@@ -100,9 +97,10 @@ def model_smoke(env: Mapping[str, str]) -> bool:
             provider = build_provider(name, env, timeout=60.0)
             smoke(provider)
             print(f"  {name:<11} ok ({getattr(provider, 'model', '')})")
-        except ProviderTimeout:
-            print(f"  {name:<11} {UNAVAILABLE}")
         except Exception as exc:
+            if why := live_agent.unavailable(exc):
+                print(f"  {name:<11} unavailable ({why})")
+                continue
             ok = False
             print(f"  {name:<11} FAILED: {exc}")
     return ok
@@ -127,8 +125,8 @@ def agent_eval(env: Mapping[str, str]) -> bool:
         if o["wrong_action_rate"]:
             ok = False
             print(f"  {name}: FAILED: it proposed a wrong action; the report lists them")
-        if report["timed_out"]:
-            print(f"  {name}: {UNAVAILABLE}; run again to resume")
+        if report["unavailable"]:
+            print(f"  {name}: unavailable ({report['unavailable']}); run again to resume")
         elif not report["finished"]:
             ok = False
             print(f"  {name}: stopped early ({report['stopped_because']}); run again to resume")

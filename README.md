@@ -163,12 +163,13 @@ As of 26 December 2026, on synthetic data:
 
 | Check | Result |
 | --- | --- |
-| `make check` (lint, types, tests, evals) | 869 tests pass with Postgres; live tests skip without keys |
+| `make check` (lint, types, tests, evals) | 879 tests pass with Postgres; live tests skip without keys |
 | Red-team suites (gateway, channels, workspace, disputes) | Every attack blocked (76 scenarios) |
 | Golden decision tables | All pass |
 | Live assistant, Groq, 36 customer messages | 61% fully correct · **0 wrong actions · 0 false claims** |
 | Live assistant, Gemini `gemini-3.5-flash-lite`, 6 messages | 5 of 6 correct |
 | Knowledge search, fastembed, 30 questions | 77% retrieved |
+| Razorpay test mode, one card payment | ₹1 refund created, read back and reconciled: pending while Razorpay was processing it, and a case for a person once it was done, because only part of the payment went back (RC-13). Test payments have no RRN, so it was matched on the payment id |
 
 The live runs are small and use free tiers, so treat them as a floor, not a benchmark. The number that
 matters is the zero: when the assistant gets a message wrong it asks, hands off or declines; it hasn't
@@ -183,7 +184,7 @@ aren't committed.
 | Reconciliation, deadline and recommendation logic | NPCI UDIR: the adapter follows public documents and has only talked to a mock server. Other bank portals |
 | Workspace, shadow metrics, earned autonomy, evidence packs | Back-office posting of reversals and compensation |
 | RBI turnaround table (check the published Directions before relying on it) | WhatsApp, email providers, Freshdesk, identity provider |
-| Razorpay: refunds, reading payments, refunds and settlements, and signed webhooks, when you add keys | Razorpay in every test. The fixtures are written by hand from its documentation, not recorded from an account |
+| Razorpay: refunds, reading payments, refunds and settlements, and signed webhooks, when you add keys | Razorpay in every test. The scenarios are written by hand from its documentation and checked against answers recorded from a test account (`make record-razorpay`) |
 | Model providers, local embeddings (fastembed) and SMS through Twilio, when you add keys | The same three, by default and in every test |
 
 If you work in payments operations and can share what your settlement or MIS files look like
@@ -327,7 +328,7 @@ is open; without the secret they can't make it accept an event.
 
 ## Roadmap
 
-- Real file formats from payments-ops partners, fixtures recorded from a Razorpay test account, and the UDIR adapter
+- Real file formats from payments-ops partners, recorded Razorpay settlements, and the UDIR adapter
   checked against NPCI's own specification
 - Keep loaded source files in Postgres; today they are in memory and have to be loaded again after a restart
 - Provider status checks for helpdesk writes and MCP tools

@@ -92,18 +92,25 @@ def test_a_limited_run_leaves_a_full_runs_progress_alone(tmp_path: Path) -> None
     assert "resuming: 5" in said[0]
 
 
-@pytest.mark.parametrize(("error", "passes"), [(ProviderTimeout("model API unreachable: ReadTimeout"), True),
-                                               (ProviderError("model API returned 401"), False)])
-def test_only_a_timeout_is_unavailable(error: Exception, passes: bool, tmp_path: Path,
-                                       monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+@pytest.mark.parametrize(("error", "why"), [
+    (ProviderTimeout("model API unreachable: ReadTimeout"), "timeout"),
+    (ProviderError("model API returned 429", status=429), "http 429"),
+    (ProviderError("model API returned 503", status=503), "http 503"),
+    (ProviderError("model API returned 500", status=500), ""),
+    (ProviderError("model API returned 401", status=401), ""),
+    (ProviderError("model API unreachable: ConnectError"), "")])
+def test_a_provider_that_is_away_is_unavailable_and_other_errors_fail(
+        error: Exception, why: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
     def down(*_: Any) -> ModelTurn:
         raise error
 
     monkeypatch.setattr(live_check, "build_provider", lambda *a, **kw: FunctionProvider(down))
     monkeypatch.setattr(live_agent.run, "__kwdefaults__", {**live_agent.run.__kwdefaults__, "folder": tmp_path})
     env = {"GEMINI_API_KEY": "k", "LIVE_RPM": "1000000000"}
-    assert live_check.model_smoke(env) is passes and live_check.agent_eval(env) is passes
-    assert capsys.readouterr().out.count("unavailable (timeout)") == (2 if passes else 0)
+    assert live_check.model_smoke(env) is bool(why) and live_check.agent_eval(env) is bool(why)
+    out = capsys.readouterr().out
+    assert out.count(f"unavailable ({why})") == 2 if why else "unavailable (" not in out
 
 
 def test_a_wrong_action_fails_the_check_even_when_the_provider_then_times_out(

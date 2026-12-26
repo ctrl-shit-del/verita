@@ -43,14 +43,18 @@ def run(folder: Path, replay: Replay, first: date = DAY, last: date = DAY) -> in
 def test_a_recording_replaces_the_fixtures_and_says_what_changed(folder: Path, capsys: Any) -> None:
     replay = Replay()
     replay.data["refunds"][0]["status"] = "processed"
-    replay.data["payments"][0].update(email="real.person@example.org", new_field=1)
+    replay.data["payments"][0].update(email="real.person@example.org", new_field=1, card={
+        "name": "Real Person", "last4": "9876", "network": "Visa", "token_iin": None})
     replay.data["refunds"] = [r for r in replay.data["refunds"] if r["id"] != "rfnd_Test000000003"]
     assert run(folder, replay, DAY, DAY + timedelta(days=2)) == 0
     out = capsys.readouterr().out
     assert "refunds: 5 -> 4 (removed rfnd_Test000000003; changed rfnd_Test000000005" in out
     assert "new fields new_field" in out and "recon: 5 -> 5" in out
     assert json.loads((folder / "manifest.json").read_text())["origin"] == "recorded"
-    assert "real.person" not in (folder / "payments.json").read_text()
+    written = (folder / "payments.json").read_text()
+    assert not any(x in written for x in ("real.person", "Real Person", "9876"))
+    assert json.loads(written)["items"][0]["card"] == {
+        "name": "Test Customer", "last4": "1111", "network": "Visa", "token_iin": None}  # the shape stays
     assert [p.name for p in folder.parent.iterdir()] == ["razorpay"]  # the temporary folder is gone
 
 
@@ -58,7 +62,7 @@ def test_nothing_found_writes_nothing(folder: Path, capsys: Any) -> None:
     replay, before = Replay(), contents(folder)
     replay.data = {n: [] for n in replay.data}
     assert run(folder, replay) == 1 and contents(folder) == before
-    assert "untouched" in capsys.readouterr().out
+    assert "Nothing was written" in capsys.readouterr().out
 
 
 def _set(name: str, **changes: Any) -> Any:
@@ -79,6 +83,11 @@ def test_a_recording_that_fails_the_check_writes_nothing(folder: Path, capsys: A
     assert run(folder, replay) == 1 and contents(folder) == before
     out = capsys.readouterr().out
     assert why in out and "+9198" not in out and "okbank" not in out
+
+
+def test_the_first_recording_needs_no_folder(tmp_path: Path) -> None:
+    assert run(tmp_path / "razorpay" / "recorded", Replay()) == 0
+    assert rec.FOLDER == FOLDER / "recorded"  # never the hand-written ones
 
 
 def test_an_emptied_file_is_pointed_out(folder: Path, capsys: Any) -> None:

@@ -1,13 +1,15 @@
-"""Record Razorpay test-mode answers as the fixtures the tests replay.
+"""Record real Razorpay test-mode answers next to the hand-written fixtures, in fixtures/razorpay/recorded/.
 
-    python evals/record_razorpay.py                      # today
-    python evals/record_razorpay.py --date 2026-12-24    # one day
-    python evals/record_razorpay.py --since 2026-12-20   # from that day to today
+    make record-razorpay                               # today
+    make record-razorpay ARGS="--date 2026-12-24"      # one day
+    make record-razorpay ARGS="--since 2026-12-20"     # from that day to today
 
 Test keys only. Everything about a person is replaced before it is written, whatever the account holds. The recording
-goes to a temporary folder first and replaces the fixtures only when it isn't empty and passes the checks below; until
-then nothing is touched. The tests in services/connectors/tests/test_razorpay_source.py describe the documented set of
-payments, so adjust them to what your account has.
+goes to a temporary folder first and replaces the last one only when it isn't empty and passes the checks below; until
+then nothing is touched.
+
+The hand-written scenarios one folder up are never changed. If a test then says that they lack a field which the real
+API returns, add it to them.
 """
 
 from __future__ import annotations
@@ -32,19 +34,27 @@ from live_check import load_env  # noqa: E402
 from verita_connectors.payments import RazorpayError, RazorpayReader  # noqa: E402
 from verita_connectors.payments.razorpay_source import PAYMENT_ID, Interrupted  # noqa: E402
 
-FOLDER = ROOT / "services" / "connectors" / "tests" / "fixtures" / "razorpay"
+FOLDER = ROOT / "services" / "connectors" / "tests" / "fixtures" / "razorpay" / "recorded"
 IST = ZoneInfo("Asia/Kolkata")
 FILES = ("payments", "refunds", "recon", "settlements")
 MAX_DAYS = 90  # the settlement report is asked for day by day
 FAKE: dict[str, Any] = {"email": "void@razorpay.com", "contact": "+919000090000", "vpa": "success@razorpay",
-                        "description": "Test Transaction", "card": None, "upi": None, "customer_id": None,
+                        "description": "Test Transaction", "name": "Test Customer", "last4": "1111",
+                        "token_iin": "411111", "iin": "411111", "account_number": "0000000000", "customer_id": None,
                         "token_id": None, "receipt": None, "order_receipt": None, "ip": None}
 Item = dict[str, Any]
 Recording = dict[str, list[Item]]
 
 
+def _without_people(v: Any) -> Any:
+    """The same shape at any depth, such as a payment's card, with the personal values replaced."""
+    if isinstance(v, dict):
+        return {k: (FAKE[k] if k in FAKE and x else _without_people(x)) for k, x in v.items()}
+    return [_without_people(x) for x in v] if isinstance(v, list) else v
+
+
 def scrub(x: Item) -> Item:
-    out = {k: (FAKE[k] if k in FAKE and v else v) for k, v in x.items()}
+    out = _without_people(x)
     notes = x.get("notes")
     out["notes"] = {k: v for k, v in notes.items() if k == "verita_request"} if isinstance(notes, dict) else []
     return out
@@ -185,10 +195,11 @@ def replace(folder: Path, new: Path) -> None:
 
 def save(folder: Path, found: Recording, first: date, last: date) -> int:
     if not any(found.values()):
-        print(f"Nothing found from {first} to {last}: no payments, refunds or settlements. The fixtures are untouched."
+        print(f"Nothing found from {first} to {last}: no payments, refunds or settlements. Nothing was written."
               " Try --date or --since.")
         return 1
-    # next to the fixtures, so that moving a file into place is one step
+    folder.mkdir(parents=True, exist_ok=True)
+    # next to the last recording, so that moving a file into place is one step
     with tempfile.TemporaryDirectory(prefix=".recording-", dir=folder.parent) as tmp:
         new = Path(tmp)
         for name in FILES:
@@ -199,19 +210,19 @@ def save(folder: Path, found: Recording, first: date, last: date) -> int:
             "to": _midnight(last + timedelta(days=1)) - 1, "recon_day": last.isoformat()}, indent=1) + "\n",
             encoding="utf-8")
         if wrong := problems(new):
-            print("The recording failed its check, so the fixtures are untouched:")
+            print("The recording failed its check, so nothing was written:")
             print("\n".join(f"  {p}" for p in wrong[:20]))
             return 1
         summary = differences(folder, new)
         replace(folder, new)
-    print("Fixtures replaced:")
+    print(f"Recorded in {folder}:")
     print("\n".join(f"  {s}" for s in summary))
     print("Look through the files before you commit them.")
     return 0
 
 
 def days(argv: Sequence[str] | None, today: date) -> tuple[date, date]:
-    ap = argparse.ArgumentParser(description="Record Razorpay test-mode answers as test fixtures.")
+    ap = argparse.ArgumentParser(description="Record Razorpay test-mode answers.")
     when = ap.add_mutually_exclusive_group()
     when.add_argument("--date", type=date.fromisoformat, metavar="YYYY-MM-DD", help="one day (default: today)")
     when.add_argument("--since", type=date.fromisoformat, metavar="YYYY-MM-DD", help="from this day to today")
@@ -236,7 +247,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         found = record(RazorpayReader(key, secret), first, last)
     except RazorpayError as exc:
-        print(f"Razorpay didn't answer in full, so the fixtures are untouched: {exc}")
+        print(f"Razorpay didn't answer in full, so nothing was written: {exc}")
         return 1
     return save(FOLDER, found, first, last)
 

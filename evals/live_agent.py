@@ -84,6 +84,14 @@ class MockCardDesk:
         return ExecutionResult(ok=True, reference=f"mock_{idempotency_key[-6:]}")
 
 
+def unavailable(exc: Exception) -> str:
+    """Why the provider can't be used right now, if that is all that's wrong: too slow, overloaded or out of quota."""
+    if isinstance(exc, ProviderTimeout):
+        return "timeout"
+    status = getattr(exc, "status", None)
+    return f"http {status}" if status in {429, 503} else ""
+
+
 @dataclass
 class RateLimited:
     """Spaces out model calls. Time spent waiting is kept apart so it doesn't count as latency."""
@@ -94,7 +102,7 @@ class RateLimited:
     clock: Callable[[], float] = time.monotonic
     waited: float = 0.0
     model_seconds: float = 0.0
-    timed_out: bool = False  # whether the last failure was a timeout
+    unavailable: str = ""  # why, if the last failure was only the provider being away
     _next: float = 0.0
 
     def complete(self, system: str, messages: list[Message], tools: Sequence[ToolSpec]) -> ModelTurn:
@@ -107,7 +115,7 @@ class RateLimited:
         try:
             return self.inner.complete(system, messages, tools)
         except ProviderError as exc:
-            self.timed_out = isinstance(exc, ProviderTimeout)
+            self.unavailable = unavailable(exc)
             raise
         finally:
             self.model_seconds += self.clock() - start
@@ -261,7 +269,8 @@ def run(name: str, provider: ModelProvider, *, per_minute: float, limit: int | N
     if done:
         say(f"  resuming: {len(done)} utterances already done")
     limited = RateLimited(provider, per_minute, sleep=sleep)
-    failures, stopped, only_timeouts = 0, "", True
+    failures, stopped = 0, ""
+    away: list[str] = []  # one entry per failed message; empty text for a real error
     with progress.open("a", encoding="utf-8") as out:
         for i, row in enumerate(bank, start=1):
             if row["account_id"] in done:
@@ -269,7 +278,7 @@ def run(name: str, provider: ModelProvider, *, per_minute: float, limit: int | N
             result, error = run_one(limited, row)
             if result is None:
                 failures, stopped = failures + 1, str(error)
-                only_timeouts = only_timeouts and limited.timed_out
+                away.append(limited.unavailable)
                 if failures >= STOP_AFTER_ERRORS:
                     break
                 continue
@@ -286,7 +295,7 @@ def run(name: str, provider: ModelProvider, *, per_minute: float, limit: int | N
         "at": now.isoformat(timespec="seconds"), "partial": limit is not None or not finished,
         "completed": len(rows), "total": len(bank),
         "finished": finished, "stopped_because": "" if finished else stopped,
-        "timed_out": not finished and only_timeouts, "requests_per_minute": per_minute,
+        "unavailable": away[-1] if away and all(away) else "", "requests_per_minute": per_minute,
         "overall": summarise(rows),
         "by_category": {c: summarise([r for r in rows if r.category == c])
                         for c in dict.fromkeys(r.category for r in rows)},

@@ -1,7 +1,7 @@
 PY ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 export PYTHONPATH := packages/gateway:services/ledger:services/api:services/connectors:services/agent:services/channels:services/workspace:services/disputes:examples
 
-.PHONY: check lint type test evals retrieval-eval live-check up down demo demo-disputes agent-demo channel-demo serve serve-channels guard
+.PHONY: check lint type test evals retrieval-eval live-check record-razorpay up down demo demo-disputes agent-demo channel-demo serve serve-channels guard
 
 check: lint type guard test evals
 
@@ -22,6 +22,10 @@ evals:
 # Real services, only when their keys are in .env or the environment. Never part of `make check`.
 live-check:
 	$(PY) evals/live_check.py $(ARGS)
+
+# Real test-mode answers -> services/connectors/tests/fixtures/razorpay/recorded, e.g. make record-razorpay ARGS="--since 2026-12-26"
+record-razorpay:
+	$(PY) evals/record_razorpay.py $(ARGS)
 
 retrieval-eval:
 	$(PY) evals/retrieval_eval.py
