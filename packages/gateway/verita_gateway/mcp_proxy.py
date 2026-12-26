@@ -50,7 +50,8 @@ class McpToolConnector:
 
 @dataclass
 class ProxyResult:
-    # executed | failed | blocked | needs_reconciliation | awaiting_step_up | awaiting_approval | escalated | read
+    # executed | failed | blocked | needs_reconciliation | already_open |
+    # awaiting_step_up | awaiting_approval | escalated | read
     status: str
     request_id: str | None
     tier: Tier | None
@@ -94,7 +95,8 @@ class GovernedToolProxy:
             result = await self._gw.execute_async(self._tenant, d.request_id, token=out.token,
                                                   idempotency_key=d.request_id, connector=self._connector)
             return self._finished(d.request_id, d.tier, d.completion_message, d.rationale, result)
-        return ProxyResult(_PENDING[out.state], d.request_id, d.tier, d.customer_message, d.rationale)
+        status = "already_open" if out.repeat else _PENDING[out.state]
+        return ProxyResult(status, d.request_id, d.tier, d.customer_message, d.rationale)
 
     async def resume(self, request_id: str, token: str) -> ProxyResult:
         """Finish a call after step-up verification or human approval issued a token."""

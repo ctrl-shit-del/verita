@@ -224,6 +224,7 @@ def policy_from_dict(doc: dict[str, Any]) -> Policy:
             risk_class=doc["action"]["risk_class"],
             description=doc["action"].get("description", ""),
             required_args=tuple(doc["action"].get("required_args", ())),
+            exclusive_on=tuple(doc["action"].get("exclusive_on", ())),
         )
         clauses = tuple(
             Clause(

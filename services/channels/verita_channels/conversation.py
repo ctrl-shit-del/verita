@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from verita_agent import AgentReply, AgentRuntime, Session
-from verita_gateway import RequestState
+from verita_gateway import InvalidTransition, RequestState
 
 from .otp import OtpService, SmsError, VerifyResult
 from .stores import ConversationStore, InMemoryConversationStore, InMemoryOutboxStore, OutboxStore
@@ -289,7 +289,12 @@ class ConversationService:
         result = self.otp.verify(rid, code)
         if result == VerifyResult.OK:
             conv.awaiting_code_for = None
-            token = self.gateway.confirm_step_up(self.tenant_id, rid, method="sms_otp")
+            try:
+                token = self.gateway.confirm_step_up(self.tenant_id, rid, method="sms_otp")
+            except InvalidTransition:  # it waited too long and was closed
+                conv.session.pending.pop(rid, None)
+                return [OutMessage("That request has expired, so nothing was changed. Please ask again if you still "
+                                   "need it.")]
             reply = self.runtime.resume(conv.session, rid, token)
             self._watch_executed(conv, reply)
             return [OutMessage(reply.text, meta={"decisions": reply.decisions})]

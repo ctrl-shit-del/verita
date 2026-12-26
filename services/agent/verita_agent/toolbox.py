@@ -262,6 +262,13 @@ class Toolbox:
             message = d.completion_message if result.ok else OUTCOME_UNKNOWN if result.outcome_unknown else (
                 "I couldn't complete that just now, so I've passed it to our team.")
             session.tried.append(f"{description} -> {'done' if result.ok else 'failed: ' + str(result.error)}")
+        elif out.repeat:
+            if out.state is RequestState.AWAITING_STEP_UP and d.request_id in session.pending:
+                # Asked again in the same conversation: the channel sends a new code for the open request.
+                message = self.gateway.get(session.tenant_id, d.request_id).decision.customer_message
+            else:
+                state = "already_open"
+            session.tried.append(f"{description} -> earlier request {d.request_id} is still open")
         else:
             if out.state in (RequestState.AWAITING_STEP_UP, RequestState.AWAITING_APPROVAL):
                 session.pending[d.request_id] = action

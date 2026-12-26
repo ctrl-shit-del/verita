@@ -39,6 +39,7 @@ EVENT_LABEL = {
     "rejected": "Rejected",
     "execution": "Execution",
     "blocked": "Blocked before running",
+    "repeat_refused": "Asked again while open",
     "token_rejected": "Token rejected",
     "external_status": "Provider status update",
     "kill_switch_on": "Kill switch on",

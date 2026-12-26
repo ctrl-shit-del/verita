@@ -163,7 +163,7 @@ def test_replay_shows_which_past_decisions_would_loosen(st: Stack) -> None:
 
 
 def test_two_person_publish(st: Stack) -> None:
-    approval_request(st)
+    earlier = approval_request(st)
     ravi, neha = login(st, "adm-ravi-dev"), login(st, "adm-neha-dev")
     page = ravi.get(f"{WS}/policies/refund_payment/sandbox").text
     r = ravi.post(f"{WS}/policies/refund_payment/sandbox", data={
@@ -183,6 +183,7 @@ def test_two_person_publish(st: Stack) -> None:
            if r.kind == "policy_published"]
     assert pub[0]["proposer"] == "ravi@acme" and pub[0]["approver"] == "neha@acme" and "looser" in pub[0]["replay"]
 
+    st.world.gateway.reject(TENANT, earlier, approver="neha@acme", reason="asked again under the new policy")
     wa(st, "please refund my prepayment of 20000")  # new decisions use 1.2: verification, not approval
     assert st.world.gateway.list_requests(TENANT, {RequestState.AWAITING_STEP_UP})
 

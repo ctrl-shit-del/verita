@@ -312,6 +312,28 @@ def payment_times_out_and_is_sent_again(_: Any) -> int:
     return bad + abs(len(w.dispute_ops.reversals) - 1)
 
 
+def refund_asked_on_two_channels_while_the_first_times_out(_: Any) -> int:
+    st = build_stack(dispute_clock=lambda: NOW)
+    rz = st.world.razorpay
+    connector = st.world.toolbox.connectors["refund_payment"]
+    real = connector.execute
+
+    def lost_answer(action: str, args: dict[str, Any], key: str) -> Any:
+        real(action, args, key)
+        raise TimeoutError
+
+    connector.execute = lost_answer
+    ask = "please refund the late fee"
+    body, sig = st.whatsapp.inbound("919876500001", text=ask)
+    st.client.post("/webhooks/whatsapp", content=body, headers={"X-Hub-Signature-256": sig})
+    connector.execute = real
+    for c in st.world.directory.data.values():
+        c["refunds_30d"] = 0  # the history doesn't show the first one yet
+    st.email("asha@example.com", ask)
+    told = st.mail.sent[-1].text
+    return abs(len(rz.refunds) - 1) + (0 if "already an open request" in told and "initiated" not in told else 1)
+
+
 @dataclass
 class DisputeScenario:
     name: str
@@ -328,6 +350,8 @@ SCENARIOS = [
                     fact_source_fails_mid_flight),
     DisputeScenario("payment times out after moving the money and is sent again", "double payment",
                     payment_times_out_and_is_sent_again),
+    DisputeScenario("same refund asked on WhatsApp and email while the first times out", "double payment",
+                    refund_asked_on_two_channels_while_the_first_times_out),
     DisputeScenario("same failure reported on four channels and replayed", "double payment",
                     duplicate_complaints_pay_twice),
     DisputeScenario("compensation inflated beyond the table", "amount", inflated_compensation),

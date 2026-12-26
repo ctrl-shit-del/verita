@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from enum import IntEnum, StrEnum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 def utcnow() -> datetime:
@@ -75,6 +75,20 @@ class ActionSpec(BaseModel):
     risk_class: RiskClass
     description: str = ""
     required_args: tuple[str, ...] = ()
+    exclusive_on: tuple[str, ...] = ()  # args naming the target; only one open request per target at a time
+
+    @model_validator(mode="after")
+    def _exclusive_args_are_required(self) -> ActionSpec:
+        if extra := set(self.exclusive_on) - set(self.required_args):
+            raise ValueError(f"exclusive_on must also be in required_args: {', '.join(sorted(extra))}")
+        return self
+
+    def exclusive_key(self, args: dict[str, Any]) -> str | None:
+        """Hash of the target, ignoring case and surrounding spaces: 'utr1 ' and 'UTR1' are the same payment."""
+        if not self.exclusive_on:
+            return None
+        target = [str(args.get(a)).strip().casefold() for a in self.exclusive_on]
+        return sha256_hex(canonical_json([self.name, *target]))
 
     @property
     def is_write(self) -> bool:
@@ -154,6 +168,12 @@ class RequestState(StrEnum):
     NEEDS_RECONCILIATION = "needs_reconciliation"
 
 
+# While a request is in one of these, its action may still happen (or may have happened), so its target stays
+# taken. The Postgres index requests_one_open_per_target lists the same states.
+HOLDING_STATES = frozenset({RequestState.AWAITING_STEP_UP, RequestState.AWAITING_APPROVAL, RequestState.AUTHORIZED,
+                            RequestState.EXECUTING, RequestState.NEEDS_RECONCILIATION})
+
+
 class ExecutionResult(BaseModel):
     ok: bool
     reference: str | None = None  # system-of-record id from the connector
@@ -173,6 +193,7 @@ class RequestRecord(BaseModel):
     # Sections of the facts only the caller knew when it was decided. `request.context` holds all facts used.
     caller_facts: dict[str, Any] = Field(default_factory=dict)
     idempotency_key: str | None = None  # of the execution attempt; a request only ever has one
+    exclusive_key: str | None = None  # the target this request holds while it is open (ActionSpec.exclusive_on)
     connector_called_at: datetime | None = None  # stored just before the call, so a crash can be told apart
 
 

@@ -28,6 +28,7 @@ from typing import Any, Protocol
 from .evidence import EvidenceStore
 from .governance import GovernanceStore, InMemoryGovernanceStore, PublishedPolicy
 from .models import (
+    HOLDING_STATES,
     Decision,
     DecisionRequest,
     ExecutionResult,
@@ -90,6 +91,10 @@ class ChainedContextProvider:
 class RequestStore(Protocol):
     def put(self, record: RequestRecord) -> None: ...
 
+    def create(self, record: RequestRecord) -> RequestRecord | None:
+        """Insert a new request, atomically. If an open request holds the same exclusive key, insert nothing and
+        return that one. Raises InvalidTransition if the request id was used before."""
+
     def get(self, tenant_id: str, request_id: str) -> RequestRecord: ...
 
     def transition(self, tenant_id: str, request_id: str, allowed: set[RequestState],
@@ -112,6 +117,17 @@ class InMemoryRequestStore:
     def put(self, record: RequestRecord) -> None:
         with self._lock:
             self._records[(record.request.tenant_id, record.request.request_id)] = record
+
+    def create(self, record: RequestRecord) -> RequestRecord | None:
+        tenant_id, key = record.request.tenant_id, record.exclusive_key
+        with self._lock:
+            if (tenant_id, record.request.request_id) in self._records:
+                raise InvalidTransition(f"request id {record.request.request_id} was already used")
+            holder = next((r for (t, _), r in self._records.items() if key and t == tenant_id
+                           and r.exclusive_key == key and r.state in HOLDING_STATES), None)
+            if holder is None:
+                self._records[(tenant_id, record.request.request_id)] = record
+            return holder.model_copy(deep=True) if holder else None
 
     def get(self, tenant_id: str, request_id: str) -> RequestRecord:
         try:
@@ -148,6 +164,13 @@ GENERIC_MESSAGES = {
     Tier.APPROVAL: "This needs a quick review by our team. I'll update you as soon as it's done.",
     Tier.ESCALATE: "I've passed this to our team with all the details, so you won't need to repeat yourself.",
 }
+
+# The earlier request for the same target is still open. Nothing here says how it will end.
+REPEAT_MESSAGE = ("There's already an open request for this, and it's being checked, so I haven't started another one. "
+                  "We'll update you as soon as it's settled.")
+REPEAT_NEEDS_CODE = ("There's already an open request for this. It's waiting for the verification code we sent you: "
+                     "please enter it in the chat where you first asked.")
+_REPEAT_RATIONALE = "An earlier request for this is still open."
 
 _STATE_FOR_TIER = {
     Tier.AUTO: RequestState.AUTHORIZED,
@@ -196,6 +219,7 @@ class DecisionOutcome:
     decision: Decision
     state: RequestState
     token: str | None
+    repeat: bool = False  # `decision` points at an earlier, still open request for the same target
 
 
 class Gateway:
@@ -211,8 +235,10 @@ class Gateway:
         context_provider: ContextProvider | None = None,
         governance: GovernanceStore | None = None,
         stall_after: timedelta = timedelta(minutes=10),  # must be longer than any connector call can take
+        step_up_ttl: timedelta = timedelta(hours=1),  # an unanswered verification stops holding its target
     ) -> None:
         self._stall_after = stall_after
+        self._step_up_ttl = step_up_ttl
         self._base = registries  # policies loaded from files at startup
         self._governance = governance or InMemoryGovernanceStore()
         self._overlay: dict[str, tuple[int, PolicyRegistry]] = {}  # tenant -> (epoch, merged registry)
@@ -325,8 +351,12 @@ class Gateway:
             )
 
         state = _STATE_FOR_TIER[decision.tier]
-        self._store.put(RequestRecord(request=req.model_copy(update={"context": facts.used}), decision=decision,
-                                      state=state, caller_facts=facts.caller_only))
+        record = RequestRecord(request=req.model_copy(update={"context": facts.used}), decision=decision, state=state,
+                               caller_facts=facts.caller_only)
+        if compiled is not None and state in HOLDING_STATES:
+            record.exclusive_key = compiled.action.exclusive_key(req.args)
+        if (holder := self._create(record)) is not None:
+            return self._repeat(req, decision, holder)
         self._evidence.append(req.tenant_id, "decision", req.request_id, {
             "decision": decision.model_dump(mode="json"),
             "args": req.args,
@@ -340,6 +370,27 @@ class Gateway:
         })
         token = self._issue(decision) if state is RequestState.AUTHORIZED else None
         return DecisionOutcome(decision=decision, state=state, token=token)
+
+    def _create(self, record: RequestRecord) -> RequestRecord | None:
+        """Store a new request, or return the open one that already holds its target."""
+        for _ in range(5):  # again if the holder turns out to be dead, or closes while we look
+            holder = self._store.create(record)
+            if holder is None:
+                return None
+            holder = self._settle_if_stalled(holder)
+            if holder.state in HOLDING_STATES:
+                return holder
+        raise GatewayError("the target is busy; try again")
+
+    def _repeat(self, req: DecisionRequest, decision: Decision, holder: RequestRecord) -> DecisionOutcome:
+        holder_id = holder.request.request_id
+        self._evidence.append(req.tenant_id, "repeat_refused", holder_id, {
+            "action": req.action, "args": req.args, "channel": req.channel, "subject": req.subject,
+            "requested_by": req.requested_by, "open_state": holder.state.value})
+        waiting_for_code = holder.state is RequestState.AWAITING_STEP_UP
+        return DecisionOutcome(repeat=True, state=holder.state, token=None, decision=decision.model_copy(update={
+            "request_id": holder_id, "tier": Tier.ESCALATE, "matched_clause": None, "rationale": _REPEAT_RATIONALE,
+            "customer_message": REPEAT_NEEDS_CODE if waiting_for_code else REPEAT_MESSAGE, "completion_message": ""}))
 
     @staticmethod
     def _rationale(clause_id: str | None, reason: str, policy_tier: Tier, floor: Tier,
@@ -483,16 +534,38 @@ class Gateway:
 
     # ---- recovery ------------------------------------------------------------------
     def recover_stalled(self, tenant_id: str) -> list[RequestRecord]:
-        """Settle requests whose process died while executing. Never calls a connector; safe to run any time."""
-        settled = [self._settle_if_stalled(r)
-                   for r in self._store.list(tenant_id, {RequestState.EXECUTING}, limit=1000)]
-        return [r for r in settled if r.state is not RequestState.EXECUTING]
+        """Settle requests nobody will finish. Never calls a connector; safe to run any time, on any server."""
+        out = []
+        for state in (RequestState.EXECUTING, RequestState.AUTHORIZED, RequestState.AWAITING_STEP_UP):
+            settled = [self._settle_if_stalled(r) for r in self._store.list(tenant_id, {state}, limit=1000)]
+            out += [r for r in settled if r.state is not state]
+        return out
+
+    def _close_idle(self, rec: RequestRecord, state: RequestState, result: ExecutionResult, kind: str) -> None:
+        tenant_id, request_id = rec.request.tenant_id, rec.request.request_id
+        try:
+            self._store.transition(tenant_id, request_id, {rec.state}, state, result=result)
+        except InvalidTransition:
+            return  # the customer or a server moved it on just in time
+        self._evidence.append(tenant_id, kind, request_id, {
+            "state": state.value, "result": result.model_dump(mode="json"), "idempotency_key": ""})
 
     def _settle_if_stalled(self, rec: RequestRecord) -> RequestRecord:
-        if utcnow() - rec.updated_at < self._stall_after:
-            return rec  # probably still running
+        idle = utcnow() - rec.updated_at
         key = rec.idempotency_key or ""
-        if key and rec.connector_called_at is None:
+        if rec.state is RequestState.AWAITING_STEP_UP and idle >= self._step_up_ttl:
+            self._close_idle(rec, RequestState.BLOCKED, ExecutionResult(ok=False, error="verification expired"),
+                             "blocked")
+        elif rec.state is RequestState.AUTHORIZED and rec.exclusive_key \
+                and idle >= timedelta(seconds=self._signer.ttl_seconds + 60):
+            # The token has expired, so the gateway will never run it. But a caller that executes on its own side
+            # and reports back may have run it without reporting, so a person has to look.
+            self._close_idle(rec, RequestState.NEEDS_RECONCILIATION,
+                             ExecutionResult(ok=False, error="authorized but never reported", outcome_unknown=True),
+                             "execution")
+        elif rec.state is not RequestState.EXECUTING or idle < self._stall_after:
+            return rec  # not ours to settle, or probably still running
+        elif key and rec.connector_called_at is None:
             self._finish(rec, RequestState.BLOCKED, key, _unavailable("interrupted"), "blocked")
         else:  # called, or a record from before calls were marked: it may have gone through
             self._finish(rec, RequestState.NEEDS_RECONCILIATION, key,

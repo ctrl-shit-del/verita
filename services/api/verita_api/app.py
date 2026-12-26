@@ -146,6 +146,7 @@ def create_app(settings: Settings) -> FastAPI:
         d = out.decision
         return {
             "request_id": d.request_id, "decision_id": d.decision_id, "state": out.state.value,
+            "repeat": out.repeat,
             "tier": int(d.tier), "policy": {"id": d.policy_id, "version": d.policy_version, "clause": d.matched_clause,
                                             "hash": d.policy_hash},
             "rationale": d.rationale, "customer_message": d.customer_message, **token_payload(out.token),

@@ -59,9 +59,9 @@ def h(key: str, idem: str | None = None) -> dict[str, str]:
     return headers
 
 
-def decide(client: TestClient, amount: float) -> dict[str, Any]:
+def decide(client: TestClient, amount: float, payment: str = "pay_1") -> dict[str, Any]:
     r = client.post("/v1/decisions", headers=h("agent-key"),
-                    json={"action": "refund_payment", "args": {"payment_id": "pay_1", "amount": amount},
+                    json={"action": "refund_payment", "args": {"payment_id": payment, "amount": amount},
                           "context": copy.deepcopy(CTX)})
     assert r.status_code == 200, r.text
     return r.json()
@@ -134,7 +134,7 @@ def test_tenants_are_isolated(env) -> None:  # type: ignore[no-untyped-def]
 
 def test_bad_token_is_403(env) -> None:  # type: ignore[no-untyped-def]
     client, _ = env
-    a, b = decide(client, 300), decide(client, 300)
+    a, b = decide(client, 300), decide(client, 300, "pay_2")
     r = client.post("/v1/executions", headers=h("agent-key", "k"), json={"request_id": b["request_id"],
                                                                       "token": a["token"]})
     assert r.status_code == 403
@@ -155,3 +155,10 @@ def test_missing_or_unknown_key(env) -> None:  # type: ignore[no-untyped-def]
     client, _ = env
     assert client.post("/v1/decisions", json={"action": "x"}).status_code == 401
     assert client.post("/v1/decisions", headers=h("nope"), json={"action": "x"}).status_code == 401
+
+
+def test_a_repeat_points_at_the_open_request(env) -> None:  # type: ignore[no-untyped-def]
+    client, _ = env
+    a, b = decide(client, 1500), decide(client, 1500)
+    assert not a["repeat"] and b["repeat"] and b["request_id"] == a["request_id"]
+    assert b["tier"] == 3 and b["token"] is None and b["state"] == "awaiting_step_up"

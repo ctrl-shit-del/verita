@@ -16,9 +16,16 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from verita_gateway.evidence import GENESIS_HASH, build_record
-from verita_gateway.execution import InvalidTransition, NotFound
+from verita_gateway.execution import GatewayError, InvalidTransition, NotFound
 from verita_gateway.governance import GovernanceState, PublishedPolicy
-from verita_gateway.models import EvidenceRecord, ExecutionResult, RequestRecord, RequestState, utcnow
+from verita_gateway.models import (
+    HOLDING_STATES,
+    EvidenceRecord,
+    ExecutionResult,
+    RequestRecord,
+    RequestState,
+    utcnow,
+)
 
 SCHEMA = Path(__file__).with_name("schema.sql")
 
@@ -99,6 +106,25 @@ class PostgresRequestStore(_Base):
                 "record = EXCLUDED.record, updated_at = now()",
                 (t, record.request.request_id, record.state.value, Jsonb(record.model_dump(mode="json"))),
             )
+
+    def create(self, record: RequestRecord) -> RequestRecord | None:
+        t, rid, key = record.request.tenant_id, record.request.request_id, record.exclusive_key
+        for _ in range(5):
+            with self._tx(t) as conn:  # the unique index decides; a concurrent insert of the same target waits here
+                cur = conn.execute(
+                    "INSERT INTO requests (tenant_id, request_id, state, record, exclusive_key) "
+                    "VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                    (t, rid, record.state.value, Jsonb(record.model_dump(mode="json")), key))
+                if cur.rowcount == 1:
+                    return None
+                if conn.execute("SELECT 1 FROM requests WHERE tenant_id = %s AND request_id = %s", (t, rid)).fetchone():
+                    raise InvalidTransition(f"request id {rid} was already used")
+                row = conn.execute(
+                    "SELECT record FROM requests WHERE tenant_id = %s AND exclusive_key = %s AND state = ANY(%s)",
+                    (t, key, [s.value for s in HOLDING_STATES])).fetchone()
+            if row is not None:
+                return RequestRecord.model_validate(row[0])
+        raise GatewayError("the target is busy; try again")  # it kept closing and reopening between the two queries
 
     def get(self, tenant_id: str, request_id: str) -> RequestRecord:
         with self._tx(tenant_id) as conn:
