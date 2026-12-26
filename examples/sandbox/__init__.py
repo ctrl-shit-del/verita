@@ -33,6 +33,7 @@ from verita_gateway import (
     TokenSigner,
     TokenVerifier,
 )
+from verita_gateway.execution import SETTLEMENT_WINDOW
 
 from .disputes_data import _post_reversal, dispute_sources
 
@@ -151,6 +152,7 @@ class HistoryUpdatingConnector:
 
     def __init__(self, inner: Any, directory: Directory) -> None:
         self.inner, self.directory = inner, directory
+        self.settlement_window = getattr(inner, "settlement_window", SETTLEMENT_WINDOW)
 
     def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult:
         result: ExecutionResult = self.inner.execute(action, args, idempotency_key)

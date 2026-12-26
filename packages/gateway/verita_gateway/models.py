@@ -221,6 +221,8 @@ class RequestRecord(BaseModel):
     reconcile_first_by: str | None = None  # said "it did not happen"; a second person has to confirm
     reconcile_first_reason: str | None = None
     connector_called_at: datetime | None = None  # stored just before the call, so a crash can be told apart
+    provider_asked_at: datetime | None = None  # last time the sweeper asked the provider about an unclear outcome
+    suggested_at: datetime | None = None  # the provider still had no record of it once its settlement window passed
 
 
 class EvidenceRecord(BaseModel):

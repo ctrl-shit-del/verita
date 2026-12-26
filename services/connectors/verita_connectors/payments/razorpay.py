@@ -20,6 +20,7 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
@@ -65,7 +66,8 @@ class RazorpayRefundConnector:
 
     def __init__(self, key_id: str, key_secret: str, *, base_url: str = API_BASE, client: httpx.Client | None = None,
                  speed: str = "optimum", max_attempts: int = 3, sleep: Callable[[float], None] = time.sleep,
-                 timeout: float = 15.0) -> None:
+                 timeout: float = 15.0, settlement_window: timedelta = timedelta(hours=48)) -> None:
+        self.settlement_window = settlement_window  # after this, "no refund found" is worth telling the reviewers
         self._base = base_url.rstrip("/")
         self._client = client or httpx.Client(timeout=timeout)
         token = base64.b64encode(f"{key_id}:{key_secret}".encode()).decode()

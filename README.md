@@ -104,7 +104,9 @@ It opens or joins a case for a payment in their own ledger and replies from a te
   its outcome is unknown, asking again on any channel gets the first request's status, not a second payment.
 - An unclear outcome (timeout, reset, 5xx) is never retried or called a failure. It waits for a person, whose
   answer is refused if the provider's own record contradicts it. "It didn't happen" above the approval limit
-  takes two people, and nobody closes a request they made.
+  takes two people, and nobody closes a request they made. If the provider still has no record of it after its
+  settlement window (48 hours unless the connector says otherwise), the queue suggests "it didn't happen"; people
+  still confirm it.
 - Approval limits belong to the person and are checked in the gateway, so they hold in the workspace, the API and the
   MCP proxy alike. Refusals are in evidence. An amount that can't be read needs an approver without a limit, and a
   policy that handles money won't load unless it says which argument is the amount.
@@ -244,7 +246,6 @@ Production entry points: `uvicorn verita_api.main:app` (decision API) and
 - Real file formats from payments-ops partners, Razorpay test-mode settlement reports, and a UDIR
   adapter written to the published spec
 - Tell customers in their own channel when their dispute is resolved
-- Suggest "it didn't happen" once a provider's settlement window has passed
 - Provider status checks for helpdesk writes, partner disputes and MCP tools
 - Wire the standalone workspace server to disputes and chat, so follow-ups after a reconciliation run
   on their own

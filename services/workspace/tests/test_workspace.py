@@ -467,3 +467,19 @@ def test_break_glass_is_set_up_used_and_listed(st: Stack) -> None:
     assert st.world.gateway.get(TENANT, rid).state is RequestState.FAILED
     page = neha.get(f"{WS}/controls").text
     assert "Used 1 time." in page and rid in page
+
+
+def test_the_queue_suggests_an_outcome_after_the_settlement_window(st: Stack) -> None:
+    from datetime import timedelta
+
+    rid, neha = lost_refund(st, False), login(st, "adm-neha-dev")
+    st.world.gateway.suggest_outcomes(TENANT)
+    assert "Suggested" not in neha.get(f"{WS}/queue").text  # sent just now
+    st.world.toolbox.connectors["refund_payment"].settlement_window = timedelta(0)  # type: ignore[attr-defined]
+    st.world.gateway.suggest_outcomes(TENANT)
+    assert "Suggested: it did not happen" in neha.get(f"{WS}/queue").text
+    page = neha.get(f"{WS}/requests/{rid}").text
+    assert 'value="did_not_happen" selected' in page and "Suggestion: it did not happen" in page
+    said = {"outcome": "did_not_happen", "code": "provider_dashboard"}
+    assert "second person has to confirm" in act(neha, rid, "reconcile", **said)
+    assert st.world.gateway.get(TENANT, rid).state is RequestState.NEEDS_RECONCILIATION

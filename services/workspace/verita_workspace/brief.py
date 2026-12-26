@@ -42,6 +42,7 @@ EVENT_LABEL = {
     "blocked": "Blocked before running",
     "repeat_refused": "Asked again while open",
     "provider_checked": "Checked with the provider",
+    "reconcile_suggested": "Suggestion: it did not happen",
     "reconcile_proposed": "Recorded as not happened, needs a second person",
     "reconcile_refused": "Closing refused",
     "reconciled": "Outcome recorded",
@@ -107,6 +108,7 @@ class CaseBrief:
     requested_by: str
     approval_reason: str | None
     result: str | None
+    suggested: bool = False  # the provider had no record of it after its settlement window
     timeline: list[TimelineItem] = field(default_factory=list)
     related: list[dict[str, str]] = field(default_factory=list)
 
@@ -177,6 +179,8 @@ def _event_detail(kind: str, payload: dict[str, Any] | None) -> str:
         said = "it happened" if payload.get("happened") else "it did not happen"
         return ": ".join(str(x) for x in (payload.get("reviewer"), said, payload.get("why") or payload.get("reason"))
                          if x)
+    if kind == "reconcile_suggested":
+        return f"no record of it {payload.get('window_hours', 0):g} hours after sending"
     if kind == "break_glass_used":
         return f"{payload.get('reviewer')}: {payload.get('reason')}"
     if kind == "provider_checked":
@@ -226,7 +230,7 @@ def build_brief(rec: RequestRecord, policy: CompiledPolicy | None, records: list
         clause_reason=clause.reason if clause else None, rationale=d.rationale, raised_by=raised,
         warnings=warnings, policy=f"{d.policy_id}@{d.policy_version}", approver=rec.approver,
         requested_by=req.requested_by,
-        approval_reason=rec.approval_reason, result=result,
+        approval_reason=rec.approval_reason, result=result, suggested=rec.suggested_at is not None,
         timeline=timeline(records, payloads, req.request_id, refs),
         related=[{"request_id": r.request.request_id, "action": r.request.action,
                   "amount": fmt(r.request.args.get("amount")), "state": STATE_LABEL.get(r.state, r.state.value),

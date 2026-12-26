@@ -74,9 +74,16 @@ class ApprovalRefused(GatewayError):
 
 class Connector(Protocol):
     """May also offer `check(action, args, idempotency_key) -> ProviderCheck | None`: a read that says whether that
-    attempt happened, or None if there is nothing to ask. Closing a reconciliation uses it."""
+    attempt happened, or None if there is nothing to ask. Closing a reconciliation uses it.
+
+    And `settlement_window: timedelta` (default 48 hours): how long after the call the provider may still show it.
+    After that, "no record of it" is worth suggesting to the reviewers as "it did not happen"."""
 
     def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult: ...
+
+
+SETTLEMENT_WINDOW = timedelta(hours=48)
+ASK_AGAIN_AFTER = timedelta(hours=1)  # how often the sweeper repeats a question the provider hasn't settled
 
 
 class AsyncConnector(Protocol):
@@ -669,17 +676,45 @@ class Gateway:
     # ---- reconciliation ------------------------------------------------------------
     def check_provider(self, tenant_id: str, request_id: str, *, by: str) -> ProviderCheck | None:
         """Ask the provider whether an unclear attempt happened. None: this connector can't be asked."""
-        rec = self._store.get(tenant_id, request_id)
+        found = self._ask_provider(self._store.get(tenant_id, request_id))
+        if found is not None:
+            self._evidence.append(tenant_id, "provider_checked", request_id, {"by": by, **found.model_dump()})
+        return found
+
+    def _ask_provider(self, rec: RequestRecord) -> ProviderCheck | None:
         ask = getattr(self._connectors.get(rec.decision.action), "check", None)
         if ask is None or not rec.idempotency_key:
             return None
         try:
             found: ProviderCheck | None = ask(rec.decision.action, rec.request.args, rec.idempotency_key)
+            return found
         except Exception as exc:
-            found = ProviderCheck(found=None, detail=f"check failed: {type(exc).__name__}")
-        if found is not None:
-            self._evidence.append(tenant_id, "provider_checked", request_id, {"by": by, **found.model_dump()})
-        return found
+            return ProviderCheck(found=None, detail=f"check failed: {type(exc).__name__}")
+
+    def suggest_outcomes(self, tenant_id: str) -> list[RequestRecord]:
+        """Where the provider's settlement window has passed and it has no record of an unclear attempt, suggest "it did
+        not happen". Only a hint: the request stays open, it doesn't count as anyone's opinion, and `reconcile` asks
+        the provider again and applies every rule. Reads from providers, never writes to them."""
+        now, out = utcnow(), []
+        for rec in self._store.list(tenant_id, {RequestState.NEEDS_RECONCILIATION}, limit=1000):
+            called = rec.connector_called_at or rec.updated_at
+            window = getattr(self._connectors.get(rec.decision.action), "settlement_window", SETTLEMENT_WINDOW)
+            if rec.suggested_at or now - called < window \
+                    or (rec.provider_asked_at and now - rec.provider_asked_at < ASK_AGAIN_AFTER):
+                continue
+            check = self._ask_provider(rec)
+            if check is None:
+                continue
+            seen: dict[str, Any] = {"provider_asked_at": now, "connector_called_at": called}
+            if check.found is False:
+                seen["suggested_at"] = now
+                self._evidence.append(tenant_id, "reconcile_suggested", rec.request.request_id, {
+                    "happened": False, "window_hours": window.total_seconds() / 3600, **check.model_dump()})
+            with contextlib.suppress(InvalidTransition):  # someone closed it meanwhile
+                after = self._store.transition(tenant_id, rec.request.request_id, {RequestState.NEEDS_RECONCILIATION},
+                                               RequestState.NEEDS_RECONCILIATION, **seen)
+                out += [after] if after.suggested_at else []
+        return out
 
     def reconcile(self, tenant_id: str, request_id: str, *, happened: bool, reviewer: str, reason: str,
                   reference: str | None = None, break_glass: bool = False) -> RequestRecord:

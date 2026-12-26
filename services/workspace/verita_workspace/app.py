@@ -275,7 +275,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
         user = current(session)
         gw.recover_stalled(user.tenant_id)  # attempts whose server died show up below instead of staying "running"
         unknown = gw.list_requests(user.tenant_id, {RequestState.NEEDS_RECONCILIATION})
-        unknown.sort(key=lambda r: r.updated_at)
+        unknown.sort(key=lambda r: r.connector_called_at or r.updated_at)
         waiting = gw.list_requests(user.tenant_id, {RequestState.AWAITING_APPROVAL})
         waiting.sort(key=lambda r: r.decision.created_at)  # oldest first: they have waited longest
         escalated = gw.list_requests(user.tenant_id, {RequestState.ESCALATED}, limit=50)
