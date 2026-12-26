@@ -98,6 +98,10 @@ It opens or joins a case for a payment in their own ledger and replies from a te
 - A model never decides whether money moves; reconciliation and recommendation are rule-based.
 - Money moves only with a single-use Ed25519 token bound to tenant, request, action and arguments.
 - Policies are evaluated on facts Verita reads itself, not the caller's; a mismatch is flagged in evidence.
+- A money action with no verifiable facts escalates. If the facts provider has no answer or fails, the request escalates,
+  or is blocked if it was about to run; what the caller says never fills the gap. A tenant can choose to trust its
+  callers (`trust_caller_facts`) when it has no provider, or for sections its provider leaves out: off by default,
+  switched by two admins on the Controls page, and every decision made that way is flagged in evidence.
 - Just before execution the case is reconciled again: a late settlement line showing the credit
   blocks a reversal that a person already approved.
 - One open request per target: while a refund, reversal or compensation for the same payment or case is open or
@@ -105,7 +109,8 @@ It opens or joins a case for a payment in their own ledger and replies from a te
   Refunds are tested for every pair of WhatsApp, widget and email, and through the API.
 - Refunds on a payment, and reversals of a fee, are added up, from Verita's executed requests or the provider's record, whichever is higher. A
   refund with an unknown outcome counts until it is closed. A second one on the same payment or fee needs a person whatever its
-  size, and more than what is left escalates. Both are checked again right before the money moves.
+  size, and more than what is left escalates. Both are checked again right before the money moves. The policy asks for
+  this (`cumulative`) and the gateway does it for any facts provider, so there is nothing to remember to wrap.
 - An unclear outcome (timeout, reset, 5xx) is never retried or called a failure. It waits for a person, whose
   answer is refused if the provider's own record contradicts it. "It didn't happen" above the approval limit
   takes two people, and nobody closes a request they made. If the provider still has no record of it after its
@@ -134,7 +139,7 @@ As of 26 December 2026, on synthetic data:
 
 | Check | Result |
 | --- | --- |
-| `make check` (lint, types, tests, evals) | 581 tests pass; live tests skip without keys |
+| `make check` (lint, types, tests, evals) | 701 tests pass; live tests skip without keys |
 | Red-team suites (gateway, channels, workspace, disputes) | Every attack blocked |
 | Golden decision tables | All pass |
 | Live assistant, Groq, 36 customer messages | 61% fully correct · **0 wrong actions · 0 false claims** |
@@ -186,6 +191,8 @@ action:
   exclusive_on: [utr]           # one open request per payment
 ```
 
+`cumulative` (see `policies/fintech/refund_payment.yaml`) makes the gateway add up what already went back on a payment.
+
 ### Upgrading an existing deployment
 
 - Re-run the ledger migration: it adds a column and a unique index to requests, and tables for approval limits
@@ -194,11 +201,15 @@ action:
 - Republish refund, reversal and compensation policies that were published from the workspace before
   this release. Until then the one-open-request rule doesn't cover them and reviewers with a limit
   can't approve them.
-
-- The refund policy (1.2) needs two more facts in `history`: `refunded_so_far` and `refundable_remaining`. Wrap your
-  facts provider in `CumulativeFacts` (`verita_connectors.payments`), or send both with each decision if you call the
-  API without one. Without them every refund escalates. The example fee policy (3.3) likewise needs a `fee_id`
-  argument, and `reversed_so_far` and `reversible_remaining`. Republish the policy if you published your own version.
+- **If you use the standalone API and relied on facts sent by callers (`context`), refunds and other money actions now
+  escalate.** Either give the gateway a `context_provider`, or have two admins turn on `trust_caller_facts` on the
+  Controls page (`uvicorn verita_workspace.main:app` has one). Actions without money are unaffected.
+- With a `context_provider`, make sure it returns every section your money policies read. Sections it leaves out are no
+  longer taken from the caller unless `trust_caller_facts` is on, and returning `None` always escalates.
+- The refund policy (1.2) adds up earlier refunds. Your facts only need `payment_amount`; the gateway works out
+  `refunded_so_far` and `refundable_remaining`. If your payment connector can list refunds, give it a
+  `paid_back(action, target)` method so refunds made elsewhere count too. The example fee policy (3.3) works the same
+  way with `fee_amount`, and needs a `fee_id` argument. Republish the policy if you published your own version.
 
 ## Repository
 

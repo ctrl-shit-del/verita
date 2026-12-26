@@ -23,16 +23,18 @@ import contextlib
 import math
 import threading
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, Protocol
 
 from .approvers import ApproverBook
 from .approvers import person as _person
+from .cumulative import with_cumulative
 from .evidence import EvidenceStore
 from .governance import GovernanceStore, InMemoryGovernanceStore, PublishedPolicy
 from .models import (
     HOLDING_STATES,
+    MONEY_CLASSES,
     Decision,
     DecisionRequest,
     ExecutionResult,
@@ -76,6 +78,9 @@ class Connector(Protocol):
     """May also offer `check(action, args, idempotency_key) -> ProviderCheck | None`: a read that says whether that
     attempt happened, or None if there is nothing to ask. Closing a reconciliation uses it.
 
+    And `paid_back(action, target) -> Iterable[PaidBack]`: what the provider has already paid back on a target, failed
+    ones left out, for policies with a `cumulative` rule. It must raise when it can't tell.
+
     And `settlement_window: timedelta` (default 48 hours): how long after the call the provider may still show it.
     After that, "no record of it" is worth suggesting to the reviewers as "it did not happen"."""
 
@@ -94,9 +99,10 @@ class ContextProvider(Protocol):
     def fresh_context(self, request: DecisionRequest) -> dict[str, Any] | None:
         """Read the facts the policy depends on: when a request is decided, and again right before a write.
 
-        Whatever top-level sections this returns replace the caller's; the caller's other sections are kept.
-        Return None when this provider has no source of its own for the action; the decision then stands
-        on the caller's context. Raising at decision time escalates the request.
+        Whatever top-level sections this returns replace the caller's. Raising at decision time escalates the request.
+        Return None when this provider has no source of its own for the action. An action with money at stake then
+        escalates, or is blocked if it was about to run. For any other action the caller's context stands, as do the
+        caller's sections this didn't return.
         """
 
 
@@ -240,18 +246,23 @@ def _unavailable(cause: str) -> ExecutionResult:
     return ExecutionResult(ok=False, error="fresh check unavailable", detail={"cause": cause})
 
 
+NO_VERIFIED_FACTS = "no verified facts"
+
+
 @dataclass
 class _Facts:
     used: dict[str, Any]
     supplied: dict[str, Any]
     derived: dict[str, Any] | None = None
     error: str | None = None
+    trusted: bool = False  # money, and at least some of `used` is only the caller's word
+    ignored: list[str] = field(default_factory=list)  # sections the caller sent that a money action may not use
 
     @property
     def caller_only(self) -> dict[str, Any]:
         if self.derived is None or self.error:
             return {}  # nothing to combine with: a later re-check uses the provider's facts alone
-        return {k: v for k, v in self.supplied.items() if k not in self.derived}
+        return {k: v for k, v in self.supplied.items() if k not in self.derived and k not in self.ignored}
 
     @property
     def disagree(self) -> bool:
@@ -358,24 +369,49 @@ class Gateway:
         return registry.get(action) if registry else None
 
     # ---- decide ------------------------------------------------------------------
-    def _facts(self, req: DecisionRequest) -> _Facts:
-        """The provider's facts win over the caller's, so a forged fact never reaches the policy."""
-        if self._context is None:
-            return _Facts(used=req.context, supplied=req.context)
+    def _facts(self, req: DecisionRequest, compiled: CompiledPolicy | None,
+               said: dict[str, Any] | None = None) -> _Facts:
+        """The provider's facts win over the caller's, so a forged fact never reaches the policy.
+
+        For an action with money at stake the caller's word isn't enough. Without facts from a provider it escalates,
+        unless the tenant has no provider and has chosen to trust its callers. A provider that has nothing to say is
+        never filled in from the caller, whatever the tenant chose. `said` is what the caller claims, if that isn't
+        the request's context.
+        """
+        said = req.context if said is None else said
         try:
-            derived = self._context.fresh_context(req)
+            derived = self._context.fresh_context(req) if self._context is not None else None
         except Exception as exc:
-            return _Facts(used={}, supplied=req.context, error=type(exc).__name__)
-        if derived is None:
-            return _Facts(used=req.context, supplied=req.context)
-        return _Facts(used={**req.context, **derived}, supplied=req.context, derived=derived)
+            return _Facts(used={}, supplied=said, error=type(exc).__name__, ignored=sorted(said))
+        if compiled is None or not compiled.needs_amount:
+            return _Facts(used={**said, **(derived or {})}, supplied=said, derived=derived)
+        trust = self._trusts_callers(req.tenant_id)
+        if derived is None and (self._context is not None or not trust):
+            return _Facts(used={}, supplied=said, error=NO_VERIFIED_FACTS, ignored=sorted(said))
+        extra = sorted(set(said) - set(derived or {}))
+        used = {**said, **(derived or {})} if trust else dict(derived or {})
+        ask = getattr(self._connectors.get(req.action), "paid_back", None)
+        try:
+            used = with_cumulative(used, req, compiled.action, self._store, ask)
+        except Exception as exc:
+            return _Facts(used={}, supplied=said, error=type(exc).__name__, ignored=sorted(said))
+        if derived is not None:  # what the caller's claims are compared with
+            derived = {k: v for k, v in used.items() if not trust or k in derived}
+        return _Facts(used=used, supplied=said, derived=derived, trusted=trust and (derived is None or bool(extra)),
+                      ignored=[] if trust else extra)
+
+    def _trusts_callers(self, tenant_id: str) -> bool:
+        try:
+            return self.approvers.settings(tenant_id).trust_caller_facts
+        except Exception:
+            return False
 
     def decide(self, req: DecisionRequest) -> DecisionOutcome:
-        facts = self._facts(req)
         try:
             compiled = self._compiled(req.tenant_id, req.action)
         except Exception:
             compiled = None
+        facts = self._facts(req, compiled)
         ahash = args_hash(req.args)
 
         if compiled is None:
@@ -398,7 +434,9 @@ class Gateway:
                 rationale += " Kill switch is on for this action; escalated."
             if facts.error:
                 tier = Tier.ESCALATE
-                rationale = "The facts for this action could not be read; escalated."
+                rationale = ("Nothing verified the facts for this action; escalated."
+                             if facts.error == NO_VERIFIED_FACTS
+                             else "The facts for this action could not be read; escalated.")
             message = result.message if tier == Tier.AUTO and result.message else GENERIC_MESSAGES.get(tier, "")
             p = compiled.policy
             decision = Decision(
@@ -413,7 +451,7 @@ class Gateway:
 
         state = _STATE_FOR_TIER[decision.tier]
         record = RequestRecord(request=req.model_copy(update={"context": facts.used}), decision=decision, state=state,
-                               caller_facts=facts.caller_only)
+                               caller_facts=facts.caller_only, caller_facts_trusted=facts.trusted)
         target = compiled.action.exclusive_key(req.args) if compiled is not None else None
         if state in HOLDING_STATES:
             record.exclusive_key = target
@@ -428,6 +466,8 @@ class Gateway:
             "context_supplied": facts.supplied,
             "context_derived": facts.derived,
             "context_disagrees": facts.disagree,
+            "caller_facts_trusted": facts.trusted,
+            "caller_facts_ignored": facts.ignored,
             "channel": req.channel,
             "subject": req.subject,
             "trust_signals": req.trust_signals,
@@ -461,7 +501,7 @@ class Gateway:
         self._evidence.append(req.tenant_id, "repeat_refused", holder_id, {
             "action": req.action, "args": req.args, "channel": req.channel, "subject": req.subject,
             "requested_by": req.requested_by, "open_state": holder.state.value,
-            "context_disagrees": facts.disagree})
+            "context_disagrees": facts.disagree, "caller_facts_ignored": facts.ignored})
         waiting_for_code = holder.state is RequestState.AWAITING_STEP_UP
         return DecisionOutcome(repeat=True, state=holder.state, token=None, decision=decision.model_copy(update={
             "request_id": holder_id, "tier": Tier.ESCALATE, "matched_clause": None, "rationale": _REPEAT_RATIONALE,
@@ -581,7 +621,7 @@ class Gateway:
 
     def execute(self, tenant_id: str, request_id: str, *, token: str, idempotency_key: str,
                 connector: Connector | None = None) -> ExecutionResult:
-        started = self._begin(tenant_id, request_id, token, idempotency_key)
+        started = self._begin(tenant_id, request_id, token, idempotency_key, getattr(connector, "reported", None))
         if isinstance(started, ExecutionResult):
             return started
         rec = started
@@ -613,9 +653,10 @@ class Gateway:
             return result
         return self._complete(rec, idempotency_key, result)
 
-    def _begin(self, tenant_id: str, request_id: str, token: str,
-               idempotency_key: str) -> RequestRecord | ExecutionResult:
-        """All pre-write checks. Returns the record to execute, or a final result."""
+    def _begin(self, tenant_id: str, request_id: str, token: str, idempotency_key: str,
+               reported: ExecutionResult | None = None) -> RequestRecord | ExecutionResult:
+        """All pre-write checks. Returns the record to execute, or a final result. `reported`: the caller already ran
+        it. If a check fails then, it is too late to block, so a person looks at it and it still counts."""
         if not idempotency_key:
             raise GatewayError("idempotency key is required")
         prior = self._store.get_idempotent(tenant_id, idempotency_key)
@@ -651,16 +692,27 @@ class Gateway:
             if not isinstance(exc, Exception):
                 self._finish(rec, RequestState.BLOCKED, idempotency_key, blocked, "blocked")
                 raise
+        if reported is not None and (reported.ok or reported.outcome_unknown):
+            return self._finish(rec, RequestState.NEEDS_RECONCILIATION, idempotency_key, ExecutionResult(
+                ok=False, outcome_unknown=True, error=f"reported as done, but the check failed: {blocked.error}",
+                detail={**blocked.detail, "reported_reference": reported.reference}), "execution")
         return self._finish(rec, RequestState.BLOCKED, idempotency_key, blocked, "blocked")
 
     def _precheck(self, rec: RequestRecord) -> ExecutionResult | None:
         """A reason not to run after all, or None. Raising blocks the request too."""
         if self._is_killed(rec.request.tenant_id, rec.decision.action):
             return ExecutionResult(ok=False, error="kill_switch")
-        fresh = self._context.fresh_context(rec.request) if self._context is not None else None
-        if fresh is None:
+        req, compiled = rec.request, self._compiled(rec.request.tenant_id, rec.decision.action)
+        if compiled is None and rec.decision.risk_class in MONEY_CLASSES:
+            return _unavailable("no active policy")
+        # `request.context` holds the facts it was decided on: only without a provider are they all the caller's.
+        said = req.context if self._context is None else rec.caller_facts
+        facts = self._facts(req, compiled, said)
+        if facts.error:
+            return _unavailable(facts.error)
+        if facts.derived is None and not facts.trusted:
             return None
-        again = self.recheck(rec.request, {**rec.caller_facts, **fresh})
+        again = self.recheck(req, facts.used)
         if again <= rec.decision.tier:
             return None
         return ExecutionResult(ok=False, error="state_changed", detail={
@@ -893,6 +945,8 @@ class Gateway:
             raise GatewayError("candidate is identical to the active policy")
         if current and current.policy.version == candidate.policy.version:
             raise GatewayError(f"bump the version: {current.policy.version} is already active")
+        if current and current.action.cumulative and not candidate.action.cumulative:
+            raise GatewayError("this version no longer adds up earlier amounts: keep the action's `cumulative` setting")
         p = candidate.policy
         source = candidate.source or ""
         if not source.strip():

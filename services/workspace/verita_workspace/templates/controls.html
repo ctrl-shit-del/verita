@@ -30,7 +30,7 @@
 <div class="head"><h1>Approval limits</h1></div>
 <p class="muted">The most each person may approve, in the workspace and through the API. Anyone not listed has no limit. One admin proposes a change and another publishes it; nobody can publish a change that raises their own limit.</p>
 {% macro cap(v) %}{% if v is none %}no limit{% else %}₹{{ v | fmt }}{% endif %}{% endmacro %}
-{% macro change(p) %}{% if p.kind == 'break_glass' %}Break-glass approver: {{ p.previous_person or 'off' }} → {{ p.person or 'off' }}{% else %}{{ p.person }}: {{ cap(p.previous) }} → {{ cap(p.limit) }}{% endif %}{% endmacro %}
+{% macro change(p) %}{% if p.kind == 'break_glass' %}Break-glass approver: {{ p.previous_person or 'off' }} → {{ p.person or 'off' }}{% elif p.kind == 'trust_caller_facts' %}Trust facts sent by callers: {{ 'off → on' if p.enabled else 'on → off' }}{% else %}{{ p.person }}: {{ cap(p.previous) }} → {{ cap(p.limit) }}{% endif %}{% endmacro %}
 <div class="grid">
   <div>
     <div class="card">
@@ -94,6 +94,23 @@
     <label><input type="checkbox" class="check" name="off" value="1"> Turn off</label>
     <label for="gnote">Why</label>
     <input id="gnote" name="note" required>
+    <button class="primary">Propose</button>
+  </form>
+</div>
+
+<div class="head"><h1>Facts sent by callers</h1></div>
+<p class="muted">A money action is decided on facts Verita reads itself. If no facts provider is set up, it escalates. Turning this on lets such actions be decided on whatever the calling system says instead, and every decision made that way is flagged. A provider that is set up but has no answer still escalates. Changes take two admins.</p>
+<div class="grid">
+  <div class="card">
+    <h2>{{ 'Trusted' if approvers.trust_caller_facts else 'Not trusted' }}</h2>
+    {% if approvers.trust_caller_facts %}<p class="note warn">Money actions can be decided on facts nobody verified.</p>{% else %}<p class="muted">Money actions without verified facts escalate.</p>{% endif %}
+  </div>
+  <form method="post" action="{{ base }}/controls/caller-facts" class="card decide">
+    <input type="hidden" name="csrf" value="{{ user.csrf }}">
+    <input type="hidden" name="on" value="{{ 0 if approvers.trust_caller_facts else 1 }}">
+    <h2>Propose turning it {{ 'off' if approvers.trust_caller_facts else 'on' }}</h2>
+    <label for="cfnote">Why</label>
+    <input id="cfnote" name="note" required>
     <button class="primary">Propose</button>
   </form>
 </div>

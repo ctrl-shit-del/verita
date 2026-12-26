@@ -9,10 +9,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 from verita_connectors.payments import (
-    FEE_REVERSALS,
-    REFUNDS,
-    CumulativeFacts,
-    PaidBack,
     RazorpayError,
     RazorpayRefundConnector,
 )
@@ -25,6 +21,7 @@ from verita_gateway import (
     InMemoryEvidenceStore,
     InMemoryNonceStore,
     InMemoryRequestStore,
+    PaidBack,
     PolicyRegistry,
     RequestState,
     Tier,
@@ -57,24 +54,22 @@ class Provider:
             raise TimeoutError
         return ExecutionResult(ok=True, reference=f"rf_{self.calls}")
 
-    def refunds_of(self, target: str) -> list[PaidBack]:
+    def paid_back(self, action: str, target: str) -> list[PaidBack]:
         if self.down:
             raise ConnectionError
         return list(self.record)
 
 
 class World:
-    action, target, rule, pack = "refund_payment", "payment_id", REFUNDS, "fintech"
+    action, target, pack = "refund_payment", "payment_id", "fintech"
     extra: ClassVar[dict[str, Any]] = {}
 
-    def __init__(self) -> None:
+    def __init__(self, facts: Any = None) -> None:
         self.provider, self.store, signer = Provider(), InMemoryRequestStore(), TokenSigner()
-        self.facts = CumulativeFacts(Customer(), self.store, {self.action: self.rule},
-                                     {self.action: self.provider.refunds_of})
         self.evidence = InMemoryEvidenceStore()
         self.gw = Gateway(registries={"t": PolicyRegistry.from_directory(POLICIES / self.pack)}, store=self.store,
                           evidence=self.evidence, signer=signer, connectors={self.action: self.provider},
-                          verifier=TokenVerifier(signer.public_key, InMemoryNonceStore()), context_provider=self.facts)
+                          verifier=TokenVerifier(signer.public_key, InMemoryNonceStore()), context_provider=facts or Customer())
 
     def ask(self, amount: float, target: str = "pay_1") -> DecisionOutcome:
         return self.gw.decide(DecisionRequest(tenant_id="t", action=self.action,
@@ -86,10 +81,11 @@ class World:
         return self.gw.execute("t", rid, token=token, idempotency_key=rid)
 
     def so_far(self, target: str = "pay_1") -> tuple[float, float]:
-        ctx = self.facts.fresh_context(DecisionRequest(tenant_id="t", action=self.action,
-                                                       args={self.target: target, "amount": 1}))
-        assert ctx is not None
-        return ctx["history"][self.rule.so_far], ctx["history"][self.rule.remaining]
+        policy = self.gw.policy("t", self.action)
+        assert policy is not None and policy.action.cumulative is not None
+        history = self.gw._facts(DecisionRequest(tenant_id="t", action=self.action,
+                                                 args={self.target: target, "amount": 1}), policy).used["history"]
+        return history[policy.action.cumulative.so_far], history[policy.action.cumulative.remaining]
 
 
 @pytest.fixture
@@ -195,7 +191,7 @@ FORGED = {"refunds_30d": 0, "payment_amount": ORIGINAL, "refunded_so_far": 0, "r
 
 
 class Knows:
-    """A customer lookup that answers with exactly this."""
+    """A tenant's own facts provider that answers with exactly this."""
 
     def __init__(self, answer: dict[str, Any] | None) -> None:
         self.answer = answer
@@ -214,11 +210,9 @@ def forge(w: World, **history: Any) -> tuple[DecisionOutcome, dict[str, Any]]:
 
 @pytest.mark.parametrize("known", [
     {"profile": {"standing": "good"}, "history": {"refunds_30d": 0, "payment_amount": ORIGINAL}},
-    {"profile": {"standing": "good"}, "history": {}}, {"profile": {"standing": "good"}}, {}, None])
-def test_forged_figures_are_ignored_and_flagged_whatever_the_lookup_knows(known: dict[str, Any] | None) -> None:
-    w = World()
-    w.facts = w.gw._context = CumulativeFacts(Knows(known), w.store, {w.action: w.rule},
-                                              {w.action: w.provider.refunds_of})
+    {"profile": {"standing": "good"}, "history": {}}, {"profile": {"standing": "good"}}, {}])
+def test_forged_figures_are_ignored_and_flagged_whatever_the_provider_knows(known: dict[str, Any]) -> None:
+    w = World(Knows(known))  # nobody wrapped it: the policy asks for the sum, so the gateway adds it
     w.provider.record = [PaidBack(300)]
     out, said = forge(w)
     assert out.token is None and out.decision.tier is Tier.ESCALATE
@@ -227,11 +221,30 @@ def test_forged_figures_are_ignored_and_flagged_whatever_the_lookup_knows(known:
     assert said["context_supplied"]["history"] == FORGED  # what the caller claimed is kept beside it
 
 
-def test_a_lookup_that_forgets_the_customer_before_the_money_moves_blocks_it(w: World) -> None:
+def test_a_provider_with_nothing_to_say_escalates_and_never_runs() -> None:
+    w = World(Knows(None))
+    out, said = forge(w)
+    assert out.state is RequestState.ESCALATED and out.token is None and w.provider.calls == 0
+    assert said["context"] == {} and said["caller_facts_ignored"] == ["history", "profile"]
+    assert said["decision"]["evaluation_errors"] == ["context: no verified facts"]
+
+
+def test_a_provider_that_forgets_the_customer_before_the_money_moves_blocks_it(w: World) -> None:
     out, _ = forge(w)
     assert out.token
-    w.facts._facts = Knows(None)
-    assert w.run(out).error == "state_changed" and w.provider.calls == 0
+    w.gw._context = Knows(None)
+    result = w.run(out)
+    assert result.error == "fresh check unavailable" and w.provider.calls == 0
+    last = w.evidence.records("t")[-1]
+    assert last.kind == "blocked" and "no verified facts" in str(w.evidence.payloads("t")[last.seq])
+
+
+def test_a_providers_own_higher_figure_is_kept() -> None:
+    w = World(Knows({"profile": {"standing": "good"}, "history": {  # it knows of refunds made elsewhere
+        "refunds_30d": 0, "payment_amount": ORIGINAL, "refunded_so_far": 300, "refundable_remaining": 50}}))
+    assert w.so_far() == (300, 50)
+    w.provider.record = [PaidBack(380)]
+    assert w.so_far() == (380, 20)
 
 
 def test_forged_figures_on_a_repeat_are_flagged_too(w: World) -> None:
@@ -265,8 +278,8 @@ def test_razorpay_lists_refunds_without_the_failed_ones() -> None:
     for amount, key in ((100, "req_aaaaaaaaaa"), (50, "req_bbbbbbbbbb")):
         ref = conn.execute("refund_payment", {"payment_id": "pay_1", "amount": amount}, key).reference
     rz.settle(str(ref), "failed")
-    assert conn.refunds_of("pay_1") == [PaidBack(100, "req_aaaaaaaaaa")]
-    assert conn.refunds_of("not a payment") == []
+    assert conn.paid_back("refund_payment", "pay_1") == [PaidBack(100, "req_aaaaaaaaaa")]
+    assert conn.paid_back("refund_payment", "not a payment") == []
 
 
 def test_an_incomplete_razorpay_answer_is_an_error() -> None:
@@ -274,15 +287,15 @@ def test_an_incomplete_razorpay_answer_is_an_error() -> None:
     for i in range(100):
         conn.execute("refund_payment", {"payment_id": "pay_1", "amount": 1}, f"req_{i:010d}")
     with pytest.raises(RazorpayError, match="too many"):
-        conn.refunds_of("pay_1")
+        conn.paid_back("refund_payment", "pay_1")
     rz.key_secret = "rotated"
     with pytest.raises(RazorpayError, match="401"):
-        conn.refunds_of("pay_1")
+        conn.paid_back("refund_payment", "pay_1")
 
 
 # ---- fees --------------------------------------------------------------------------------------
 class Fees(World):  # a 34 dollar fee; up to 35 is automatic
-    action, target, rule, pack = "reverse_fee", "fee_id", FEE_REVERSALS, "cards"
+    action, target, pack = "reverse_fee", "fee_id", "cards"
     extra: ClassVar[dict[str, Any]] = {"fee_type": "late"}
 
 

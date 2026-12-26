@@ -8,6 +8,11 @@ action:
   required_args: [fee_id, amount, fee_type]
   amount_arg: amount
   exclusive_on: [fee_id]
+  cumulative:
+    target: fee_id
+    original: fee_amount
+    so_far: reversed_so_far
+    remaining: reversible_remaining
 default_tier: 3
 clauses:
   - id: FR-4.4

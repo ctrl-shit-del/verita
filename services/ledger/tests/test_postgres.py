@@ -36,7 +36,7 @@ from verita_ledger import (
 ADMIN = os.environ.get("VERITA_TEST_ADMIN_DSN", "postgresql://verita@/verita?host=/tmp&port=5433")
 APP = os.environ.get("VERITA_TEST_APP_DSN", "postgresql://verita_app:verita_app@/verita?host=/tmp&port=5433")
 
-NO_REFUNDS = {"refunds_30d": 0, "payment_amount": 20000, "refunded_so_far": 0, "refundable_remaining": 20000}
+NO_REFUNDS = {"refunds_30d": 0, "payment_amount": 20000}
 
 
 def _reachable() -> bool:
@@ -123,6 +123,13 @@ def test_tampering_by_admin_is_detected() -> None:
     assert not report.ok and report.first_bad_seq == 2
 
 
+class AsAsked:
+    """Stands in for the tenant's own system: it confirms whatever the request says."""
+
+    def fresh_context(self, request: DecisionRequest) -> dict[str, Any] | None:
+        return dict(request.context)
+
+
 class Conn:
     def __init__(self) -> None:
         self.calls = 0
@@ -143,7 +150,7 @@ def test_gateway_on_postgres_end_to_end() -> None:
     gw = Gateway(
         registries={t: reg}, store=PostgresRequestStore(APP), evidence=PostgresEvidenceStore(APP),
         signer=signer, verifier=TokenVerifier(signer.public_key, PostgresNonceStore(APP)),
-        connectors={"refund_payment": conn},
+        connectors={"refund_payment": conn}, context_provider=AsAsked(),
     )
     ctx = {"profile": {"standing": "good"}, "history": dict(NO_REFUNDS)}
     out = gw.decide(DecisionRequest(tenant_id=t, action="refund_payment",
@@ -173,7 +180,7 @@ def test_a_dead_attempt_is_settled_after_a_restart(called: bool) -> None:
     def server(stall_after: timedelta) -> Gateway:
         return Gateway(registries={t: reg}, store=PostgresRequestStore(APP), evidence=PostgresEvidenceStore(APP),
                        signer=signer, verifier=TokenVerifier(signer.public_key, PostgresNonceStore(APP)),
-                       connectors={"refund_payment": conn}, stall_after=stall_after)
+                       connectors={"refund_payment": conn}, context_provider=AsAsked(), stall_after=stall_after)
 
     gw = server(timedelta(minutes=10))
     out = gw.decide(DecisionRequest(
@@ -200,7 +207,7 @@ def refund_gateway(t: str, conn: Any = None) -> Gateway:
     signer = TokenSigner()
     return Gateway(registries={t: reg}, store=PostgresRequestStore(APP), evidence=PostgresEvidenceStore(APP),
                    signer=signer, verifier=TokenVerifier(signer.public_key, PostgresNonceStore(APP)),
-                   connectors={"refund_payment": conn or Conn()})
+                   connectors={"refund_payment": conn or Conn()}, context_provider=AsAsked())
 
 
 def refund_request(t: str, payment: str = "pay_1", **kw: Any) -> DecisionRequest:
@@ -323,6 +330,10 @@ def test_break_glass_and_sign_ins_are_shared_between_servers_and_isolated() -> N
     b.approvers.publish(t, p.id, approver="neha", reason="ok")
     now = a.approvers.settings(t)
     assert now.break_glass == "maya" and now.limits == {"junior": 50}
+    p = a.approvers.propose_trust_caller_facts(t, True, proposer="ravi", note="x")
+    b.approvers.publish(t, p.id, approver="neha", reason="ok")
+    now = limit_gateway(t).approvers.settings(t)
+    assert now.trust_caller_facts and now.break_glass == "maya"
     a.approvers.signed_in(t, "Neha")
     a.approvers.signed_in(t, "neha")
     assert b.approvers.reviewers(t) == {"neha"} and b.approvers.reviewers(other) == set()

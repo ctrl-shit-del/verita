@@ -9,6 +9,11 @@ action:
   required_args: [payment_id, amount]
   amount_arg: amount
   exclusive_on: [payment_id]
+  cumulative:  # the gateway adds up earlier refunds on the payment; history.payment_amount comes from your facts
+    target: payment_id
+    original: payment_amount
+    so_far: refunded_so_far
+    remaining: refundable_remaining
 default_tier: 3
 clauses:
   - id: RF-0

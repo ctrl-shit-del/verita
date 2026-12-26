@@ -6,6 +6,7 @@ import copy
 from typing import Any
 
 import pytest
+import yaml
 from gw_helpers import GOOD, make_gateway
 
 from verita_gateway import (
@@ -55,7 +56,12 @@ def test_an_old_published_policy_keeps_working_but_not_for_limited_approvers() -
     g, _, _ = make_gateway(limits=LIMITS)
     current = g.policy("t1", "refund_payment")
     assert current is not None
-    text = current.source.replace("  amount_arg: amount\n", "").replace('version: "1.1"', 'version: "1.0-old"')
+    doc = yaml.safe_load(current.source)
+    doc["version"] = "1.0-old"
+    for later in ("amount_arg", "cumulative"):  # neither existed yet
+        del doc["action"][later]
+    doc["clauses"] = [c for c in doc["clauses"] if c["id"] not in {"RF-7", "RF-8"}]
+    text = yaml.safe_dump(doc)
     old = load_policy_text(text, published=True)
     g._governance.publish("t1", PublishedPolicy("refund_payment", old.policy.version, old.policy.content_hash, text,
                                                 "neha"))

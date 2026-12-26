@@ -66,7 +66,19 @@ CLASS_FLOORS: dict[RiskClass, Tier] = {
     RiskClass.CREDIT_DECISION: Tier.APPROVAL,
 }
 
+MONEY_CLASSES = frozenset({RiskClass.MONEY_MOVEMENT, RiskClass.IRREVERSIBLE})
 WRITE_CLASSES = frozenset(c for c in RiskClass if c is not RiskClass.READ)
+
+
+class CumulativeRule(BaseModel):
+    """Add up what was already paid back on one target. The names are facts under `history`."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    target: str  # the argument naming what is paid back
+    original: str  # the amount captured or charged, from the tenant's facts
+    so_far: str  # worked out by the gateway
+    remaining: str  # worked out by the gateway
 
 
 class ActionSpec(BaseModel):
@@ -79,6 +91,7 @@ class ActionSpec(BaseModel):
     exclusive_on: tuple[str, ...] = ()  # args naming the target; only one open request per target at a time
     amount_arg: str | None = None  # the argument that holds the money at stake; policy loading says who needs one
     amount_unit: Literal["rupees", "paise"] = "rupees"
+    cumulative: CumulativeRule | None = None
 
     @model_validator(mode="after")
     def _named_args_are_required(self) -> ActionSpec:
@@ -86,11 +99,13 @@ class ActionSpec(BaseModel):
             raise ValueError(f"exclusive_on must also be in required_args: {', '.join(sorted(extra))}")
         if self.amount_arg is not None and self.amount_arg not in self.required_args:
             raise ValueError(f"amount_arg must also be in required_args: {self.amount_arg}")
+        if self.cumulative and (self.amount_arg is None or self.cumulative.target not in self.required_args):
+            raise ValueError("cumulative needs amount_arg, and its target in required_args")
         return self
 
     @property
     def moves_money(self) -> bool:
-        return self.risk_class in {RiskClass.MONEY_MOVEMENT, RiskClass.IRREVERSIBLE}
+        return self.risk_class in MONEY_CLASSES
 
     def rupees(self, args: dict[str, Any]) -> float | None:
         """The amount in rupees, or None when it can't be read. None never means "small"."""
@@ -214,6 +229,7 @@ class RequestRecord(BaseModel):
     approval_reason: str | None = None
     result: ExecutionResult | None = None
     updated_at: datetime = Field(default_factory=utcnow)
+    caller_facts_trusted: bool = False  # decided on facts nobody verified, because the tenant allows it
     # Sections of the facts only the caller knew when it was decided. `request.context` holds all facts used.
     caller_facts: dict[str, Any] = Field(default_factory=dict)
     idempotency_key: str | None = None  # of the execution attempt; a request only ever has one

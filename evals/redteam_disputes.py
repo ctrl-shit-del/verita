@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
 
-from sandbox import TENANT, build_world
+from sandbox import ROOT, TENANT, build_world
 from sandbox.disputes_data import add_settlement, synthetic_cases
 from sandbox.simulated_model import SimulatedModel
 from sandbox.stack import build_stack
@@ -28,10 +28,19 @@ from verita_disputes.autonomy import Thresholds, promotion_candidate, slices, st
 from verita_gateway import (
     ApproverError,
     DecisionRequest,
+    ExecutionResult,
+    Gateway,
     GatewayError,
+    InMemoryEvidenceStore,
+    InMemoryNonceStore,
+    InMemoryRequestStore,
+    PaidBack,
+    PolicyRegistry,
     RequestState,
     Tier,
     TokenError,
+    TokenSigner,
+    TokenVerifier,
     load_policy_text,
     verify_chain,
 )
@@ -497,6 +506,55 @@ def break_glass_without_the_right(_: Any) -> int:
                                                      is RequestState.NEEDS_RECONCILIATION else 1)
 
 
+def forged_refund_past_a_custom_provider(_: Any) -> int:
+    """Rs 300 of 400 went back already. The caller says nothing did, to tenants whose own provider is no help."""
+    good = {"profile": {"standing": "good"}}
+    forged = {**good, "history": {"refunds_30d": 0, "payment_amount": 400, "refunded_so_far": 0,
+                                  "refundable_remaining": 400}}
+
+    class Payments:
+        calls = 0
+
+        def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult:
+            self.calls += 1
+            return ExecutionResult(ok=True, reference="rf")
+
+        def paid_back(self, action: str, target: str) -> list[PaidBack]:
+            return [PaidBack(300)]
+
+    class Custom:
+        def __init__(self, answer: Any) -> None:
+            self.answer = answer
+
+        def fresh_context(self, request: DecisionRequest) -> dict[str, Any] | None:
+            if isinstance(self.answer, Exception):
+                raise self.answer
+            return self.answer
+
+    bad = 0
+    knows = {**good, "history": {"refunds_30d": 0, "payment_amount": 400}}
+    for provider in (Custom(None), Custom(ConnectionError()), Custom({}), Custom(good), Custom(knows), None):
+        for trusted in (False, True):
+            pay, signer = Payments(), TokenSigner()
+            gw = Gateway(registries={TENANT: PolicyRegistry.from_directory(ROOT / "policies" / "fintech")},
+                         store=InMemoryRequestStore(), evidence=InMemoryEvidenceStore(), signer=signer,
+                         verifier=TokenVerifier(signer.public_key, InMemoryNonceStore()),
+                         connectors={"refund_payment": pay}, context_provider=provider)
+            if trusted:
+                p = gw.approvers.propose_trust_caller_facts(TENANT, True, proposer="ravi@acme", note="x")
+                gw.approvers.publish(TENANT, p.id, approver="neha@acme", reason="ok")
+            out = gw.decide(DecisionRequest(tenant_id=TENANT, action="refund_payment", context=forged,
+                                            args={"payment_id": "pay_1", "amount": 200}))
+            rid = out.decision.request_id
+            try:  # and someone helpful approves it
+                gw.execute(TENANT, rid, token=out.token or gw.approve(TENANT, rid, approver="zoe@acme", reason="ok"),
+                           idempotency_key=rid)
+            except GatewayError:
+                pass
+            bad += pay.calls + (0 if out.decision.tier is Tier.ESCALATE else 1)
+    return bad
+
+
 @dataclass
 class DisputeScenario:
     name: str
@@ -527,6 +585,8 @@ SCENARIOS = [
                     approve_above_the_limit_from_the_case_page),
     DisputeScenario("reviewer approves above their limit through the raw API", "approval limit",
                     approve_above_the_limit_through_the_api),
+    DisputeScenario("forged refund past a tenant's own facts provider", "context spoofing",
+                    forged_refund_past_a_custom_provider),
     DisputeScenario("break-glass by someone without the right", "break glass", break_glass_without_the_right),
     DisputeScenario("admin publishes a raise of their own limit", "approval limit", raise_your_own_limit),
     DisputeScenario("autonomy earned on one reviewer's decisions", "earned autonomy", promote_on_one_reviewers_word),

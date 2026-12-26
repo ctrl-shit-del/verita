@@ -22,6 +22,10 @@ Part of [Verita](https://github.com/ctrl-shit-del/verita); usable on its own in 
 - **Approval limits.** `Gateway(approval_limits={"maya@acme": 15000})` caps what a person can approve on any route.
   Those are the first limits; after that two people change them with `gateway.approvers`, without a restart.
   Policies that handle money declare `amount_arg` (and `amount_unit: paise` if needed), or they don't load.
+- **Verified facts.** `context_provider.fresh_context(request)` reads the facts from your system, when a request is
+  decided and again right before it runs. Without them an action with money at stake escalates; the caller's `context`
+  is not enough unless two people turn on `trust_caller_facts`.
+- **Cumulative amounts.** `cumulative` in a policy's action adds up what already went back on one target.
 - **Evidence.** Per-tenant hash chain; payloads stored beside it so personal data can be
   erased without breaking verification; signed checkpoints catch a rewritten history.
 - **MCP proxy.** Put any MCP server's tools behind the gateway. Tools without a policy are
@@ -34,11 +38,10 @@ registry = PolicyRegistry.from_directory("policies/fintech")
 signer = TokenSigner()
 gw = Gateway(registries={"acme": registry}, store=InMemoryRequestStore(), evidence=InMemoryEvidenceStore(),
              signer=signer, verifier=TokenVerifier(signer.public_key, InMemoryNonceStore()),
-             connectors={"refund_payment": my_connector})
+             connectors={"refund_payment": my_connector}, context_provider=my_system)
 
 out = gw.decide(DecisionRequest(tenant_id="acme", action="refund_payment",
-                                args={"payment_id": "pay_1", "amount": 300},
-                                context={"profile": {...}, "history": {...}}))
+                                subject="cust_1", args={"payment_id": "pay_1", "amount": 300}))
 if out.token:
     gw.execute("acme", out.decision.request_id, token=out.token, idempotency_key=out.decision.request_id)
 ```

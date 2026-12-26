@@ -6,9 +6,10 @@ import copy
 from typing import Any
 
 import pytest
-from gw_helpers import GOOD, make_gateway
+import yaml
+from gw_helpers import GOOD, POLICIES, make_gateway
 
-from verita_gateway import DecisionRequest, GatewayError, RequestState, Tier
+from verita_gateway import ApproverError, DecisionRequest, Gateway, GatewayError, RequestState, Tier, load_policy_text
 from verita_gateway.replay import cases_from_evidence
 
 
@@ -44,6 +45,7 @@ def test_forged_facts_are_ignored_and_flagged() -> None:
     out = g.decide(ask(forged))
     assert out.decision.tier > Tier.AUTO and out.token is None
     body = decision_payload(ev)
+    real["history"].update(reversed_so_far=0, reversible_remaining=100)  # worked out by the gateway
     assert body["context"] == real and body["context_derived"] == real and body["context_supplied"] == forged
     assert body["context_disagrees"] is True
     assert g.get("t1", out.decision.request_id).request.context == real  # what an approver is shown
@@ -65,13 +67,125 @@ def test_a_forged_key_inside_a_provided_section_is_dropped() -> None:
     assert "invented" not in body["context"]["history"] and body["context_disagrees"] is True
 
 
-def test_sections_the_provider_does_not_know_stay_the_callers_through_execution() -> None:
-    history = {"history": facts()["history"]}
-    g, _, conn = make_gateway(context=Provider(history))  # type: ignore[arg-type]
+def card(context: dict[str, Any]) -> DecisionRequest:
+    return DecisionRequest(tenant_id="t1", action="issue_replacement_card", args={"reason": "lost"}, context=context)
+
+
+def trust(g: Gateway, on: bool = True) -> None:
+    p = g.approvers.propose_trust_caller_facts("t1", on, proposer="ravi", note="our own backend calls this")
+    g.approvers.publish("t1", p.id, approver="neha", reason="agreed")
+
+
+@pytest.mark.parametrize("answer", [None, {"history": facts()["history"]}])
+def test_without_money_the_callers_facts_still_fill_the_gaps(answer: Any) -> None:
+    g, ev, _ = make_gateway(context=Provider(answer))  # type: ignore[arg-type]
+    out = g.decide(card(facts()))
+    assert not out.decision.evaluation_errors and decision_payload(ev)["context"] == facts()
+    g.confirm_step_up("t1", out.decision.request_id, method="sms")
+    kept = {} if answer is None else {k: v for k, v in facts().items() if k != "history"}
+    assert g.get("t1", out.decision.request_id).caller_facts == kept
+
+
+def test_for_money_a_section_the_provider_does_not_know_is_not_the_callers() -> None:
+    g, ev, _ = make_gateway(context=Provider({"history": facts()["history"]}))  # type: ignore[arg-type]
+    out = g.decide(ask(facts()))
+    assert out.state is RequestState.ESCALATED and "profile" not in decision_payload(ev)["context"]
+    assert decision_payload(ev)["caller_facts_ignored"] == ["profile"]
+
+
+def test_a_tenant_that_trusts_callers_gets_the_section_and_the_flag() -> None:
+    g, ev, conn = make_gateway(context=Provider({"history": facts()["history"]}))  # type: ignore[arg-type]
+    trust(g)
     out = g.decide(ask(facts()))
     assert out.decision.tier == Tier.AUTO and out.token
-    assert g.get("t1", out.decision.request_id).caller_facts == {"profile": facts()["profile"]}
+    rec = g.get("t1", out.decision.request_id)
+    assert rec.caller_facts == {"profile": facts()["profile"]} and rec.caller_facts_trusted
+    assert decision_payload(ev)["caller_facts_trusted"] is True
     assert g.execute("t1", out.decision.request_id, token=out.token, idempotency_key="k").ok and len(conn.calls) == 1
+
+
+def test_trusting_callers_never_fills_in_for_a_provider_that_has_nothing_or_fails() -> None:
+    for answer in (None, RuntimeError("x")):
+        g, _, _ = make_gateway(context=Provider(answer))  # type: ignore[arg-type]
+        trust(g)
+        assert g.decide(ask(facts())).state is RequestState.ESCALATED
+
+
+# ---- no provider at all ----------------------------------------------------------------------------
+def bare() -> tuple[Gateway, Any, Any]:
+    g, ev, conn = make_gateway()
+    g._context = None
+    return g, ev, conn
+
+
+@pytest.mark.parametrize(("action", "args"), [
+    ("reverse_fee", {"amount": 29, "fee_type": "late", "fee_id": "fee_1"}),
+    ("refund_payment", {"payment_id": "pay_1", "amount": 100}),
+    ("change_credit_limit", {"requested_limit": 5000})])  # not a money class, but it declares amount_arg
+def test_without_a_provider_money_escalates(action: str, args: dict[str, Any]) -> None:
+    g, ev, _ = bare()
+    out = g.decide(DecisionRequest(tenant_id="t1", action=action, args=args, context=facts()))
+    assert out.state is RequestState.ESCALATED and out.token is None
+    assert "Nothing verified the facts" in out.decision.rationale
+    assert decision_payload(ev)["caller_facts_ignored"] == ["history", "profile"]
+    with pytest.raises(GatewayError):
+        g.approve("t1", out.decision.request_id, approver="maya", reason="ok")
+
+
+def test_trust_is_governed_flagged_and_checked_again_before_the_money_moves() -> None:
+    g, ev, conn = bare()
+    p = g.approvers.propose_trust_caller_facts("t1", True, proposer="ravi", note="x")
+    assert g.decide(ask(facts())).state is RequestState.ESCALATED  # proposing changes nothing
+    with pytest.raises(ApproverError, match="you proposed"):
+        g.approvers.publish("t1", p.id, approver="Ravi", reason="ok")
+    assert g.approvers.publish("t1", p.id, approver="neha", reason="ok").trust_caller_facts
+    with pytest.raises(ApproverError, match="already the case"):
+        g.approvers.propose_trust_caller_facts("t1", True, proposer="ravi", note="x")
+    kinds = [r.kind for r in ev.records("t1") if r.kind.startswith("trust")]
+    assert kinds == [f"trust_caller_facts_{k}" for k in ("proposed", "refused", "published")]
+    out = g.decide(ask(facts()))
+    assert out.token and ev.payloads("t1")[ev.records("t1")[-1].seq]["caller_facts_trusted"] is True
+    assert g.decide(DecisionRequest(tenant_id="t2", action="reverse_fee", args=ask({}).args,
+                                    context=facts())).token is None  # another tenant's setting is its own
+    trust(g, False)
+    result = g.execute("t1", out.decision.request_id, token=out.token, idempotency_key="k")
+    assert result.error == "fresh check unavailable" and conn.calls == []
+
+
+def test_an_unreadable_setting_means_no_trust() -> None:
+    g, _, _ = bare()
+    trust(g)
+
+    def down(tenant_id: str) -> None:
+        raise ConnectionError
+
+    g._governance.approvers = down  # type: ignore[method-assign,assignment]
+    assert g.decide(ask(facts())).state is RequestState.ESCALATED
+
+
+def test_trusted_callers_cannot_talk_down_what_verita_already_paid() -> None:
+    g, _, conn = bare()
+    trust(g)
+
+    def refund(amount: float) -> Any:
+        return g.decide(DecisionRequest(tenant_id="t1", action="refund_payment", context=facts(
+            payment_amount=400, refunded_so_far=0, refundable_remaining=400),
+            args={"payment_id": "pay_1", "amount": amount}))
+
+    first = refund(300)
+    assert g.execute("t1", first.decision.request_id, token=first.token, idempotency_key="k").ok
+    assert refund(200).decision.matched_clause == "RF-7" and len(conn.calls) == 1
+
+
+def test_a_new_policy_version_cannot_quietly_stop_adding_up() -> None:
+    g, _, _ = make_gateway()
+    text = (POLICIES / "fintech" / "refund_payment.yaml").read_text()
+    doc = yaml.safe_load(text)
+    del doc["action"]["cumulative"]
+    doc["version"] = "9"
+    with pytest.raises(GatewayError, match="adds up earlier amounts"):
+        g.publish_policy("t1", load_policy_text(yaml.safe_dump(doc)), proposer="a", approver="b", reason="r",
+                         replay_summary="s")
 
 
 def test_a_section_the_provider_stops_returning_is_not_taken_from_the_caller() -> None:

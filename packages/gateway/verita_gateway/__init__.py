@@ -1,6 +1,7 @@
 """verita-gateway: governed actions for AI agents."""
 
 from .approvers import ApproverBook, ApproverError, ApproverProposal, ApproverSettings
+from .cumulative import PaidBack
 from .evidence import (
     Checkpoint,
     InMemoryEvidenceStore,
@@ -70,6 +71,7 @@ __all__ = [
     "InvalidTransition",
     "NotFound",
     "NotSent",
+    "PaidBack",
     "Policy",
     "PolicyError",
     "PolicyRegistry",

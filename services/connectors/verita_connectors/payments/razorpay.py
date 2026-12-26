@@ -26,10 +26,9 @@ from typing import Any
 
 import httpx
 
-from verita_gateway import ExecutionResult, NotSent, ProviderCheck
+from verita_gateway import ExecutionResult, NotSent, PaidBack, ProviderCheck
 
 from ..transport import NOT_SENT_ERRORS, TRANSPORT_ERRORS, refused
-from .cumulative import PaidBack
 
 API_BASE = "https://api.razorpay.com"
 _PAGE = 100  # the most Razorpay returns at once
@@ -157,9 +156,9 @@ class RazorpayRefundConnector:
             return ProviderCheck(found=None, detail="too many refunds on this payment to be sure")
         return ProviderCheck(found=False, detail="no refund with this request's key")
 
-    def refunds_of(self, payment_id: str) -> list[PaidBack]:
+    def paid_back(self, action: str, payment_id: str) -> list[PaidBack]:
         """Every refund Razorpay has for a payment, except failed ones. Raises when the list can't be read in full."""
-        if not re.fullmatch(r"pay_[A-Za-z0-9]+", payment_id):
+        if action != "refund_payment" or not re.fullmatch(r"pay_[A-Za-z0-9]+", payment_id):
             return []  # no such payment there
         resp = self._client.get(f"{self._base}/v1/payments/{payment_id}/refunds", params={"count": _PAGE},
                                 headers={"Authorization": self._auth})

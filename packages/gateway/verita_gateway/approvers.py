@@ -1,4 +1,4 @@
-"""Who may approve how much: versioned per tenant, changed by two people, read whenever someone approves.
+"""Who may approve how much, and whose word counts: versioned per tenant, changed by two people, never cached.
 
 Limits live in the governance store beside the published policies, so a change applies on every server at once.
 Limits from configuration are only the first version; once a version is stored, configuration is ignored.
@@ -42,6 +42,7 @@ class ApproverSettings:
     version: int = 0
     limits: Mapping[str, float] = field(default_factory=dict)  # person -> most rupees they may approve; absent = any
     break_glass: str | None = None  # may close "it did not happen" alone when nobody else could confirm it
+    trust_caller_facts: bool = False  # decide money actions on the caller's facts when no facts provider is set up
 
 
 @dataclass(frozen=True)
@@ -56,8 +57,10 @@ class ApproverProposal:
     status: str = "open"  # open | published | withdrawn
     decided_by: str | None = None
     decided_reason: str | None = None
-    kind: str = "limit"  # limit | break_glass (then `person` is the new one, or empty to turn it off)
+    # limit | break_glass (then `person` is the new one, or empty to turn it off) | trust_caller_facts
+    kind: str = "limit"
     previous_person: str | None = None
+    enabled: bool | None = None  # trust_caller_facts: the new value; the previous one is its opposite
 
     @property
     def raises(self) -> bool:
@@ -140,6 +143,20 @@ class ApproverBook:
             "from": previous, "to": who or None, "proposer": proposer, "note": p.note, "proposal_id": p.id})
         return p
 
+    def propose_trust_caller_facts(self, tenant_id: str, enabled: bool, *, proposer: str,
+                                   note: str) -> ApproverProposal:
+        """Whether money actions may be decided on facts nobody verified, for tenants without a facts provider."""
+        if not proposer or not note.strip():
+            raise ApproverError("say why this change is needed")
+        if self.settings(tenant_id).trust_caller_facts == enabled:
+            raise ApproverError("that is already the case")
+        p = ApproverProposal(f"cf_{secrets.token_hex(6)}", "", None, None, proposer, note.strip(),
+                             datetime.now(UTC).isoformat(), kind="trust_caller_facts", enabled=enabled)
+        self._store().save_approver_proposal(tenant_id, asdict(p))
+        self._evidence.append(tenant_id, "trust_caller_facts_proposed", "-", {
+            "from": not enabled, "to": enabled, "proposer": proposer, "note": p.note, "proposal_id": p.id})
+        return p
+
     def _open(self, tenant_id: str, proposal_id: str) -> ApproverProposal:
         p = next((p for p in self.proposals(tenant_id) if p.id == proposal_id), None)
         if p is None:
@@ -151,7 +168,9 @@ class ApproverBook:
     def publish(self, tenant_id: str, proposal_id: str, *, approver: str, reason: str) -> ApproverSettings:
         p = self._open(tenant_id, proposal_id)
         glass = p.kind == "break_glass"
+        callers = p.kind == "trust_caller_facts"
         change = ({"from": p.previous_person, "to": p.person or None} if glass
+                  else {"from": not p.enabled, "to": p.enabled} if callers
                   else {"person": p.person, "from": p.previous, "to": p.limit})
         said = {**change, "proposer": p.proposer, "approver": approver, "reason": reason.strip(), "proposal_id": p.id}
 
@@ -167,10 +186,13 @@ class ApproverBook:
             raise refuse("this names you, so someone else has to publish it" if glass
                          else "this raises your own limit, so someone else has to publish it")
         now = self.settings(tenant_id)
-        if (now.break_glass != p.previous_person) if glass else (now.limits.get(p.person) != p.previous):
+        if ((now.break_glass != p.previous_person) if glass else (now.trust_caller_facts == p.enabled) if callers
+                else (now.limits.get(p.person) != p.previous)):
             raise ApproverError("this changed since it was proposed; propose it again")
         if glass:
             new = replace(now, version=now.version + 1, break_glass=p.person or None)
+        elif callers:
+            new = replace(now, version=now.version + 1, trust_caller_facts=p.enabled is True)
         else:
             limits = {w: c for w, c in now.limits.items() if w != p.person}
             if p.limit is not None:

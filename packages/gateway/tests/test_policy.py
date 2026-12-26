@@ -11,6 +11,8 @@ from verita_gateway.policy import decimalize_expression, policy_from_dict
 
 def ctx(**overrides: object) -> dict[str, object]:
     c = copy.deepcopy(GOOD)
+    c["history"].update({"refunded_so_far": 0, "refundable_remaining": 100000,  # the gateway works these out
+                         "reversed_so_far": 0, "reversible_remaining": 100000})
     for path, value in overrides.items():
         section, key = path.split("__")
         c[section][key] = value  # type: ignore[index]

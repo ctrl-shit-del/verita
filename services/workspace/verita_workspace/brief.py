@@ -57,6 +57,10 @@ EVENT_LABEL = {
     "break_glass_published": "Break-glass approver changed",
     "break_glass_refused": "Break-glass change refused",
     "break_glass_withdrawn": "Break-glass change withdrawn",
+    "trust_caller_facts_proposed": "Change proposed: trust facts sent by callers",
+    "trust_caller_facts_published": "Trust in facts sent by callers changed",
+    "trust_caller_facts_refused": "Change refused: trust facts sent by callers",
+    "trust_caller_facts_withdrawn": "Change withdrawn: trust facts sent by callers",
     "limits_seeded": "First approval limits set from configuration",
     "limit_proposed": "Approval limit change proposed",
     "limit_published": "Approval limit changed",
@@ -213,6 +217,8 @@ def build_brief(rec: RequestRecord, policy: CompiledPolicy | None, records: list
     warnings = list(d.evaluation_errors)
     if policy and policy.policy.version != d.policy_version:
         warnings.append(f"Decided under {d.policy_id}@{d.policy_version}; {policy.policy.version} is active now.")
+    if rec.caller_facts_trusted:
+        warnings.append("Decided on facts the caller sent. Nothing verified them.")
     amount = policy.action.rupees(req.args) if policy else req.args.get("amount")
     refs = {rec.result.reference} if rec.result and rec.result.reference else set()
     result = None

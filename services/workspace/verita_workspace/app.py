@@ -772,6 +772,19 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
             return controls_page(request, user, 400, error=str(exc))
         raise _Redirect("/controls?done=limit_proposed")
 
+    @app.post("/controls/caller-facts")
+    def propose_caller_facts(request: Request, session: Session = None, csrf: Annotated[str, Form()] = "",
+                             on: Annotated[str, Form()] = "", note: Annotated[str, Form()] = "") -> Response:
+        user = current(session, admin=True)
+        check_csrf(user, csrf)
+        try:
+            if on not in {"0", "1"}:
+                raise ValueError("Say whether to turn it on or off.")
+            gw.approvers.propose_trust_caller_facts(user.tenant_id, on == "1", proposer=user.principal, note=note)
+        except ValueError as exc:
+            return controls_page(request, user, 400, error=str(exc))
+        raise _Redirect("/controls?done=limit_proposed")
+
     @app.post("/controls/changes/{proposal_id}/{verb}")
     def decide_change(request: Request, proposal_id: str, verb: str, session: Session = None,
                       csrf: Annotated[str, Form()] = "", reason: Annotated[str, Form()] = "") -> Response:

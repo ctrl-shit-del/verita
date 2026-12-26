@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from sandbox import ROOT, TENANT
 from sandbox.stack import Stack, build_stack
 from verita_channels.conversation import REVIEW_DECLINED
-from verita_gateway import RequestState, verify_chain
+from verita_gateway import DecisionRequest, RequestState, verify_chain
 
 ASHA = "919876500001"
 WS = "/workspace"
@@ -483,3 +483,22 @@ def test_the_queue_suggests_an_outcome_after_the_settlement_window(st: Stack) ->
     said = {"outcome": "did_not_happen", "code": "provider_dashboard"}
     assert "second person has to confirm" in act(neha, rid, "reconcile", **said)
     assert st.world.gateway.get(TENANT, rid).state is RequestState.NEEDS_RECONCILIATION
+
+
+def test_trusting_callers_is_switched_by_two_admins_on_the_controls_page(st: Stack) -> None:
+    ravi, neha = login(st, "adm-ravi-dev"), login(st, "adm-neha-dev")
+    page = ravi.get(f"{WS}/controls").text
+    assert "Not trusted" in page
+    page = ravi.post(f"{WS}/controls/caller-facts", data={"csrf": csrf(page), "on": "1", "note": "own backend"}).text
+    assert "Trust facts sent by callers: off → on" in page and "Not trusted" in page
+    pid = re.search(r"/controls/changes/(cf_[0-9a-f]+)/withdraw", page).group(1)  # type: ignore[union-attr]
+    url = f"{WS}/controls/changes/{pid}/publish"
+    assert ravi.post(url, data={"csrf": csrf(page), "reason": "x"}).status_code == 400
+    done = neha.post(url, data={"csrf": csrf(neha.get(f"{WS}/controls").text), "reason": "agreed"}).text
+    assert "decided on facts nobody verified" in done and "Propose turning it off" in done
+    st.world.gateway._context = None
+    out = st.world.gateway.decide(DecisionRequest(
+        tenant_id=TENANT, action="refund_payment", args={"payment_id": "pay_A4", "amount": 20000},
+        context={"profile": {"standing": "good"}, "history": {"refunds_30d": 0, "payment_amount": 25000}}))
+    page = neha.get(f"{WS}/requests/{out.decision.request_id}").text
+    assert "Decided on facts the caller sent. Nothing verified them." in page

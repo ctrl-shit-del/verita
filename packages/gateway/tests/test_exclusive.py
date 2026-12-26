@@ -75,7 +75,8 @@ def test_a_repeat_after_the_first_closed_is_decided_normally(fail: bool, state: 
     g.execute("t1", first.decision.request_id, token=first.token or "", idempotency_key="k")
     assert g.get("t1", first.decision.request_id).state is state
     again = ask(g)
-    assert not again.repeat and again.token and again.decision.request_id != first.decision.request_id
+    assert not again.repeat and again.decision.request_id != first.decision.request_id
+    assert bool(again.token) is fail  # once paid, a second refund needs a person
 
 
 def test_rejecting_releases_and_escalated_requests_never_hold() -> None:

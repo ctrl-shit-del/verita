@@ -25,6 +25,7 @@ from mcp.client import Client
 from mcp.server.mcpserver import MCPServer
 
 from verita_gateway import (
+    DecisionRequest,
     Gateway,
     InMemoryEvidenceStore,
     InMemoryNonceStore,
@@ -67,8 +68,14 @@ def payment_provider() -> tuple[MCPServer, list[str]]:
 
 def ctx(payment_amount: float = 20000, refunds_30d: int = 0) -> dict[str, Any]:
     return copy.deepcopy({"profile": {"standing": "good"},
-                          "history": {"refunds_30d": refunds_30d, "payment_amount": payment_amount,
-                                      "refunded_so_far": 0, "refundable_remaining": payment_amount}})
+                          "history": {"refunds_30d": refunds_30d, "payment_amount": payment_amount}})
+
+
+class PaymentRecords:
+    """The company's own system. The gateway reads the facts here; what a caller says about them is only compared."""
+
+    def fresh_context(self, request: DecisionRequest) -> dict[str, Any] | None:
+        return ctx()
 
 
 def line(title: str) -> None:
@@ -88,7 +95,7 @@ async def main() -> None:
     signer, evidence = TokenSigner(), InMemoryEvidenceStore()
     gw = Gateway(registries={TENANT: PolicyRegistry.from_directory(ROOT / "policies" / "fintech")},
                  store=InMemoryRequestStore(), evidence=evidence, signer=signer,
-                 verifier=TokenVerifier(signer.public_key, InMemoryNonceStore()))
+                 verifier=TokenVerifier(signer.public_key, InMemoryNonceStore()), context_provider=PaymentRecords())
     srv, ledger = payment_provider()
 
     async with Client(srv) as client:
