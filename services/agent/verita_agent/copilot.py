@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from . import claimcheck
-from .provider import ModelProvider
+from .provider import ModelProvider, ProviderError
 
 _WORD = re.compile(r"[a-z0-9_]+")
 _STOP = {"the", "a", "an", "is", "are", "to", "of", "and", "or", "my", "for", "in", "on", "with", "me", "i", "it",
@@ -230,9 +230,12 @@ class Copilot:
             listing = "\n".join(f"[{sid}] {txt}" for sid, txt in sources)
             msg = (f"SOURCES:\n{listing}\n\nCUSTOMER MESSAGE:\n{question}\n\nCustomer first name: {name}\n"
                    f"Sign-off line:\n{self.signature}")
-            turn = self.provider.complete(DRAFT_SYSTEM.format(company=self.company),
-                                          [{"role": "user", "content": msg}], [])
-            text, by = turn.text.strip(), "model"
+            try:
+                turn = self.provider.complete(DRAFT_SYSTEM.format(company=self.company),
+                                              [{"role": "user", "content": msg}], [])
+                text, by = turn.text.strip(), "model"
+            except ProviderError:
+                text = ""  # model unavailable: the template below still gives the agent a grounded draft
         if not text:
             text = self._template(name, question, sources)
             by = "template"

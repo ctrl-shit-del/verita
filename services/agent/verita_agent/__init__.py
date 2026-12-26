@@ -1,8 +1,20 @@
 from .copilot import Copilot, DirectorySource, Draft, KnowledgeSource, RecordHit, RequestSource, TicketSource
 from .directory import CustomerDirectory, DirectoryContextProvider
+from .factory import SimulatedProvider, build_provider, provider_from_env
+from .gemini import GeminiProvider
 from .knowledge import Chunk, KnowledgeBase
+from .openai_compat import OpenAICompatProvider
 from .priority import PriorityResult, Signals, prioritize
-from .provider import FunctionProvider, ModelProvider, ModelTurn, ScriptedProvider, ToolCall, ToolSpec, Usage
+from .provider import (
+    FunctionProvider,
+    ModelProvider,
+    ModelTurn,
+    ProviderError,
+    ScriptedProvider,
+    ToolCall,
+    ToolSpec,
+    Usage,
+)
 from .retrieval import HashingEmbedder, HybridRetriever, InMemoryVectorIndex, PgVectorIndex, chunk_document
 from .runtime import AgentReply, AgentRuntime
 from .toolbox import Session, Toolbox
@@ -17,6 +29,7 @@ __all__ = [
     "DirectorySource",
     "Draft",
     "FunctionProvider",
+    "GeminiProvider",
     "HashingEmbedder",
     "HybridRetriever",
     "InMemoryVectorIndex",
@@ -24,18 +37,23 @@ __all__ = [
     "KnowledgeSource",
     "ModelProvider",
     "ModelTurn",
+    "OpenAICompatProvider",
     "PgVectorIndex",
     "PriorityResult",
+    "ProviderError",
     "RecordHit",
     "RequestSource",
     "ScriptedProvider",
     "Session",
     "Signals",
+    "SimulatedProvider",
     "TicketSource",
     "ToolCall",
     "ToolSpec",
     "Toolbox",
     "Usage",
+    "build_provider",
     "chunk_document",
     "prioritize",
+    "provider_from_env",
 ]

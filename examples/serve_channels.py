@@ -8,6 +8,7 @@ Development-only helpers (never in production):
     POST /dev/refunds/{id}/{outcome}      fire a signed Razorpay webhook (processed|failed|speed_changed)
     GET  /dev/refunds                     refunds in the mock Razorpay
 
+VERITA_MODEL_PROVIDER picks a real model (see .env.example); unset, a simulated one runs offline.
 The workspace is mounted at /workspace (dev keys in sandbox.stack.WORKSPACE_KEYS).
 """
 
@@ -15,9 +16,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from sandbox.simulated_model import SimulatedModel
 from sandbox.stack import build_stack
+from verita_agent import FunctionProvider, provider_from_env
 
-stack = build_stack()
+stack = build_stack(provider_from_env(simulated=FunctionProvider(SimulatedModel())))
 app = stack.app
 
 

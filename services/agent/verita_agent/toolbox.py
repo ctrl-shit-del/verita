@@ -24,7 +24,7 @@ from verita_gateway.models import new_id
 from .directory import CustomerDirectory
 from .knowledge import Hit
 from .priority import Signals, prioritize
-from .provider import Message, ToolCall, ToolSpec
+from .provider import MALFORMED, Message, ToolCall, ToolSpec
 
 DEFAULT_SLA = {1: "within 1 hour", 2: "within 4 hours", 3: "within 1 business day", 4: "within 2 business days"}
 
@@ -91,6 +91,20 @@ class ToolError(Exception):
     pass
 
 
+_TYPES: dict[str, type | tuple[type, ...]] = {"string": str, "number": (int, float), "integer": int, "object": dict,
+                                              "array": list, "boolean": bool}
+
+
+def _matches(value: Any, schema: dict[str, Any]) -> bool:
+    """The part of JSON Schema that keeps a wrong-typed argument from reaching a tool."""
+    kind = schema.get("type")
+    if kind in {"number", "integer"} and isinstance(value, bool):
+        return False
+    if kind in _TYPES and not isinstance(value, _TYPES[kind]):
+        return False
+    return kind != "array" or "items" not in schema or all(_matches(v, schema["items"]) for v in value)
+
+
 class Toolbox:
     def __init__(self, *, gateway: Gateway, directory: CustomerDirectory, helpdesk: HelpdeskConnector,
                  knowledge: KnowledgeSearch, allowed_actions: set[str], connectors: dict[str, Connector] | None = None,
@@ -125,6 +139,8 @@ class Toolbox:
 
     @staticmethod
     def _validate(call: ToolCall) -> None:
+        if isinstance(call.input, dict) and MALFORMED in call.input:
+            raise ToolError("arguments were not a valid JSON object")
         spec = TOOL_BY_NAME.get(call.name)
         if spec is None:
             raise ToolError(f"unknown tool '{call.name}'")
@@ -136,6 +152,9 @@ class Toolbox:
         missing = [r for r in spec.required if r not in call.input]
         if missing:
             raise ToolError(f"missing arguments: {', '.join(missing)}")
+        for name, value in call.input.items():
+            if not _matches(value, spec.parameters[name]):
+                raise ToolError(f"argument '{name}' has the wrong type")
 
     # ---- read tools --------------------------------------------------------------------
     def _tool_search_knowledge(self, session: Session, events: TurnEvents, query: str) -> dict[str, Any]:

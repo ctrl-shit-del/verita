@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import claimcheck
-from .provider import ModelProvider, Usage
+from .provider import ModelProvider, ProviderError, Usage, time_limit
 from .toolbox import Session, Toolbox, TurnEvents, tool_result_block
 
 DEFAULT_SYSTEM = (
@@ -60,6 +60,7 @@ class AgentReply:
     handed_off: bool = False
     rejected_calls: list[str] = field(default_factory=list)
     dropped_claims: list[dict[str, str]] = field(default_factory=list)
+    provider_error: str | None = None  # status/code only; the customer sees the handoff message
 
 
 class AgentRuntime:
@@ -88,6 +89,7 @@ class AgentRuntime:
         steps = calls = 0
         final_text = ""
         exhausted = False
+        provider_error: str | None = None
 
         while True:
             if steps >= self.max_steps or self.clock() - start > self.time_budget_s or \
@@ -95,7 +97,13 @@ class AgentRuntime:
                 exhausted = True
                 break
             steps += 1
-            turn = self.provider.complete(self.system, session.messages, self.toolbox.specs)
+            try:
+                with time_limit(self.time_budget_s - (self.clock() - start)):
+                    turn = self.provider.complete(self.system, session.messages, self.toolbox.specs)
+            except ProviderError as exc:  # the model is down: a person takes over, the customer isn't left hanging
+                provider_error = str(exc)
+                exhausted = True
+                break
             usage.add(turn.usage)
             blocks: list[dict[str, Any]] = []
             if turn.text:
@@ -119,7 +127,8 @@ class AgentRuntime:
                 break
 
         if exhausted and not session.handed_off:
-            self.toolbox.ensure_ticket(session, events, "Assistant could not finish within its limits.")
+            self.toolbox.ensure_ticket(session, events, "The assistant was unavailable." if provider_error else
+                                       "Assistant could not finish within its limits.")
             session.handed_off = True
 
         text = self._compose(final_text, events, exhausted)
@@ -127,7 +136,7 @@ class AgentRuntime:
             text=text, citations=[] if UNSURE in text else events.citations,
             dropped_claims=events.dropped_claims, decisions=events.decisions, ticket=events.ticket,
             pending=list(session.pending), steps=steps, tool_calls=calls, usage=usage,
-            handed_off=session.handed_off, rejected_calls=events.rejected_calls,
+            handed_off=session.handed_off, rejected_calls=events.rejected_calls, provider_error=provider_error,
         )
 
     def resume(self, session: Session, request_id: str, token: str) -> AgentReply:

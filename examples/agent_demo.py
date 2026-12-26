@@ -4,7 +4,8 @@
     make agent-demo HELPDESK=freshdesk   # tickets go to the local mock Freshdesk
 
 The "model" here is a small rule-based stand-in (SimulatedModel) so the demo runs offline.
-Swap in AnthropicProvider(api_key=...) to use a real model; nothing else changes.
+Set VERITA_MODEL_PROVIDER and its key to use a real model; nothing else changes (a real model may not
+propose the same actions, so the scripted ending can differ).
 """
 
 from __future__ import annotations
@@ -17,8 +18,7 @@ from fastapi.testclient import TestClient
 
 from sandbox import TENANT, build_world
 from sandbox.simulated_model import SimulatedModel
-from verita_agent import Session
-from verita_agent.provider import FunctionProvider
+from verita_agent import FunctionProvider, Session, provider_from_env
 from verita_connectors.helpdesk import FreshdeskAdapter, HelpdeskAdapter
 from verita_connectors.helpdesk.freshdesk_mock import MockFreshdesk, build_app
 
@@ -32,7 +32,7 @@ def build_helpdesk() -> tuple[HelpdeskAdapter, MockFreshdesk | None]:
 
 def main() -> int:
     desk, fd_state = build_helpdesk()
-    w = build_world(FunctionProvider(SimulatedModel()), helpdesk=desk)
+    w = build_world(provider_from_env(simulated=FunctionProvider(SimulatedModel())), helpdesk=desk)
     s = Session(tenant_id=TENANT, customer_id="cust_asha", channel="widget")
     print(f"Helpdesk: {desk.name}\n")
 

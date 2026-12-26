@@ -8,9 +8,48 @@ Messages use one internal format (close to the Anthropic Messages API):
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+import time
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Protocol
+
+# Tool-call input used when the model's arguments weren't a JSON object. The toolbox rejects it by name.
+MALFORMED = "_malformed_arguments"
+
+
+def as_arguments(value: Any) -> dict[str, Any]:
+    """Tool-call input is always a dict: anything else is marked so the toolbox rejects the call."""
+    if value is None:
+        return {}
+    return value if isinstance(value, dict) else {MALFORMED: True}
+
+
+class ProviderError(Exception):
+    """The model API failed. The message is safe to log: status and error code, never content."""
+
+    def __init__(self, message: str, *, status: int | None = None, code: str = "") -> None:
+        super().__init__(message)
+        self.status, self.code = status, code
+
+
+_deadline: ContextVar[float | None] = ContextVar("verita_model_deadline", default=None)
+
+
+@contextmanager
+def time_limit(seconds: float) -> Iterator[None]:
+    """The runtime's remaining time budget; HTTP providers stop retrying and waiting when it runs out."""
+    token = _deadline.set(time.monotonic() + max(0.0, seconds))
+    try:
+        yield
+    finally:
+        _deadline.reset(token)
+
+
+def time_left() -> float | None:
+    end = _deadline.get()
+    return None if end is None else max(0.0, end - time.monotonic())
 
 
 @dataclass(frozen=True)
