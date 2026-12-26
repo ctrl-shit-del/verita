@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 import yaml
 
-from .models import DEFAULT_SCENARIO, Deadline, Rail, Scenario
+from .models import DEFAULT_SCENARIO, Deadline, Party, Payee, Rail, Scenario
 
 
 @dataclass(frozen=True)
@@ -20,7 +20,10 @@ class TatRule:
     scenario: Scenario
     tat_days: int
     compensation_per_day: int
-    obligated_party: str
+    obligated_party: Party | None  # None only for the row that inherits all of it
+    obligated_party_basis: str
+    compensation_payee: Payee | None
+    compensation_payee_basis: str
     expected_action: str
     citation: str
     source: str  # the Directions and the line in Table 1
@@ -37,18 +40,26 @@ class TatTable:
         self.inherits: TatRule | None = None  # off-us wallet payments: the row of the rail they rode on applies
         for r in doc["rules"]:
             if r.get("inherits") == "rode_on":
-                self.inherits = TatRule(str(r["id"]), Rail(r["rail"]), DEFAULT_SCENARIO[Rail(r["rail"])], 0, 0, "", "",
+                self.inherits = TatRule(str(r["id"]), Rail(r["rail"]), DEFAULT_SCENARIO[Rail(r["rail"])], 0, 0,
+                                        None, "", None, "", "",
                                         str(r["citation"]), str(r["source"]))
                 continue
             if r.get("t") != "calendar_date":
                 raise ValueError(f"{r['id']}: T must be the calendar date of the payment (t: calendar_date)")
             rule = TatRule(str(r["id"]), Rail(r["rail"]), Scenario(r["scenario"]), int(r["tat_days"]),
-                           int(r["compensation_per_day"]), str(r["obligated_party"]), str(r["expected_action"]),
-                           str(r["citation"]), str(r["source"]))
+                           int(r["compensation_per_day"]), Party(r["obligated_party"]), str(r["obligated_party_basis"]),
+                           Payee(r["compensation_payee"]), str(r["compensation_payee_basis"]),
+                           str(r["expected_action"]), str(r["citation"]), str(r["source"]))
             key = (rule.rail, rule.scenario)
             if key in self.rules:
                 raise ValueError(f"duplicate turnaround rule for {key}")
             self.rules[key] = rule
+            if late := r.get("originator_delay"):  # same time and amount, other parties
+                self.rules.setdefault((rule.rail, Scenario.ORIGINATOR_DELAY), replace(
+                    rule, id=f"{rule.id}-ORIGINATOR", scenario=Scenario.ORIGINATOR_DELAY,
+                    citation=f"{rule.citation}; delay at the originator bank's end, para 4.4(b)",
+                    obligated_party=Party(late["obligated_party"]), obligated_party_basis=str(late["basis"]),
+                    compensation_payee=Payee(late["compensation_payee"]), compensation_payee_basis=str(late["basis"])))
 
     @classmethod
     def load(cls, path: str | Path) -> TatTable:
@@ -89,4 +100,7 @@ class TatTable:
                         t=txn_date, tat_days=rule.tat_days, due=due,
                         days_left=(due - self.today(now)).days, days_late=late,
                         compensation_per_day=rule.compensation_per_day,
-                        compensation_due=late * rule.compensation_per_day, obligated_party=rule.obligated_party)
+                        compensation_due=late * rule.compensation_per_day, obligated_party=rule.obligated_party or "",
+                        obligated_party_basis=rule.obligated_party_basis,
+                        compensation_payee=rule.compensation_payee or "",
+                        compensation_payee_basis=rule.compensation_payee_basis)

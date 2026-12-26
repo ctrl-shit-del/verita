@@ -88,6 +88,9 @@ def pack_pdf(pack: dict[str, Any]) -> bytes:
                                ("VALIGN", (0, 0), (-1, -1), "TOP")]))
         return t
 
+    def plain(name: str) -> str:
+        return escape(name.replace("_", " "))
+
     rec = pack["reconciliation"]
     if rec:
         story += [Paragraph(f"Reconciliation: {rec['outcome']} ({rec['rule']})", styles["Heading2"])]
@@ -105,7 +108,9 @@ def pack_pdf(pack: dict[str, Any]) -> bytes:
         story += [Spacer(1, 4 * mm), Paragraph("Turnaround time", styles["Heading2"]),
                   Paragraph(f"{dl['citation']} ({dl['reference']}). Due {dl['due']}; days late {dl['days_late']}; "
                             f"compensation Rs {dl['compensation_due']} at Rs {dl['compensation_per_day']}/day; "
-                            f"obligated party: {dl['obligated_party']}.", styles["BodyText"])]
+                            f"obligated party: {plain(dl['obligated_party'])} ({escape(dl['obligated_party_basis'])}); "
+                            f"compensation goes to the {plain(dl['compensation_payee']) or '-'} "
+                            f"({escape(dl['compensation_payee_basis'])}).", styles["BodyText"])]
     if pack["recommendation"]:
         r = pack["recommendation"]
         story += [Spacer(1, 4 * mm), Paragraph(f"Recommendation: {r['action']} ({r['rule']})", styles["Heading2"]),

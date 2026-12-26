@@ -122,6 +122,43 @@ def test_the_table_is_complete_and_checked_against_the_pdf_in_the_repository() -
         TatTable(doc)
 
 
+PARTIES = [  # who must act (True: Table 1 names them) and who is paid
+    ("1(a)", "atm", "cash_not_dispensed", "issuer", False, "account_holder", "Sl. no. 1(a), column IV"),
+    ("2(a)", "card_to_card", "beneficiary_not_credited", "beneficiary_bank", False, "beneficiary", "4.4(a)"),
+    ("2(b)", "card_pos", "merchant_not_confirmed", "acquirer", False, "account_holder", "4.8"),
+    ("2(c)", "card_not_present", "merchant_not_confirmed", "acquirer", False, "account_holder", "4.8"),
+    ("3(a)", "imps", "beneficiary_not_credited", "beneficiary_bank", True, "beneficiary", "4.4(a)"),
+    ("4(a)", "upi_p2p", "beneficiary_not_credited", "beneficiary_bank", True, "beneficiary", "4.4(a)"),
+    ("4(b)", "upi_p2m", "merchant_not_confirmed", "acquirer", False, "account_holder", "4.8"),
+    ("5(a)", "aeps", "merchant_not_confirmed", "acquirer", True, "account_holder", "4.8"),
+    ("5(b)", "aeps", "beneficiary_not_credited", "acquirer", True, "beneficiary", "4.4(a)"),
+    ("6(a)", "apbs", "beneficiary_not_credited", "beneficiary_bank", True, "beneficiary", "4.4(a)"),
+    ("7(a)", "nach", "beneficiary_not_credited", "beneficiary_bank", True, "beneficiary", "4.4(a)"),
+    ("7(b)", "nach", "debit_after_revocation", "customer_bank", True, "account_holder", "4.8"),
+    ("8(b)", "ppi_on_us", "beneficiary_not_credited", "issuer", False, "beneficiary", "4.4(a)"),
+    ("8(b)", "ppi_on_us", "merchant_not_confirmed", "issuer", False, "account_holder", "4.8"),
+]
+
+
+@pytest.mark.parametrize(("sl", "rail", "scenario", "party", "named", "payee", "paid_by"), PARTIES)
+def test_who_must_act_and_who_is_paid(sl: str, rail: str, scenario: str, party: str, named: bool, payee: str,
+                                      paid_by: str) -> None:
+    d = TatTable.load(DOC).deadline(Rail(rail), Scenario(scenario), date(2026, 12, 24))
+    assert d and (d.obligated_party, d.compensation_payee) == (party, payee)
+    assert d.obligated_party_basis.startswith(f"Table 1, Sl. no. {sl}, column III" if named else "our reading, ")
+    assert paid_by in d.compensation_payee_basis
+
+
+@pytest.mark.parametrize("rail", ["card_to_card", "imps", "upi_p2p", "aeps", "apbs", "nach", "ppi_on_us"])
+def test_a_delay_at_the_originators_end_is_paid_to_the_originator(rail: str) -> None:
+    tat, t = TatTable.load(DOC), date(2026, 12, 24)
+    usual = tat.deadline(Rail(rail), Scenario.BENEFICIARY_NOT_CREDITED, t)
+    d = tat.deadline(Rail(rail), Scenario.ORIGINATOR_DELAY, t)
+    assert usual and d and d.due == usual.due and "4.4(b)" in d.citation
+    assert (d.obligated_party, d.compensation_payee) == ("originator_bank", "originator")
+    assert "4.4(b)" in d.obligated_party_basis and "4.4(b)" in d.compensation_payee_basis
+
+
 def test_an_off_us_wallet_payment_has_the_clock_of_the_rail_it_rode_on() -> None:
     tat, t = TatTable.load(DOC), date(2026, 12, 24)
     upi = tat.deadline(Rail.PPI_OFF_US, Scenario.BENEFICIARY_NOT_CREDITED, t, rode_on=Rail.UPI_P2P)

@@ -36,6 +36,25 @@ class Scenario(StrEnum):
     MERCHANT_NOT_CONFIRMED = "merchant_not_confirmed"
     CASH_NOT_DISPENSED = "cash_not_dispensed"
     DEBIT_AFTER_REVOCATION = "debit_after_revocation"  # the customer had revoked the mandate
+    ORIGINATOR_DELAY = "originator_delay"  # the originator bank was late in starting it (para 4.4b)
+
+
+class Party(StrEnum):
+    """Who has to resolve a failed payment and pay for delay."""
+
+    BENEFICIARY_BANK = "beneficiary_bank"
+    ORIGINATOR_BANK = "originator_bank"
+    ACQUIRER = "acquirer"
+    ISSUER = "issuer"
+    CUSTOMER_BANK = "customer_bank"
+
+
+class Payee(StrEnum):
+    """Who gets the compensation."""
+
+    BENEFICIARY = "beneficiary"
+    ORIGINATOR = "originator"
+    ACCOUNT_HOLDER = "account_holder"  # the customer who was debited
 
 
 DEFAULT_SCENARIO = {
@@ -150,6 +169,9 @@ class Deadline(BaseModel):
     compensation_per_day: int
     compensation_due: int
     obligated_party: str
+    obligated_party_basis: str = ""  # the paragraph or cell it rests on
+    compensation_payee: str = ""
+    compensation_payee_basis: str = ""
     portal_due: date | None = None  # when a dispute portal wants an answer; never changes what is owed
 
     @property

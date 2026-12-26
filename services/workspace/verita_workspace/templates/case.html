@@ -87,7 +87,7 @@
       <p class="big">{% if d.days_late > 0 %}{{ d.days_late }} day{{ 's' if d.days_late != 1 }} late{% elif d.days_left == 0 %}Due today{% elif d.days_left < 0 %}Portal deadline passed{% else %}{{ d.days_left }} day{{ 's' if d.days_left != 1 }} left{% endif %}</p>
       {% if d.portal_due %}<p><strong>Portal wants an answer by {{ d.portal_due.strftime('%d %b %Y') }}</strong>{% if d.rule_id != 'PORTAL' %}. The {{ 'portal' if d.portal_due < d.due else 'regulation' }} comes first{% endif %}.</p>{% endif %}
       <p>Due {{ d.due.strftime('%d %b %Y') }} · ₹{{ d.compensation_per_day }}/day after · owed now ₹{{ d.compensation_due }}</p>
-      <p class="fine"><span class="clause">{{ d.rule_id }}</span> {{ d.citation }} ({{ d.reference }}). Obligated: {{ d.obligated_party }}.</p>
+      <p class="fine"><span class="clause">{{ d.rule_id }}</span> {{ d.citation }} ({{ d.reference }}). Obligated: {{ d.obligated_party | replace('_', ' ') }}{% if d.obligated_party_basis %} ({{ d.obligated_party_basis }}){% endif %}.{% if d.compensation_payee %} Compensation goes to the {{ d.compensation_payee | replace('_', ' ') }} ({{ d.compensation_payee_basis }}).{% endif %}</p>
     </div>
     {% endif %}
 
