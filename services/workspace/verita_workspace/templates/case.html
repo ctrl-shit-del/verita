@@ -7,7 +7,7 @@
   <h1>{{ c.utr }} <span class="amount">₹{{ ((c.amount_paise or 0) / 100) | fmt }}</span></h1>
   <span class="state s-{{ c.status.value }}">{{ c.status.value | replace('_', ' ') }}</span>
 </div>
-<p class="muted">{{ c.rail.value }} · {{ c.scenario.value | replace('_', ' ') }} · customer {{ c.customer_id or '—' }} · paid {{ c.txn_date or '—' }} ·{% if c.our_role %} we are the {{ c.our_role | replace('_', ' ') if c.our_role not in ['psp', 'tpap'] else c.our_role | upper }} ·{% endif %} {{ c.complaints | length }} complaint{{ 's' if c.complaints | length != 1 }}</p>
+<p class="muted">{{ c.rail.value }}{% if c.international %} · international{% endif %} · {{ c.scenario.value | replace('_', ' ') }} · customer {{ c.customer_id or '—' }} · paid {{ c.txn_date or '—' }} ·{% if c.our_role %} we are the {{ c.our_role | replace('_', ' ') if c.our_role not in ['psp', 'tpap'] else c.our_role | upper }} ·{% endif %} {{ c.complaints | length }} complaint{{ 's' if c.complaints | length != 1 }}</p>
 
 <div class="grid">
   <div>

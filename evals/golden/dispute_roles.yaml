@@ -103,3 +103,12 @@ dispute_cases:
     role: originator_bank
     payment: {rail: ppi_off_us, paid: 2026-12-22, settlement: N, settled: 2026-12-23}
     expect: {action: escalate_to_team, rule: RA-11, due: null}
+  # ---- one end outside India: out of scope (para 4.3), whatever our role
+  - name: International card payment at the acquirer that would owe compensation if it were domestic
+    role: acquirer
+    payment: {rail: card_not_present, international: true, paid: 2026-12-10, settlement: N, settled: 2026-12-11}
+    expect: {action: escalate_to_team, rule: RA-12, due: null}
+  - name: International ATM withdrawal at the issuer
+    role: originator_bank
+    payment: {rail: atm, international: true, paid: 2026-12-10, settlement: N, settled: 2026-12-11}
+    expect: {action: escalate_to_team, rule: RA-12, due: null}

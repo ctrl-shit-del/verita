@@ -120,7 +120,8 @@ class RazorpayApi(_Snapshot):
                     return None  # it never got as far as the bank, so no complaint can name it
                 return SourceRecord(**common, utr=utr, rrn=rrn, amount_paise=_paise(r), status=status,
                                     at=_time(r.get("created_at")),
-                                    raw={"payment_id": r["id"], "status": r["status"], "method": r.get("method")})
+                                    raw={"payment_id": r["id"], "status": r["status"], "method": r.get("method"),
+                                         "international": bool(r.get("international"))})
             if r.get("entity") == "refund":
                 status = REFUND_STATUS.get(str(r["status"]))
                 if status is None:

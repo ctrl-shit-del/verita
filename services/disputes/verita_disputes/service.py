@@ -56,6 +56,11 @@ def recommend(case: Case) -> Recommendation:
     assert rec is not None
     evidence = [e for f in rec.findings for e in f.evidence]
     reg = [dl.rule_id] if dl else []
+    if case.international:
+        return Recommendation(action=Action.ESCALATE, rule="RA-12", cites=["para 4.3", rec.rule, *evidence],
+                              because="International payment: the RBI Directions cover only payments with both ends in "
+                                      "India (para 4.3), so their deadlines and compensation don't apply. A person "
+                                      "must handle it under the card network's or partner's own rules.")
     against = dl.obligated_party if dl and dl.regulated and not dl.ours else ""
     if case.scenario is Scenario.DEBIT_AFTER_REVOCATION and rec.outcome in {
             Outcome.NOT_CREDITED, Outcome.CREDITED, Outcome.PENDING}:
@@ -146,9 +151,11 @@ class DisputeService:
 
     # ---- intake -----------------------------------------------------------------------
     def intake(self, complaint: Complaint, *, utr: str, rail: Rail, scenario: Scenario | None = None,
-               txn_date: date | None = None, rrn: str = "", rode_on: Rail | None = None) -> Case:
+               txn_date: date | None = None, rrn: str = "", rode_on: Rail | None = None,
+               international: bool = False) -> Case:
         """Open a case, or join the one there is for the same payment, whichever of its references that was opened
-        with. `rode_on` says which system carried an off-us wallet payment, unless the ledger does (column rode_on)."""
+        with. `rode_on` says which system carried an off-us wallet payment, unless the ledger does (column rode_on).
+        `international`: one end is outside India. A source file can say so too (column international)."""
         utr, rrn = utr.strip().upper(), rrn.strip().upper()
         utr = utr or rrn
         if not utr:
@@ -168,6 +175,7 @@ class DisputeService:
             case.complaints.append(complaint)
             case.customer_id = case.customer_id or complaint.customer_id
             case.rode_on = case.rode_on or rode_on
+            case.international = case.international or international
             self.store.save(case)
         return self.refresh(case.case_id)
 
@@ -222,6 +230,8 @@ class DisputeService:
     def _take(self, case: Case, recon: Reconciliation) -> None:
         """What the files say, and where that leaves us."""
         case.reconciliation, case.our_role = recon, self.role.value
+        case.international = case.international or any(
+            str(r.raw.get("international", "")).strip().lower() in {"true", "yes", "y", "1"} for r in recon.records)
         payer = self.role is TenantRole.ORIGINATOR_BANK
         back = return_lines(recon.records, payers_bank=payer) if recon.outcome is not Outcome.CREDITED else []
         case.funds = Funds.NOT_BACK if not back else Funds.WITH_US if payer else Funds.SENT_BACK
@@ -231,7 +241,7 @@ class DisputeService:
     def _pass_through(self, case: Case, credited_on: date | None) -> None:
         """Para 4.6: the day the money came back is also the day we have to credit the customer. The Directions set no
         amount for missing it, so a breach is flagged for a person and nothing is paid for it."""
-        if case.funds is not Funds.WITH_US or case.returned_on is None:
+        if case.funds is not Funds.WITH_US or case.returned_on is None or case.international:
             case.pass_through = None
             return
         today = self.tat.today(self.clock())
@@ -260,7 +270,7 @@ class DisputeService:
             resolved_on = case.returned_on  # their part ends when the money is back at the payer's bank (R, para 4.6)
         dl = self.tat.deadline(case.rail, case.scenario, case.txn_date, now=now, resolved_on=resolved_on,
                                rode_on=case.rode_on) \
-            if case.txn_date else None
+            if case.txn_date and not case.international else None
         if dl is not None:
             dl.ours = ours
         waiting = [(p.due, p) for p in case.portal_cases if p.is_open and p.due]
@@ -408,7 +418,7 @@ class DisputeService:
                          "payee": dl.compensation_payee if dl else ""},
             "funds": {"state": case.funds.value},
             "case": {"rail": case.rail.value, "scenario": case.scenario.value, "band": case.amount_band,
-                     "our_role": self.role.value,
+                     "our_role": self.role.value, "international": case.international,
                      "complaints": len(case.complaints)},
             "author": {"kind": "engine" if author == ENGINE else "human"},
         }

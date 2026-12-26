@@ -13,6 +13,10 @@ action:
   amount_unit: rupees
 default_tier: 3
 clauses:
+  - id: DC-5
+    when: "case.international == true"
+    tier: 3
+    reason: "International payment: outside the RBI Directions (para 4.3), so a person handles it."
   - id: DC-0
     when: "args.amount_rupees != deadline.compensation_due || args.days_late != deadline.days_late"
     tier: 3

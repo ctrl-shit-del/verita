@@ -14,6 +14,10 @@ action:
   amount_unit: paise
 default_tier: 3
 clauses:
+  - id: DR-7
+    when: "case.international == true"
+    tier: 3
+    reason: "International payment: outside the RBI Directions (para 4.3), so a person handles it."
   - id: DR-0
     when: "recon.outcome != 'not_credited'"
     tier: 3

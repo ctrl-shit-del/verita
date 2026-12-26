@@ -42,6 +42,7 @@ def test_every_page_is_read_and_personal_fields_are_dropped() -> None:
     assert [x["entity"] for x in rows[1:]].count("payment") == len(replay.data["payments"])
     assert [x["entity"] for x in rows[1:]].count("refund") == len(replay.data["refunds"])
     assert sum(p.startswith("/v1/payments?") for p in replay.paths) == 4  # 6 payments, 2 at a time, and an empty page
+    assert all(x["international"] is False for x in rows[1:] if x["entity"] == "payment")  # para 4.3 needs it
     for private in (b"void@razorpay.com", b"9000090000", b"success@razorpay", b"Test Transaction"):
         assert private not in snap.data
 

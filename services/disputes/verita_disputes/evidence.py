@@ -33,6 +33,7 @@ def build_pack(case: Case, gateway: Gateway, evidence: EvidenceStore) -> dict[st
     rec, dl = case.reconciliation, case.deadline
     pack: dict[str, Any] = {
         "case": {"case_id": case.case_id, "utr": case.utr, "rail": case.rail.value, "scenario": case.scenario.value,
+                 "international": case.international,
                  "amount": (case.amount_paise or 0) / 100, "customer_id": case.customer_id,
                  "transaction_date": str(case.txn_date) if case.txn_date else None, "status": case.status.value,
                  "resolution": case.resolution, "our_role": case.our_role, "funds": case.funds.value,

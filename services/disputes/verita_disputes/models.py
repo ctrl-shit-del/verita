@@ -254,6 +254,7 @@ class Case(BaseModel):
     rail: Rail
     rode_on: Rail | None = None  # for an off-us wallet payment: the system that carried it
     scenario: Scenario
+    international: bool = False  # one end is outside India, so the Directions don't cover it (para 4.3)
     amount_paise: int | None = None
     customer_id: str | None = None
     txn_date: date | None = None

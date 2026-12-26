@@ -449,3 +449,41 @@ def test_a_return_without_a_usable_date_is_credited_but_not_timed(world: Any) ->
         settle(world, utr, "R", day)
         case = open_case(world, utr)
         assert case.recommendation.rule == "RA-7" and case.pass_through is None
+
+
+# ---- para 4.3: only payments inside India ------------------------------------------------------------
+@pytest.mark.parametrize("told_by", ["complaint", "ledger", "gateway"])
+def test_an_international_payment_goes_to_a_person_without_a_clock(world: Any, told_by: str) -> None:
+    from verita_gateway import DecisionRequest
+
+    svc, ledger = world.disputes, told_by == "ledger"
+    svc.sources.load("l.csv", (
+        f"txn_id,utr,customer_id,amount,status,posted_at,rail{',international' if ledger else ''}\n"
+        f"I1,635900000009,cust_asha,650.00,DEBIT,2026-12-10T10:00:00+05:30,atm{',Y' if ledger else ''}").encode())
+    if told_by == "gateway":
+        svc.sources.load("rz.jsonl", b'{"entity": "verita.razorpay.payments", "version": "1"}\n'
+                         b'{"entity": "payment", "id": "pay_1", "amount": 65000, "currency": "INR", "status": "failed", '
+                         b'"method": "card", "international": true, "acquirer_data": {"rrn": "635900000009"}}')
+    case = svc.intake(Complaint(channel="app", reference="i", customer_id="cust_asha"), utr="635900000009",
+                      rail=Rail.ATM, international=told_by == "complaint")
+    settle(world, "635900000009", "N", "2026-12-11")
+    case = svc.submit(case.case_id)
+    assert case.international and case.deadline is None and case.pass_through is None
+    assert case.status is CaseStatus.ESCALATED and "para 4.3" in case.recommendation.because
+    assert case.recommendation.cites[0] == "para 4.3"
+    for action, args, clause in (
+            ("reverse_payment", {"rail": "atm", "amount_paise": 65000}, "DR-7"),
+            ("pay_compensation", {"amount_rupees": 1000, "days_late": 10, "payee": "account_holder"}, "DC-5")):
+        out = world.gateway.decide(DecisionRequest(
+            tenant_id=TENANT, action=action, requested_by="maya@acme", context={"case": {"international": False}},
+            args={"case_id": case.case_id, "utr": case.utr, **args}))
+        assert out.token is None and out.decision.matched_clause == clause
+
+
+def test_learning_that_a_payment_was_international_stops_an_approved_reversal(world: Any) -> None:
+    case = world.disputes.submit(open_case(world, "UTR1001").case_id)
+    world.disputes.intake(Complaint(channel="branch", reference="b"), utr="UTR1001", rail=Rail.UPI_P2P,
+                          international=True)
+    world.disputes.decide(case.case_id, by="maya@acme", accept=True, reason="settlement R")
+    assert world.gateway.get(TENANT, case.request_id).state is RequestState.BLOCKED
+    assert world.dispute_ops.reversals == {}

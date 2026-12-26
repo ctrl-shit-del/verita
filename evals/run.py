@@ -60,6 +60,7 @@ def dispute_roles(cases: list[dict[str, Any]]) -> list[tuple[str, str]]:
                                    f"G1,,500.00,{pay['settlement']},{pay['settled']}").encode())
         case = svc.intake(Complaint(channel="app", reference="g", customer_id="cust_asha"), utr="G1",
                           rail=Rail(pay["rail"]), scenario=Scenario(pay["scenario"]) if "scenario" in pay else None,
+                          international=pay.get("international", False),
                           rode_on=Rail(pay["rode_on"]) if "rode_on" in pay else None)
         rec, dl = case.recommendation, case.deadline
         got: dict[str, Any] = {"action": rec.action.value, "rule": rec.rule, "against": rec.against or None,
