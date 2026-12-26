@@ -146,7 +146,6 @@ def test_amount_is_normalised_to_rupees() -> None:
     action = load_policy_text(money_policy("amount_arg: total, amount_unit: paise")).action
     assert action.moves_money and action.rupees({"total": 4_000_050}) == 40000.5
     assert load_policy_text(money_policy("amount_arg: total")).action.rupees({"total": 400}) == 400
-    assert load_policy_text(money_policy("")).action.rupees({"amount": 7, "total": 9}) == 7
 
 
 @pytest.mark.parametrize("value", [None, "400", True, float("nan"), float("inf"), -5, [400]])
@@ -158,3 +157,28 @@ def test_an_amount_that_cannot_be_read_is_none_not_zero(value: object) -> None:
 def test_a_wrong_amount_declaration_is_rejected(extra: str) -> None:
     with pytest.raises(PolicyError):
         load_policy_text(money_policy(extra))
+
+
+@pytest.mark.parametrize("action", [
+    "risk_class: money_movement, required_args: [x]", "risk_class: irreversible, required_args: [x]",
+    "risk_class: reversible, required_args: [amount]", "risk_class: reversible, required_args: [amount_due]",
+    "risk_class: reversible, required_args: [fee_paise]", "risk_class: reversible, required_args: [fee_rupees]",
+    "risk_class: credit_decision, required_args: [limit]", "risk_class: credit_decision, required_args: [new_limit]"])
+def test_an_action_with_money_in_it_must_say_which_argument(action: str) -> None:
+    text = f"id: x\nversion: '1'\naction: {{name: a, {action}}}\nclauses: []\n"
+    with pytest.raises(PolicyError, match="must declare amount_arg"):
+        load_policy_text(text)
+    old = load_policy_text(text, published=True)  # already in force: keep running, but nobody can read its amount
+    assert old.needs_amount and old.action.rupees({"amount": 1, "limit": 1}) is None
+
+
+@pytest.mark.parametrize("when", ["args.amount > 5", "args['cost_paise'] > 5"])
+def test_an_amount_used_only_in_a_clause_counts_too(when: str) -> None:
+    clause = {"id": "A", "when": when, "tier": 0, "reason": "r"}
+    with pytest.raises(PolicyError, match="must declare amount_arg"):
+        compile_policy(policy_from_dict(_doc([clause])))
+
+
+def test_actions_without_money_need_no_amount() -> None:
+    p = compile_policy(policy_from_dict(_doc([{"id": "A", "when": "args.body != ''", "tier": 0, "reason": "r"}])))
+    assert not p.needs_amount

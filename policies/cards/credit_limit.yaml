@@ -6,6 +6,7 @@ action:
   risk_class: credit_decision
   description: Change the account's credit limit.
   required_args: [requested_limit]
+  amount_arg: requested_limit
 default_tier: 3
 clauses:
   - id: CLI-5.2

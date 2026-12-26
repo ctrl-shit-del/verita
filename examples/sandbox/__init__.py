@@ -38,6 +38,7 @@ from .disputes_data import _post_reversal, dispute_sources
 
 ROOT = Path(__file__).resolve().parents[2]
 TENANT = "acme-lending"
+APPROVAL_LIMITS = {"maya@acme": 15000, "maya@acme.example": 15000}  # rupees, by key principal and SSO address
 # Real reference formats, plus the sandbox's own made-up ones (UTR1001...).
 SANDBOX_REFERENCES = {rail: re.compile(rf"{p.pattern}|UTR\d{{4,5}}") for rail, p in REFERENCE_FORMATS.items()}
 
@@ -251,7 +252,7 @@ def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None
         context_provider=ChainedContextProvider(
             DisputeContextProvider(lambda t: holder.get(t)),
             DirectoryContextProvider(directory, skip_actions=set(HelpdeskConnector.ACTIONS))),
-        governance=governance,
+        governance=governance, approval_limits=APPROVAL_LIMITS,
     )
     case_store: Any = None
     if pg_dsn:

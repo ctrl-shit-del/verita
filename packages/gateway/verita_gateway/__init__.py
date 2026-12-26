@@ -9,6 +9,7 @@ from .evidence import (
     verify_checkpoint,
 )
 from .execution import (
+    ApprovalRefused,
     ChainedContextProvider,
     Connector,
     ContextProvider,
@@ -41,6 +42,7 @@ from .tokens import InMemoryNonceStore, TokenError, TokenSigner, TokenVerifier
 
 __all__ = [
     "ActionSpec",
+    "ApprovalRefused",
     "ChainedContextProvider",
     "Checkpoint",
     "Clause",

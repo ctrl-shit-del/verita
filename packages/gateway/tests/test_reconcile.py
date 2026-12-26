@@ -11,6 +11,7 @@ import pytest
 from gw_helpers import GOOD, FakeConnector, make_gateway
 
 from verita_gateway import (
+    ApprovalRefused,
     DecisionOutcome,
     DecisionRequest,
     ExecutionResult,
@@ -43,10 +44,10 @@ def ask(g: Gateway, **kw: Any) -> DecisionOutcome:
                                     args={"payment_id": "pay_1", "amount": 100}, **kw))
 
 
-def unclear(answer: ProviderCheck | Exception | None = None,
+def unclear(answer: ProviderCheck | Exception | None = None, limits: dict[str, float] | None = None,
             **kw: Any) -> tuple[Gateway, InMemoryEvidenceStore, str, Lost]:
     conn = Lost(answer)
-    g, ev, _ = make_gateway(connector=conn)
+    g, ev, _ = make_gateway(connector=conn, limits=limits)
     out = ask(g, **kw)
     rid = out.decision.request_id
     g.execute("t1", rid, token=out.token or "", idempotency_key="k")
@@ -110,14 +111,17 @@ def test_the_provider_overrules_the_reviewer(answer: ProviderCheck, happened: bo
 
 
 def test_above_the_limit_two_different_people_say_it_did_not_happen() -> None:
-    g, ev, rid, _ = unclear(requested_by="ravi")
-    assert close(g, rid, False, second_reviewer=True) is RequestState.NEEDS_RECONCILIATION
+    g, ev, rid, _ = unclear(limits={"junior": 50}, requested_by="ravi")
+    with pytest.raises(ApprovalRefused, match="Above your approval limit of 50"):
+        close(g, rid, False, reviewer="Junior")
+    assert kinds(ev)[-1] == "reconcile_refused"
+    assert close(g, rid, False) is RequestState.NEEDS_RECONCILIATION
     assert kinds(ev)[-1] == "reconcile_proposed" and ask(g).repeat
     with pytest.raises(GatewayError, match="second person"):
-        close(g, rid, False, second_reviewer=True)
+        close(g, rid, False)
     with pytest.raises(GatewayError, match="someone else"):
-        close(g, rid, False, reviewer="ravi", second_reviewer=True)
-    assert close(g, rid, False, reviewer="neha", second_reviewer=True) is RequestState.FAILED
+        close(g, rid, False, reviewer="ravi")
+    assert close(g, rid, False, reviewer="neha") is RequestState.FAILED
     assert ev.payloads("t1")[ev.records("t1")[-1].seq]["first_reviewer"] == "maya"
 
 

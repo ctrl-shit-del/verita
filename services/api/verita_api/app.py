@@ -26,6 +26,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from verita_gateway import (
+    ApprovalRefused,
     Connector,
     DecisionRequest,
     ExecutionResult,
@@ -140,7 +141,8 @@ def create_app(settings: Settings) -> FastAPI:
 
     @app.exception_handler(GatewayError)
     async def gateway_error(_: Request, exc: GatewayError) -> JSONResponse:
-        code = 404 if isinstance(exc, NotFound) else 409 if isinstance(exc, InvalidTransition) else 400
+        code = (404 if isinstance(exc, NotFound) else 409 if isinstance(exc, InvalidTransition)
+                else 403 if isinstance(exc, ApprovalRefused) else 400)
         return JSONResponse({"error": type(exc).__name__, "detail": str(exc)}, status_code=code)
 
     @app.exception_handler(TokenError)

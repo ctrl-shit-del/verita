@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from datetime import date, datetime
+from types import SimpleNamespace
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -11,8 +14,10 @@ from fastapi.testclient import TestClient
 
 from sandbox import TENANT
 from sandbox.disputes_data import synthetic_cases
-from sandbox.stack import Stack, build_stack
+from sandbox.stack import WORKSPACE_KEYS, Stack, build_stack
+from verita_api import ApiKey, Settings, create_app, hash_key
 from verita_disputes import AuditConfig, CaseStatus, Complaint, Rail
+from verita_gateway.mcp_proxy import GovernedToolProxy
 
 WS = "/workspace"
 NOW = datetime(2026, 12, 25, 12, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
@@ -225,7 +230,7 @@ def test_limit_lets_a_small_reversal_through_on_both_pages(st: Stack, page: str)
 def test_unreadable_amount_needs_someone_without_a_limit(st: Stack, page: str) -> None:
     cid, rid = reversal(st, "400.00")
     action = st.world.gateway.policy(TENANT, "reverse_payment").policy.action
-    object.__setattr__(action, "amount_arg", "amount")  # a policy published before amounts were declared
+    object.__setattr__(action, "amount_arg", None)  # a policy published before amounts were declared
     before, status, _ = agree(login(st, "rev-maya-dev"), page, cid, rid)
     assert "amount can&#39;t be read" in before and status == 400 and st.world.dispute_ops.reversals == {}
     assert agree(login(st, "adm-neha-dev"), page, cid, rid)[1] == 200
@@ -259,3 +264,55 @@ def test_second_reviewer_rule_uses_the_reversal_amount(st: Stack, rupees: str, c
                                                       "code": "statement"})
     state = st.world.gateway.get(TENANT, rid).state
     assert state is (RequestState.FAILED if closed_by_one else RequestState.NEEDS_RECONCILIATION)
+
+
+class Downstream:
+    def __init__(self, st: Stack) -> None:
+        self.ops = st.world.dispute_ops
+
+    async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
+        args = arguments or {}
+        ref = self.ops.reverse(utr=args["utr"], amount_paise=args["amount_paise"], idempotency_key=args["utr"])
+        return SimpleNamespace(content=[SimpleNamespace(type="text", text=ref)], is_error=False)
+
+
+def approve_by(st: Stack, route: str, key: str, case_id: str, rid: str) -> bool:
+    """Approve and run a reversal as the holder of `key`. False when the approval is refused."""
+    if route == "workspace":
+        return agree(login(st, key), "case", case_id, rid)[1] == 200
+    keys = {hash_key(k): ApiKey(TENANT, who, frozenset(scopes)) for k, (who, scopes) in WORKSPACE_KEYS.items()}
+    api = TestClient(create_app(Settings(gateway=st.world.gateway, evidence=st.world.evidence, api_keys=keys)))
+    r = api.post(f"/v1/requests/{rid}/approve", headers={"Authorization": f"Bearer {key}"}, json={"reason": "R seen"})
+    if r.status_code != 200:
+        assert r.status_code == 403 and r.json()["error"] == "ApprovalRefused"
+        assert "Above your approval limit" in r.json()["detail"] and "token" not in r.json()
+        return False
+    if route == "api":
+        done = api.post("/v1/executions", headers={"Authorization": "Bearer agent-dev", "Idempotency-Key": rid},
+                        json={"request_id": rid, "token": r.json()["token"]})
+        return bool(done.json()["state"] == "executed")
+    proxy = GovernedToolProxy(st.world.gateway, TENANT, Downstream(st))
+    return asyncio.run(proxy.resume(rid, r.json()["token"])).status == "executed"
+
+
+def waiting_reversal(st: Stack, route: str, rupees: str) -> tuple[str, str]:
+    if route != "mcp":
+        return reversal(st, rupees)
+    utr = synthetic_cases(st.world.disputes.sources, 1, base=date(2026, 12, 24), start=8000, amount=rupees)[0]
+    cid = open_case(st, utr)
+    res = asyncio.run(GovernedToolProxy(st.world.gateway, TENANT, Downstream(st)).call(
+        "reverse_payment", {"case_id": cid, "utr": utr, "rail": "upi_p2p", "amount_paise": int(float(rupees) * 100)}))
+    assert res.status == "awaiting_approval" and res.request_id
+    return cid, res.request_id
+
+
+@pytest.mark.parametrize("route", ["api", "mcp", "workspace"])
+@pytest.mark.parametrize(("key", "rupees", "allowed"), [
+    ("rev-maya-dev", "40000.00", False), ("rev-maya-dev", "400.00", True),
+    ("adm-neha-dev", "40000.00", True), ("adm-neha-dev", "400.00", True)])
+def test_limits_hold_on_every_route(st: Stack, route: str, key: str, rupees: str, allowed: bool) -> None:
+    cid, rid = waiting_reversal(st, route, rupees)
+    assert approve_by(st, route, key, cid, rid) is allowed
+    assert len(st.world.dispute_ops.reversals) == int(allowed)
+    refusals = [r for r in st.world.evidence.records(TENANT) if r.kind == "approval_refused"]
+    assert len(refusals) == int(not allowed)

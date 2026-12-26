@@ -96,6 +96,9 @@ It opens or joins a case for a payment in their own ledger and replies from a te
 - An unclear outcome (timeout, reset, 5xx) is never retried or called a failure. It waits for a person, whose
   answer is refused if the provider's own record contradicts it. "It didn't happen" above the approval limit
   takes two people, and nobody closes a request they made.
+- Approval limits belong to the person and are checked in the gateway, so they hold in the workspace, the API and the
+  MCP proxy alike. Refusals are in evidence. An amount that can't be read needs an approver without a limit, and a
+  policy that handles money won't load unless it says which argument is the amount.
 - The person who requests an action can never approve it; policy changes need two people.
 - Compensation is computed from the regulation table; any other amount escalates.
 - Tenants are isolated with Postgres row-level security.

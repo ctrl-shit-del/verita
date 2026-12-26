@@ -130,6 +130,7 @@ def test_an_expired_authorization_holds_until_a_person_looks() -> None:
 def test_exclusive_args_must_be_required() -> None:
     with pytest.raises((PolicyError, ValueError), match="exclusive_on"):
         load_policy_text("id: x\nversion: '1'\naction: {name: a, risk_class: money_movement, required_args: [b], "
+                         "amount_arg: b, "
                          "exclusive_on: [c]}\ndefault_tier: 3\nclauses: []\n")
 
 

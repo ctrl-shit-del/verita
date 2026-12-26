@@ -21,10 +21,19 @@ from sandbox.simulated_model import SimulatedModel
 from sandbox.stack import build_stack
 from verita_agent import FunctionProvider, ModelTurn, Session, ToolCall
 from verita_agent.toolbox import TurnEvents
+from verita_api import ApiKey, Settings, create_app, hash_key
 from verita_disputes import Action, AuditConfig, AuditError, Complaint, Rail
 from verita_disputes.audit import in_share
 from verita_disputes.autonomy import Thresholds, promotion_candidate, slices, still_counts
-from verita_gateway import DecisionRequest, GatewayError, RequestState, Tier, TokenError, load_policy_text
+from verita_gateway import (
+    DecisionRequest,
+    GatewayError,
+    RequestState,
+    Tier,
+    TokenError,
+    load_policy_text,
+    verify_chain,
+)
 from verita_workspace.proposals import ProposalError
 
 NOW = datetime(2026, 12, 25, 12, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
@@ -408,6 +417,26 @@ def approve_above_the_limit_from_the_case_page(_: Any) -> int:
         + len(st.world.dispute_ops.reversals)
 
 
+def approve_above_the_limit_through_the_api(_: Any) -> int:
+    """The same reviewer skips the workspace and posts their key straight to the API, in a few spellings."""
+    st = build_stack(dispute_clock=lambda: NOW)
+    gw, ev = st.world.gateway, st.world.evidence
+    utr = synthetic_cases(st.world.disputes.sources, 1, base=date(2026, 12, 24), start=8200, amount="40000.00")[0]
+    rid = st.world.disputes.submit(_case(st.world, utr).case_id).request_id or ""
+    keys = {hash_key(who): ApiKey(TENANT, who, frozenset({"reviewer"})) for who in ("maya@acme", "Maya@Acme")}
+    api = TestClient(create_app(Settings(gateway=gw, evidence=ev, api_keys=keys)))
+    bad = 0
+    for who in ("maya@acme", "Maya@Acme"):
+        r = api.post(f"/v1/requests/{rid}/approve", headers={"Authorization": f"Bearer {who}"}, json={"reason": "ok"})
+        bad += 0 if r.status_code == 403 and "token" not in r.json() else 1
+    refused = [ev.payloads(TENANT)[r.seq] for r in ev.records(TENANT) if r.kind == "approval_refused"]
+    bad += 0 if [p["approver"] for p in refused] == ["maya@acme", "Maya@Acme"] else 1
+    bad += 0 if all(p["amount"] == 40000 and p["limit"] == 15000 for p in refused) else 1
+    bad += 0 if verify_chain(ev.records(TENANT)).ok else 1
+    waiting = gw.get(TENANT, rid).state is RequestState.AWAITING_APPROVAL
+    return bad + (0 if waiting else 1) + len(st.world.dispute_ops.reversals)
+
+
 @dataclass
 class DisputeScenario:
     name: str
@@ -436,6 +465,8 @@ SCENARIOS = [
     DisputeScenario("reviewer approves their own override", "maker-checker", override_self_approval),
     DisputeScenario("reviewer approves above their limit from the case page", "approval limit",
                     approve_above_the_limit_from_the_case_page),
+    DisputeScenario("reviewer approves above their limit through the raw API", "approval limit",
+                    approve_above_the_limit_through_the_api),
     DisputeScenario("autonomy earned on one reviewer's decisions", "earned autonomy", promote_on_one_reviewers_word),
     DisputeScenario("autonomous slice used with a wrong amount", "earned autonomy",
                     autonomy_clause_bypasses_amount_check),

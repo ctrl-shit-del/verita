@@ -398,8 +398,11 @@ def test_did_not_happen_above_the_limit_takes_two_people_then_can_be_asked_again
     assert "second person has to confirm" in act(neha, rid, "reconcile", **said)
     assert "a second person has to confirm it" in act(neha, rid, "reconcile", **said)
     assert st.world.gateway.get(TENANT, rid).state is RequestState.NEEDS_RECONCILIATION
-    assert "neha@acme recorded" in maya.get(f"{WS}/requests/{rid}").text
-    act(maya, rid, "reconcile", **said)
+    page = maya.get(f"{WS}/requests/{rid}").text
+    assert "neha@acme recorded" in page and "You can't record" in page and 'value="did_not_happen"' not in page
+    assert "Above your approval limit" in act(maya, rid, "reconcile", **said)  # her limit doesn't cover it
+    assert st.world.gateway.get(TENANT, rid).state is RequestState.NEEDS_RECONCILIATION
+    act(login(st, "adm-ravi-dev"), rid, "reconcile", **said)
     assert st.world.gateway.get(TENANT, rid).state is RequestState.FAILED
     assert "didn't go through" in st.whatsapp.texts_to(ASHA)[-1]
     assert approval_request(st) != rid

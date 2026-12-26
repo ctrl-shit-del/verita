@@ -77,14 +77,14 @@ class ActionSpec(BaseModel):
     description: str = ""
     required_args: tuple[str, ...] = ()
     exclusive_on: tuple[str, ...] = ()  # args naming the target; only one open request per target at a time
-    amount_arg: str = "amount"  # the argument that holds the money this action moves
+    amount_arg: str | None = None  # the argument that holds the money at stake; policy loading says who needs one
     amount_unit: Literal["rupees", "paise"] = "rupees"
 
     @model_validator(mode="after")
     def _named_args_are_required(self) -> ActionSpec:
         if extra := set(self.exclusive_on) - set(self.required_args):
             raise ValueError(f"exclusive_on must also be in required_args: {', '.join(sorted(extra))}")
-        if self.amount_arg != "amount" and self.amount_arg not in self.required_args:
+        if self.amount_arg is not None and self.amount_arg not in self.required_args:
             raise ValueError(f"amount_arg must also be in required_args: {self.amount_arg}")
         return self
 
@@ -94,7 +94,7 @@ class ActionSpec(BaseModel):
 
     def rupees(self, args: dict[str, Any]) -> float | None:
         """The amount in rupees, or None when it can't be read. None never means "small"."""
-        value = args.get(self.amount_arg)
+        value = args.get(self.amount_arg) if self.amount_arg else None
         if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) or value < 0:
             return None
         return value / 100 if self.amount_unit == "paise" else float(value)

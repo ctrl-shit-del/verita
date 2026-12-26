@@ -7,7 +7,7 @@ API keys as the API (SSO comes later): `reviewer` keys see the queue and decide 
 Security properties:
 - Sessions are signed, HttpOnly, SameSite=Strict cookies that expire; every form carries a CSRF token.
 - Every approval or rejection needs a reason code; "other" also needs a note.
-- Optional per-person approval limits: a reviewer cannot approve above their limit.
+- Approval limits are checked by the gateway; pages only explain why a button is missing.
 - Policy changes are replayed against real past decisions before anyone can publish them, and
   the person who proposed a change cannot publish it. The gateway enforces that rule again.
 """
@@ -36,7 +36,6 @@ from verita_gateway import (
     NotFound,
     PolicyError,
     RequestState,
-    RiskClass,
     verify_chain,
 )
 from verita_gateway.evidence import EvidenceStore
@@ -107,8 +106,6 @@ class WorkspaceSettings:
     secret_key: str
     on_review: ReviewHook | None = None
     on_reconciled: ReconcileHook | None = None  # a person recorded what happened to an unclear request
-    reconcile_limit: float | None = None  # above this, "it did not happen" takes two people; default: lowest limit
-    approval_limits: dict[str, float] = field(default_factory=dict)  # principal -> max amount they may approve
     segment_by: dict[str, list[str]] = field(default_factory=dict)  # action -> context paths for replay segments
     proposal_store: Any = None  # DocStore; in-memory when None, PostgresDocStore in production
     copilot: Any = None  # verita_agent.Copilot; the copilot pages are hidden when None
@@ -293,45 +290,26 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
                                 settings.evidence.records(user.tenant_id), settings.evidence.payloads(user.tenant_id),
                                 related)
 
-    def limit_note(user: User, rec: Any) -> str | None:
-        """Why this person may not approve this request, or None."""
-        cap = settings.approval_limits.get(user.principal)
-        if cap is None:
-            return None
-        compiled = gw.policy(rec.request.tenant_id, rec.request.action)
-        amount = compiled.action.rupees(rec.request.args) if compiled is not None else None
-        if amount is None and (compiled is None or compiled.action.moves_money):
-            return "The amount can't be read, so someone without an approval limit must decide this."
-        if amount is not None and amount > cap:
-            return f"Above your approval limit of {fmt(cap)}. A senior approver must decide this."
-        return None
+    def over_limit(user: User, request_id: str) -> str | None:
+        """What the page says instead of offering the button. The gateway refuses the approval either way."""
+        return gw.approval_problem(user.tenant_id, request_id, user.principal)
 
     @app.get("/requests/{request_id}", response_class=HTMLResponse)
     def request_detail(request: Request, request_id: str, session: Session = None) -> HTMLResponse:
         user = current(session)
-        rec, brief = brief_for(user, request_id)
+        _, brief = brief_for(user, request_id)
         if brief.can_reconcile:
             return reconcile_page(request, user, request_id)
         return render(request, "request.html", user, b=brief, approve_codes=APPROVE_CODES, reject_codes=REJECT_CODES,
-                      over_limit=limit_note(user, rec))
-
-    def needs_second(rec: Any) -> bool:
-        """"It did not happen" allows a second payment, so above the limit two people have to say it."""
-        compiled = gw.policy(rec.request.tenant_id, rec.request.action)
-        if compiled is not None and compiled.action.risk_class in {RiskClass.READ, RiskClass.REVERSIBLE}:
-            return False
-        limit = settings.reconcile_limit
-        if limit is None:
-            limit = min(settings.approval_limits.values(), default=None)
-        amount = compiled.action.rupees(rec.request.args) if compiled is not None else None
-        return limit is not None and (amount is None or amount > limit)
+                      over_limit=over_limit(user, request_id))
 
     def reconcile_page(request: Request, user: User, request_id: str, status: int = 200, **ctx: Any) -> HTMLResponse:
         rec, brief = brief_for(user, request_id)
         return render(request, "request.html", user, status, b=brief, approve_codes=APPROVE_CODES,
-                      reject_codes=REJECT_CODES, reconcile_codes=RECONCILE_CODES, second=needs_second(rec),
+                      reject_codes=REJECT_CODES, reconcile_codes=RECONCILE_CODES,
+                      second=gw.needs_second_reviewer(user.tenant_id, request_id),
                       first_by=rec.reconcile_first_by,
-                      over_limit=limit_note(user, rec), **ctx)
+                      over_limit=over_limit(user, request_id), **ctx)
 
     @app.post("/requests/{request_id}/check", response_class=HTMLResponse)
     def check(request: Request, request_id: str, session: Session = None,
@@ -354,8 +332,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
                 raise ValueError("Say whether it happened.")
             happened = outcome == "happened"
             closed = gw.reconcile(user.tenant_id, request_id, happened=happened, reviewer=user.principal,
-                                  reason=reason_from(RECONCILE_CODES, code, note), reference=reference,
-                                  second_reviewer=needs_second(rec))
+                                  reason=reason_from(RECONCILE_CODES, code, note), reference=reference)
         except (ValueError, GatewayError) as exc:
             return reconcile_page(request, user, request_id, 400, error=str(exc))
         if closed.state is RequestState.NEEDS_RECONCILIATION:
@@ -383,16 +360,15 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
         user = current(session)
         check_csrf(user, csrf)
         rec, brief = brief_for(user, request_id)
-        error = limit_note(user, rec)
-        if error is None:
-            try:
-                reason = reason_from(APPROVE_CODES, code, note)
-                token = gw.approve(user.tenant_id, request_id, approver=user.principal, reason=reason)
-            except (ValueError, GatewayError) as exc:
-                error = str(exc)
+        error = None
+        try:
+            reason = reason_from(APPROVE_CODES, code, note)
+            token = gw.approve(user.tenant_id, request_id, approver=user.principal, reason=reason)
+        except (ValueError, GatewayError) as exc:
+            error = str(exc)
         if error:
             return render(request, "request.html", user, 400, b=brief, approve_codes=APPROVE_CODES,
-                          reject_codes=REJECT_CODES, over_limit=limit_note(user, rec),
+                          reject_codes=REJECT_CODES, over_limit=over_limit(user, request_id),
                           error=error)
         if settings.disputes is not None and rec.request.channel == "disputes":
             handled = settings.disputes.after_review(request_id, approved=True, token=token, by=user.principal,
@@ -414,7 +390,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
             gw.reject(user.tenant_id, request_id, approver=user.principal, reason=reason_from(REJECT_CODES, code, note))
         except (ValueError, GatewayError) as exc:
             return render(request, "request.html", user, 400, b=brief, approve_codes=APPROVE_CODES,
-                          reject_codes=REJECT_CODES, over_limit=limit_note(user, rec),
+                          reject_codes=REJECT_CODES, over_limit=over_limit(user, request_id),
                           error=str(exc))
         if settings.disputes is not None and rec.request.channel == "disputes":
             settings.disputes.after_review(request_id, approved=False, token=None, by=user.principal, reason=code)
@@ -594,7 +570,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
         alternatives = [a for a in Action if case.recommendation and a is not case.recommendation.action
                         and a.value != "wait_for_data"]
         return render(request, "case.html", user, status, c=case, req=req, alternatives=alternatives,
-                      over_limit=limit_note(user, req) if req else None, **ctx)
+                      over_limit=over_limit(user, case.request_id) if case.request_id else None, **ctx)
 
     @app.get("/cases/{case_id}", response_class=HTMLResponse)
     def case(request: Request, case_id: str, session: Session = None) -> HTMLResponse:
@@ -618,9 +594,6 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
         check_csrf(user, csrf)
         try:
             alt = Action(alternative) if alternative else None
-            waiting = disputes(user).get(case_id).request_id
-            if verdict == "accept" and waiting and (note := limit_note(user, gw.get(user.tenant_id, waiting))):
-                raise ValueError(note)
             disputes(user).decide(case_id, by=user.principal, accept=verdict == "accept", alternative=alt,
                                   reason=reason)
         except (DisputeError, GatewayError, ValueError) as exc:

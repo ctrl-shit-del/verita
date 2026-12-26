@@ -36,6 +36,7 @@ EVENT_LABEL = {
     "decision": "Gateway decided",
     "step_up_verified": "Customer verified",
     "approved": "Approved",
+    "approval_refused": "Approval refused",
     "rejected": "Rejected",
     "execution": "Execution",
     "blocked": "Blocked before running",
@@ -154,6 +155,8 @@ def _event_detail(kind: str, payload: dict[str, Any] | None) -> str:
                f"{d.get('policy_version')})"
     if kind in {"approved", "rejected"}:
         return f"{payload.get('approver')}: {payload.get('reason')}"
+    if kind == "approval_refused":
+        return f"{payload.get('approver')}: {payload.get('why')}"
     if kind == "step_up_verified":
         return str(payload.get("method", ""))
     if kind in {"execution", "blocked"}:

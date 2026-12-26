@@ -20,7 +20,9 @@ can never execute twice. Every step appends an evidence record.
 from __future__ import annotations
 
 import contextlib
+import math
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Protocol
@@ -62,6 +64,10 @@ class NotSent(Exception):
     configuration, no connection. The request fails and its target is free again. The message goes into evidence.
 
     Any other exception means the action may have happened, and the request waits for a person."""
+
+
+class ApprovalRefused(GatewayError):
+    """The approver's limit doesn't cover this request."""
 
 
 class Connector(Protocol):
@@ -197,6 +203,11 @@ def _outcome_of(exc: BaseException) -> ExecutionResult:
     return ExecutionResult(ok=False, error=f"connector_error: {type(exc).__name__}", outcome_unknown=True)
 
 
+def _person(principal: str) -> str:
+    """Identity providers don't agree on the case of an email address; Maya@x and maya@x are one person."""
+    return principal.strip().casefold()
+
+
 def _unavailable(cause: str) -> ExecutionResult:
     return ExecutionResult(ok=False, error="fresh check unavailable", detail={"cause": cause})
 
@@ -249,7 +260,13 @@ class Gateway:
         governance: GovernanceStore | None = None,
         stall_after: timedelta = timedelta(minutes=10),  # must be longer than any connector call can take
         step_up_ttl: timedelta = timedelta(hours=1),  # an unanswered verification stops holding its target
+        approval_limits: Mapping[str, float] | None = None,  # approver -> most rupees they may approve
+        reconcile_limit: float | None = None,  # above this, "it did not happen" takes two people; default: lowest limit
     ) -> None:
+        self._limits = {_person(who): float(cap) for who, cap in (approval_limits or {}).items()}
+        if not all(math.isfinite(c) and c >= 0 for c in (*self._limits.values(), reconcile_limit or 0)):
+            raise ValueError("approval limits must be zero or more")
+        self._reconcile_limit = min(self._limits.values(), default=None) if reconcile_limit is None else reconcile_limit
         self._stall_after = stall_after
         self._step_up_ttl = step_up_ttl
         self._base = registries  # policies loaded from files at startup
@@ -301,7 +318,7 @@ class Gateway:
                     if (p := base.get(spec.name)) is not None:
                         merged.add(p)
             for pub in self._governance.published(tenant_id):
-                compiled = load_policy_text(pub.source, f"published {pub.action}@{pub.version}")
+                compiled = load_policy_text(pub.source, f"published {pub.action}@{pub.version}", published=True)
                 if compiled.policy.content_hash != pub.content_hash:
                     raise GatewayError(f"stored policy {pub.action}@{pub.version} does not match its hash")
                 merged.add(compiled)
@@ -433,12 +450,49 @@ class Gateway:
         self._evidence.append(tenant_id, "step_up_verified", request_id, {"method": method})
         return self._issue(rec.decision)
 
+    def approval_problem(self, tenant_id: str, request_id: str, approver: str) -> str | None:
+        """Why this person's limit doesn't cover this request, or None. The only place limits are checked."""
+        cap = self._limits.get(_person(approver))
+        if cap is None:
+            return None
+        amount, compiled = self._amount(self._store.get(tenant_id, request_id))
+        if amount is None:
+            if compiled is not None and not compiled.needs_amount:
+                return None
+            return "The amount can't be read, so someone without an approval limit must decide this."
+        if amount > cap:
+            return f"Above your approval limit of {cap:,.10g}. A senior approver must decide this."
+        return None
+
+    def needs_second_reviewer(self, tenant_id: str, request_id: str) -> bool:
+        """"It did not happen" allows a second payment, so above the limit two people have to say it."""
+        if self._reconcile_limit is None:
+            return False
+        amount, compiled = self._amount(self._store.get(tenant_id, request_id))
+        if amount is not None:
+            return amount > self._reconcile_limit
+        return compiled is None or compiled.needs_amount \
+            or compiled.action.risk_class not in {RiskClass.READ, RiskClass.REVERSIBLE}
+
+    def _amount(self, rec: RequestRecord) -> tuple[float | None, CompiledPolicy | None]:
+        try:
+            compiled = self._compiled(rec.request.tenant_id, rec.request.action)
+        except Exception:  # policies can't be read, so neither can the amount
+            compiled = None
+        return (compiled.action.rupees(rec.request.args) if compiled is not None else None), compiled
+
     def approve(self, tenant_id: str, request_id: str, *, approver: str, reason: str) -> str:
         if not approver or not reason.strip():
             raise GatewayError("approval needs a named approver and a reason")
         current = self._store.get(tenant_id, request_id)
-        if current.request.requested_by and current.request.requested_by == approver:
+        if current.request.requested_by and _person(current.request.requested_by) == _person(approver):
             raise GatewayError("you made this request, so someone else has to approve it")
+        if current.state is RequestState.AWAITING_APPROVAL \
+                and (why := self.approval_problem(tenant_id, request_id, approver)):
+            self._evidence.append(tenant_id, "approval_refused", request_id, {
+                "approver": approver, "reason": reason, "why": why, "limit": self._limits[_person(approver)],
+                "amount": self._amount(current)[0]})
+            raise ApprovalRefused(why)
         rec = self._store.transition(tenant_id, request_id, {RequestState.AWAITING_APPROVAL},
                                      RequestState.AUTHORIZED, approver=approver, approval_reason=reason)
         self._evidence.append(tenant_id, "approved", request_id, {"approver": approver, "reason": reason})
@@ -604,12 +658,13 @@ class Gateway:
         return found
 
     def reconcile(self, tenant_id: str, request_id: str, *, happened: bool, reviewer: str, reason: str,
-                  reference: str | None = None, second_reviewer: bool = False) -> RequestRecord:
+                  reference: str | None = None) -> RequestRecord:
         """A person records what really happened to a request whose outcome was unknown.
 
         The provider is asked again here, whatever the reviewer saw, and a contradiction is refused. "It did not
-        happen" frees the target for a new request, so it takes a second person when `second_reviewer` is set or the
-        provider should have been able to answer and couldn't. Until then the request stays as it is.
+        happen" frees the target for a new request, so the reviewer's approval limit has to cover the amount. It also
+        takes a second person above the reconcile limit, or when the provider should have been able to answer and
+        couldn't. Until then the request stays as it is.
         """
         reason, reference = reason.strip(), (reference or "").strip()
         rec = self._store.get(tenant_id, request_id)
@@ -619,12 +674,14 @@ class Gateway:
             raise GatewayError("closing this needs a named reviewer and a reason")
         said = {"happened": happened, "reviewer": reviewer, "reason": reason, "reference": reference or None}
 
-        def refuse(why: str) -> GatewayError:
+        def refuse(why: str, kind: type[GatewayError] = GatewayError) -> GatewayError:
             self._evidence.append(tenant_id, "reconcile_refused", request_id, {**said, "why": why})
-            return GatewayError(why)
+            return kind(why)
 
-        if rec.request.requested_by == reviewer:
+        if rec.request.requested_by and _person(rec.request.requested_by) == _person(reviewer):
             raise refuse("you made this request, so someone else has to close it")
+        if not happened and (over := self.approval_problem(tenant_id, request_id, reviewer)):
+            raise refuse(over, ApprovalRefused)
         if happened and not reference:
             raise GatewayError("give the provider's reference for it")
         check = self.check_provider(tenant_id, request_id, by=reviewer)
@@ -633,8 +690,9 @@ class Gateway:
                 raise refuse("the provider says it did happen" if check.found else "the provider has no record of it")
             if happened and check.reference and check.reference != reference:
                 raise refuse("the provider has a different reference for it")
-        if not happened and (second_reviewer or (check is not None and check.found is None)):
-            if rec.reconcile_first_by == reviewer:
+        no_answer = check is not None and check.found is None
+        if not happened and (no_answer or self.needs_second_reviewer(tenant_id, request_id)):
+            if rec.reconcile_first_by and _person(rec.reconcile_first_by) == _person(reviewer):
                 raise GatewayError("you already recorded this; a second person has to confirm it")
             if rec.reconcile_first_by is None:
                 self._evidence.append(tenant_id, "reconcile_proposed", request_id, said)

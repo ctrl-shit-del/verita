@@ -244,14 +244,17 @@ class DisputeService:
         chosen = rec.action if accept else alternative
         if chosen is None or (not accept and chosen is rec.action):
             raise DisputeError("pick the action you'd take instead")
+        token = ""  # the gateway first: a decision it refuses must not count towards autonomy
+        if accept:
+            token = self.gateway.approve(self.tenant_id, case.request_id, approver=by, reason=reason)
+        else:
+            self.gateway.reject(self.tenant_id, case.request_id, approver=by, reason=f"override: {reason}")
         self.store.add_shadow(self.tenant_id, ShadowRecord(
             case_id=case.case_id, rail=case.rail.value, scenario=case.scenario.value, band=case.amount_band,
             recommended=rec.action.value, decided=chosen.value, decided_by=by, reason=reason,
             at=self.clock().isoformat()))
         if accept:
-            token = self.gateway.approve(self.tenant_id, case.request_id, approver=by, reason=reason)
             return self._execute(case, case.request_id, token, by=by)
-        self.gateway.reject(self.tenant_id, case.request_id, approver=by, reason=f"override: {reason}")
         case.log("overridden", recommended=rec.action.value, chosen=chosen.value, by=by, reason=reason)
         if chosen in GOVERNED:
             return self._decide(case, chosen, by, reason)  # the person's own action is governed too

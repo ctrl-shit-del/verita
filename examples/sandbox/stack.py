@@ -172,7 +172,6 @@ def build_stack(provider: ModelProvider | None = None, *, tenant: str = TENANT, 
         gateway=world.gateway, evidence=world.evidence, secret_key="workspace-secret-dev-only",
         api_keys={hash_key(k): ApiKey(tenant, who, frozenset(scopes)) for k, (who, scopes) in WORKSPACE_KEYS.items()},
         proposal_store=_doc_store(pg_dsn), on_review=on_review, on_reconciled=on_reconciled,
-        approval_limits={"maya@acme": 15000, "maya@acme.example": 15000},
         segment_by={"refund_payment": ["profile.standing"]},
         secure_cookies=False,
     ))

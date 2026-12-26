@@ -120,9 +120,9 @@ def run_replay(gateway: Gateway, evidence: EvidenceStore, tenant_id: str, candid
                segment_by: list[str] | None = None) -> ReplayView:
     cases, erased = cases_from_evidence(evidence.records(tenant_id), evidence.payloads(tenant_id),
                                         candidate.action.name)
-    paise = "amount_paise" in candidate.action.required_args
+    paise = candidate.action.amount_unit == "paise"
     view = ReplayView.of(replay(candidate, cases, skipped_erased=erased, segment_by=segment_by,
-                                amount_arg="amount_paise" if paise else "amount"))
+                                amount_arg=candidate.action.amount_arg or "amount"))
     if paise:  # show rupees
         view.newly_automatic_amount /= 100
         for c in view.changes:

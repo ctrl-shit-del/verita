@@ -64,7 +64,8 @@
         <label for="outcome">Outcome</label>
         <select id="outcome" name="outcome" required><option value="">Choose</option>
           <option value="happened"{% if check and check.found %} selected{% endif %}>It happened</option>
-          <option value="did_not_happen"{% if check and check.found is false %} selected{% endif %}>It did not happen</option></select>
+          {% if not over_limit %}<option value="did_not_happen"{% if check and check.found is false %} selected{% endif %}>It did not happen</option>{% endif %}</select>
+        {% if over_limit %}<p class="note warn">You can't record that it did not happen. {{ over_limit }}</p>{% endif %}
         <label for="ref">Provider reference</label>
         <input id="ref" name="reference" value="{{ check.reference if check and check.found and check.reference else '' }}" placeholder="Required if it happened">
         <label for="ccode">How you checked</label>

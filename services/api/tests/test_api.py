@@ -182,3 +182,25 @@ def test_a_caller_can_report_an_unknown_outcome(env) -> None:  # type: ignore[no
     r = client.post(f"/v1/executions/{d['request_id']}/result", headers=h("agent-key", "k"),
                     json={"token": d["token"], "ok": False, "error": "timeout", "outcome_unknown": True})
     assert r.json()["state"] == "needs_reconciliation" and decide(client, 300)["repeat"]
+
+
+def test_limits_come_from_the_key_or_the_person_and_the_lowest_wins() -> None:
+    from verita_api.config import approval_limits
+
+    keys = [{"principal": "Maya@acme", "approval_limit": 15000}, {"principal": "maya@acme"}, {"principal": "neha@acme"}]
+    assert approval_limits(keys, "") == {"maya@acme": 15000}
+    assert approval_limits(keys, '{"maya@acme": 50000, "ravi@acme": 900}') == {"maya@acme": 15000, "ravi@acme": 900}
+
+
+def test_configured_limits_reach_the_gateway(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    from verita_api.config import build_settings
+
+    cfg = tmp_path / "c.json"
+    cfg.write_text(json.dumps({"tenants": {"acme": str(ROOT / "policies" / "fintech")}, "keys": [
+        {"key": "k", "tenant": "acme", "principal": "maya@acme", "scopes": ["reviewer"], "approval_limit": 15000}]}))
+    for name in ("VERITA_DSN", "VERITA_APPROVAL_LIMITS", "VERITA_SIGNING_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("VERITA_CONFIG", str(cfg))
+    assert build_settings().gateway._limits == {"maya@acme": 15000}

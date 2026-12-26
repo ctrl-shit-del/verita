@@ -4,7 +4,7 @@ A policy is a YAML document:
 
     id: waive-charge
     version: "1.0"
-    action: {name: waive_charge, risk_class: money_movement, required_args: [amount]}
+    action: {name: waive_charge, risk_class: money_movement, required_args: [amount], amount_arg: amount}
     default_tier: 3
     clauses:
       - id: WC-1
@@ -69,6 +69,8 @@ class ClauseResult:
 
 _STRING_LITERAL = re.compile(r"""("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')""")
 _INT_LITERAL = re.compile(r"(?<![\w.])(\d+)(?![\w.])")
+_ARG_IN_CLAUSE = re.compile(r"""\bargs(?:\.|\[\s*["'])([A-Za-z_]\w*)""")
+_AMOUNT_LIKE = re.compile(r"amount.*|limit.*|.+_(?:amount|limit|paise|rupees)", re.IGNORECASE)
 _MISSING_SENTINEL = "__missing__"
 
 
@@ -114,6 +116,11 @@ class CompiledPolicy:
     @property
     def action(self) -> ActionSpec:
         return self.policy.action
+
+    @property
+    def needs_amount(self) -> bool:
+        """Whether an approver's limit has to be checked, so an amount that can't be read is a reason to refuse."""
+        return self.action.amount_arg is not None or _handles_money(self.policy)
 
     @property
     def class_floor(self) -> Tier:
@@ -166,7 +173,16 @@ class CompiledPolicy:
         )
 
 
-def compile_policy(policy: Policy) -> CompiledPolicy:
+def _handles_money(policy: Policy) -> bool:
+    names = set(policy.action.required_args)
+    for clause in policy.clauses:
+        names.update(_ARG_IN_CLAUSE.findall(clause.when))
+    return policy.action.moves_money or any(_AMOUNT_LIKE.fullmatch(n) for n in names)
+
+
+def compile_policy(policy: Policy, *, published: bool = False) -> CompiledPolicy:
+    """`published`: this version is already in force, so a missing amount_arg is a warning. Refusing to load it would
+    stop every action of the tenant; instead its amount can't be read, so approvers with a limit are refused."""
     env = celpy.Environment()
     programs: list[Any] = []
     issues: list[PolicyIssue] = []
@@ -211,8 +227,14 @@ def compile_policy(policy: Policy) -> CompiledPolicy:
                 )
             )
 
+    if policy.action.amount_arg is None and _handles_money(policy):
+        issues.append(PolicyIssue("warning" if published else "error", None,
+                                  "The action moves money or takes an amount, so it must declare amount_arg "
+                                  "(and amount_unit if that isn't rupees)."))
+
     if any(i.severity == "error" for i in issues):
-        detail = "; ".join(f"{i.clause_id}: {i.message}" for i in issues if i.severity == "error")
+        detail = "; ".join(f"{i.clause_id}: {i.message}" if i.clause_id else i.message
+                           for i in issues if i.severity == "error")
         raise PolicyError(f"Policy {policy.id}@{policy.version} rejected: {detail}")
     return CompiledPolicy(policy, programs, issues)
 
@@ -225,7 +247,7 @@ def policy_from_dict(doc: dict[str, Any]) -> Policy:
             description=doc["action"].get("description", ""),
             required_args=tuple(doc["action"].get("required_args", ())),
             exclusive_on=tuple(doc["action"].get("exclusive_on", ())),
-            amount_arg=doc["action"].get("amount_arg", "amount"),
+            amount_arg=doc["action"].get("amount_arg"),
             amount_unit=doc["action"].get("amount_unit", "rupees"),
         )
         clauses = tuple(
@@ -251,14 +273,14 @@ def policy_from_dict(doc: dict[str, Any]) -> Policy:
         raise PolicyError(f"Malformed policy document: {exc}") from exc
 
 
-def load_policy_text(text: str, origin: str = "policy") -> CompiledPolicy:
+def load_policy_text(text: str, origin: str = "policy", *, published: bool = False) -> CompiledPolicy:
     try:
         doc = yaml.safe_load(text)
     except yaml.YAMLError as exc:
         raise PolicyError(f"{origin}: invalid YAML: {exc}") from exc
     if not isinstance(doc, dict):
         raise PolicyError(f"{origin}: expected a mapping at the top level")
-    compiled = compile_policy(policy_from_dict(doc))
+    compiled = compile_policy(policy_from_dict(doc), published=published)
     compiled.source = text
     return compiled
 

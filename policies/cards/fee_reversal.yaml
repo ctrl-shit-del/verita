@@ -6,6 +6,7 @@ action:
   risk_class: money_movement
   description: Reverse a fee charged to the account.
   required_args: [amount, fee_type]
+  amount_arg: amount
 default_tier: 3
 clauses:
   - id: FR-4.4
