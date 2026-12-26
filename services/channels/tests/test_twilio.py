@@ -81,7 +81,7 @@ def test_bad_numbers_and_missing_settings() -> None:
 
 
 def test_failed_sms_lets_the_customer_ask_again() -> None:
-    st = build_stack()
+    st = build_stack(assistant_money=True)
     twilio, seen, _ = sender(httpx.Response(400, json={"code": 1}), httpx.Response(201, json={}))
     st.service.otp = OtpService(twilio, brand="Acme")
 

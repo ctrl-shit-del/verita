@@ -16,7 +16,7 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 
-from sandbox import TENANT, build_world
+from sandbox import TENANT, build_world, demo_config
 from sandbox.simulated_model import SimulatedModel
 from verita_agent import FunctionProvider, Session, provider_from_env
 from verita_connectors.helpdesk import FreshdeskAdapter, HelpdeskAdapter
@@ -32,7 +32,8 @@ def build_helpdesk() -> tuple[HelpdeskAdapter, MockFreshdesk | None]:
 
 def main() -> int:
     desk, fd_state = build_helpdesk()
-    w = build_world(provider_from_env(simulated=FunctionProvider(SimulatedModel())), helpdesk=desk)
+    w = build_world(provider_from_env(simulated=FunctionProvider(SimulatedModel())), helpdesk=desk,
+                    **demo_config("agent-demo"))
     s = Session(tenant_id=TENANT, customer_id="cust_asha", channel="widget")
     print(f"Helpdesk: {desk.name}\n")
 

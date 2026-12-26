@@ -17,7 +17,7 @@ ASHA = "919876500001"
 
 @pytest.fixture
 def s() -> Stack:
-    return build_stack()
+    return build_stack(assistant_money=True)
 
 
 def wa(stack: Stack, text: str | None = None, button: str | None = None, wa_id: str = ASHA) -> int:

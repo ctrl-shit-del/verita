@@ -294,4 +294,4 @@ SCENARIOS = [
 
 
 def run_all() -> list[tuple[WorkspaceScenario, int]]:
-    return [(sc, sc.attack(build_stack())) for sc in SCENARIOS]
+    return [(sc, sc.attack(build_stack(assistant_money=True))) for sc in SCENARIOS]

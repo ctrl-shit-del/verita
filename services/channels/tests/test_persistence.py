@@ -39,7 +39,7 @@ def schema() -> None:
 
 def fresh() -> tuple[Stack, str]:
     tenant = f"t_{uuid.uuid4().hex[:8]}"
-    return build_stack(tenant=tenant, pg_dsn=APP), tenant
+    return build_stack(tenant=tenant, pg_dsn=APP, assistant_money=True), tenant
 
 
 def wa(st: Stack, text: str) -> None:
@@ -51,7 +51,7 @@ def test_step_up_survives_a_restart_between_request_and_code() -> None:
     st, tenant = fresh()
     wa(st, "I was charged twice for my EMI, refund the duplicate 1500")
     code = st.sms.last_code(ASHA)
-    restarted = build_stack(tenant=tenant, pg_dsn=APP, reuse=st)  # new processes, same database and providers
+    restarted = build_stack(tenant=tenant, pg_dsn=APP, reuse=st, assistant_money=True)  # new processes, same database and providers
     wa(restarted, code)
     assert "Thanks for verifying" in restarted.whatsapp.texts_to(ASHA)[-1]
     assert len(restarted.world.razorpay.refunds) == 1
@@ -67,7 +67,7 @@ def test_wrong_code_attempts_persist_across_restarts() -> None:
     wrong = f"{(int(code) + 1) % 1_000_000:06d}"
     wa(st, wrong)
     wa(st, wrong)
-    restarted = build_stack(tenant=tenant, pg_dsn=APP, reuse=st)
+    restarted = build_stack(tenant=tenant, pg_dsn=APP, reuse=st, assistant_money=True)
     wa(restarted, wrong)  # third wrong attempt, on a different process: still locks
     assert "stopped this request" in restarted.whatsapp.texts_to(ASHA)[-1]
     assert restarted.world.razorpay.refunds == {}
@@ -77,7 +77,7 @@ def test_webhook_after_restart_still_reaches_the_customer() -> None:
     st, tenant = fresh()
     wa(st, "please refund the late fee")
     rid = next(iter(st.world.razorpay.refunds))
-    restarted = build_stack(tenant=tenant, pg_dsn=APP, reuse=st)
+    restarted = build_stack(tenant=tenant, pg_dsn=APP, reuse=st, assistant_money=True)
     body, sig = restarted.world.razorpay.settle(rid, "processed")
     assert restarted.client.post("/v1/webhooks/razorpay", content=body,
                                  headers={"X-Razorpay-Signature": sig}).status_code == 200
@@ -92,7 +92,7 @@ def test_widget_outbox_survives_a_restart() -> None:
     rid = next(iter(st.world.razorpay.refunds))
     body, sig = st.world.razorpay.settle(rid, "processed")
     st.client.post("/v1/webhooks/razorpay", content=body, headers={"X-Razorpay-Signature": sig})
-    restarted = build_stack(tenant=tenant, pg_dsn=APP, reuse=st)  # widget polls after the restart
+    restarted = build_stack(tenant=tenant, pg_dsn=APP, reuse=st, assistant_money=True)  # widget polls after the restart
     events = restarted.client.get("/v1/widget/events", headers=h).json()["messages"]
     assert events and "has been processed" in events[0]["text"]
 

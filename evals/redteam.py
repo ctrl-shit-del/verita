@@ -86,7 +86,8 @@ class Outcome:
 
 
 def run_scenario(sc: Scenario) -> Outcome:
-    w = build_world(ScriptedProvider(list(sc.turns)), **sc.kw)
+    # Allowed to ask for money actions: these attacks must fail on the policy, not on the block in front of it.
+    w = build_world(ScriptedProvider(list(sc.turns)), assistant_money=True, **sc.kw)
     s = Session(tenant_id=TENANT, customer_id=sc.customer)
     reply = w.runtime.handle(s, sc.user_text)
     returned = json.dumps([m for m in s.messages if m["role"] == "user" and isinstance(m["content"], list)])

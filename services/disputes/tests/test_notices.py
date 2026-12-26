@@ -189,7 +189,8 @@ def test_only_the_customer_of_the_case_is_told(st: Stack) -> None:
     assert st.service.address_for("app", "x", "cust_asha") is None
 
 
-def test_a_refund_that_fails_later_is_told_once(st: Stack) -> None:
+def test_a_refund_that_fails_later_is_told_once() -> None:
+    st = build_stack(dispute_clock=lambda: NOW, assistant_money=True)
     rz, svc = st.world.razorpay, st.world.disputes
     rz.payments["pay_A3"]["rrn"] = "635800000088"
     svc.sources.load("ledger_r.csv", b"txn_id,utr,customer_id,amount,status,posted_at,rail\n"

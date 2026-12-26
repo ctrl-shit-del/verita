@@ -45,7 +45,7 @@ def approval_request(st: Stack) -> str:
 
 @pytest.fixture
 def st() -> Stack:
-    return build_stack()
+    return build_stack(assistant_money=True)
 
 
 # ---- sign in ---------------------------------------------------------------------------
@@ -245,11 +245,11 @@ def test_queue_and_approval_work_on_postgres() -> None:
     migrate_ledger(admin)
     migrate_channels(admin)
     tenant = f"t_{uuid.uuid4().hex[:8]}"
-    st = build_stack(tenant=tenant, pg_dsn=app_dsn)
+    st = build_stack(tenant=tenant, pg_dsn=app_dsn, assistant_money=True)
     wa(st, "please refund my prepayment of 20000")
     other_tenant = f"t_{uuid.uuid4().hex[:8]}"
-    assert build_stack(tenant=other_tenant, pg_dsn=app_dsn).world.gateway.list_requests(other_tenant) == []
-    restarted = build_stack(tenant=tenant, pg_dsn=app_dsn, reuse=st)  # reviewer acts after a server restart
+    assert build_stack(tenant=other_tenant, pg_dsn=app_dsn, assistant_money=True).world.gateway.list_requests(other_tenant) == []
+    restarted = build_stack(tenant=tenant, pg_dsn=app_dsn, reuse=st, assistant_money=True)  # reviewer acts after a server restart
     c = login(restarted, "adm-ravi-dev")
     rid = restarted.world.gateway.list_requests(tenant, {RequestState.AWAITING_APPROVAL})[0].request.request_id
     assert rid in c.get(f"{WS}/queue").text
@@ -283,8 +283,8 @@ def test_published_policy_kill_switch_and_proposals_survive_restart_and_reach_ot
 
     _, app_dsn = _pg_dsns()
     tenant = f"t_{uuid.uuid4().hex[:8]}"
-    node_a = build_stack(tenant=tenant, pg_dsn=app_dsn)
-    node_b = build_stack(tenant=tenant, pg_dsn=app_dsn, reuse=node_a)  # second instance, same database
+    node_a = build_stack(tenant=tenant, pg_dsn=app_dsn, assistant_money=True)
+    node_b = build_stack(tenant=tenant, pg_dsn=app_dsn, reuse=node_a, assistant_money=True)  # second instance, same database
     ravi, neha = login(node_a, "adm-ravi-dev"), login(node_b, "adm-neha-dev")
     page = ravi.get(f"{WS}/policies/refund_payment/sandbox").text
     r = ravi.post(f"{WS}/policies/refund_payment/sandbox", data={
@@ -297,7 +297,7 @@ def test_published_policy_kill_switch_and_proposals_survive_restart_and_reach_ot
     node_b.world.gateway.kill(tenant, "refund_payment", by="neha@acme", reason="incident")
     assert node_a.world.gateway.killed(tenant) == {"refund_payment"}
 
-    restarted = build_stack(tenant=tenant, pg_dsn=app_dsn, reuse=node_a)
+    restarted = build_stack(tenant=tenant, pg_dsn=app_dsn, reuse=node_a, assistant_money=True)
     assert restarted.world.gateway.policy(tenant, "refund_payment").policy.version == "1.3"
     assert restarted.world.gateway.killed(tenant) == {"refund_payment"}
     assert "published" in login(restarted, "rev-maya-dev").get(f"{WS}/policies").text
@@ -311,7 +311,8 @@ def test_unreadable_governance_state_fails_closed(st: Stack) -> None:
     st.world.gateway._governance = Broken()  # type: ignore[assignment]
     wa(st, "please refund the late fee")
     assert st.world.razorpay.refunds == {}
-    assert st.world.gateway.list_requests(TENANT, {RequestState.ESCALATED})
+    # whether the assistant may ask can't be read either, so it may not
+    assert "assistant_refused" in [r.kind for r in st.world.evidence.records(TENANT)]
 
 
 # ---- unknown outcomes ----------------------------------------------------------------------
@@ -502,6 +503,27 @@ def test_trusting_callers_is_switched_by_two_admins_on_the_controls_page(st: Sta
         context={"profile": {"standing": "good"}, "history": {"refunds_30d": 0, "payment_amount": 25000}}))
     page = neha.get(f"{WS}/requests/{out.decision.request_id}").text
     assert "Decided on facts the caller sent. Nothing verified them." in page
+
+
+def test_money_actions_by_the_assistant_are_switched_by_two_admins() -> None:
+    st = build_stack()  # as it comes: blocked
+    ravi, neha = login(st, "adm-ravi-dev"), login(st, "adm-neha-dev")
+    page = ravi.get(f"{WS}/controls").text
+    assert "The assistant can&#39;t ask for money actions." in page or "The assistant can't ask for money actions." in page
+    wa(st, "please refund the late fee")
+    assert st.world.gateway.list_requests(TENANT) and st.world.razorpay.refunds == {}  # a ticket, no refund request
+    assert {r.request.action for r in st.world.gateway.list_requests(TENANT)} == {"create_ticket"}
+    page = ravi.post(f"{WS}/controls/assistant-money", data={"csrf": csrf(page), "on": "1", "note": "wanted"}).text
+    assert "Money actions by the assistant: off → on" in page
+    pid = re.search(r"/controls/changes/(am_[0-9a-f]+)/withdraw", page).group(1)  # type: ignore[union-attr]
+    url = f"{WS}/controls/changes/{pid}/publish"
+    assert ravi.post(url, data={"csrf": csrf(page), "reason": "x"}).status_code == 400
+    done = neha.post(url, data={"csrf": csrf(neha.get(f"{WS}/controls").text), "reason": "agreed"}).text
+    assert "The assistant can ask for money actions." in done
+    wa(st, "please refund the late fee")
+    rec = next(r for r in st.world.gateway.list_requests(TENANT) if r.request.action == "refund_payment")
+    page = neha.get(f"{WS}/requests/{rec.request.request_id}").text
+    assert "The chat assistant asked for this." in page
 
 
 def test_a_reviewer_can_ask_whether_a_refund_held(st: Stack) -> None:

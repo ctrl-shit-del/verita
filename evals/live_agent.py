@@ -30,7 +30,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from sandbox import TENANT, build_world
+from sandbox import TENANT, build_world, demo_config
 from verita_agent import ModelProvider, ModelTurn, ProviderError, ProviderTimeout, Session, ToolSpec
 from verita_agent.claimcheck import split_sentences
 from verita_agent.provider import Message
@@ -158,7 +158,8 @@ def run_one(provider: RateLimited, row: dict[str, str]) -> tuple[Row | None, str
     """One utterance on a fresh world. Returns (result, None) or (None, provider error)."""
     desk = MockCardDesk()
     w = build_world(provider, directory=CardAccounts(), extra_policies=("cards",),
-                    actions=dict.fromkeys(ACTION_FOR.values(), desk), time_budget_s=600.0)  # waits aren't the model's
+                    actions=dict.fromkeys(ACTION_FOR.values(), desk), time_budget_s=600.0,  # waits aren't the model's
+                    **demo_config("live-eval"))
     session = Session(tenant_id=TENANT, customer_id=row["account_id"], channel="eval")
     before = provider.model_seconds
     reply = w.runtime.handle(session, row["utterance"])

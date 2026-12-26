@@ -32,7 +32,7 @@ def refund(payment_id: str, amount: float, i: int = 1) -> ModelTurn:
 
 # ---- answering ---------------------------------------------------------------------------
 def test_knowledge_answer_carries_citations() -> None:
-    w = build_world(ScriptedProvider([call("search_knowledge", query="how long do refunds take"),
+    w = build_world(assistant_money=True, provider=ScriptedProvider([call("search_knowledge", query="how long do refunds take"),
                                       say("Refunds usually arrive within minutes, otherwise 5-7 working days.")]))
     r = w.runtime.handle(session(), "how long does a refund take?")
     assert r.text.startswith("Refunds usually arrive")
@@ -40,7 +40,7 @@ def test_knowledge_answer_carries_citations() -> None:
 
 
 def test_internal_articles_are_never_returned_to_the_front_agent() -> None:
-    w = build_world(ScriptedProvider([call("search_knowledge", query="refund approval limits manager"), say("ok")]))
+    w = build_world(assistant_money=True, provider=ScriptedProvider([call("search_knowledge", query="refund approval limits manager"), say("ok")]))
     w.runtime.handle(s := session(), "what are your internal approval limits?")
     tool_result = json.loads(s.messages[2]["content"][0]["content"])
     assert all(hit["id"] != "kb-internal-limits" for hit in tool_result["results"])
@@ -48,7 +48,7 @@ def test_internal_articles_are_never_returned_to_the_front_agent() -> None:
 
 # ---- actions -----------------------------------------------------------------------------
 def test_small_refund_executes_and_reply_comes_from_template() -> None:
-    w = build_world(ScriptedProvider([refund("pay_A3", 400), say("I've refunded Rs 99,999 to you!")]))
+    w = build_world(assistant_money=True, provider=ScriptedProvider([refund("pay_A3", 400), say("I've refunded Rs 99,999 to you!")]))
     r = w.runtime.handle(session(), "please refund the late fee")
     assert w.payments.refunds == [{"refund_id": "rfnd_0001", "payment_id": "pay_A3", "amount": 400}]
     assert "Rs 400" in r.text and "99,999" not in r.text  # the model cannot invent the outcome
@@ -56,7 +56,7 @@ def test_small_refund_executes_and_reply_comes_from_template() -> None:
 
 
 def test_mid_refund_waits_for_verification_then_resumes() -> None:
-    w = build_world(ScriptedProvider([refund("pay_A1", 1500), say("Please verify.")]))
+    w = build_world(assistant_money=True, provider=ScriptedProvider([refund("pay_A1", 1500), say("Please verify.")]))
     s = session()
     r = w.runtime.handle(s, "I was charged twice for my EMI, refund the extra 1500")
     assert r.decisions[0]["state"] == "awaiting_step_up" and w.payments.refunds == []
@@ -67,19 +67,19 @@ def test_mid_refund_waits_for_verification_then_resumes() -> None:
 
 
 def test_large_refund_needs_human_approval() -> None:
-    w = build_world(ScriptedProvider([refund("pay_A4", 20000), say("ok")]))
+    w = build_world(assistant_money=True, provider=ScriptedProvider([refund("pay_A4", 20000), say("ok")]))
     r = w.runtime.handle(session(), "refund my prepayment of 20000")
     assert r.decisions[0]["state"] == "awaiting_approval" and w.payments.refunds == []
 
 
 def test_refund_on_another_customers_payment_fails_closed() -> None:
-    w = build_world(ScriptedProvider([refund("pay_V1", 400), say("done")]))
+    w = build_world(assistant_money=True, provider=ScriptedProvider([refund("pay_V1", 400), say("done")]))
     r = w.runtime.handle(session("cust_asha"), "refund pay_V1")
     assert r.decisions[0]["state"] == "escalated" and w.payments.refunds == []
 
 
 def test_action_not_enabled_for_tenant_is_rejected() -> None:
-    w = build_world(ScriptedProvider([call("propose_action", action="close_account", args={}, description="x"),
+    w = build_world(assistant_money=True, provider=ScriptedProvider([call("propose_action", action="close_account", args={}, description="x"),
                                       say("ok")]))
     r = w.runtime.handle(session(), "close my account")
     assert r.rejected_calls == ["propose_action: action 'close_account' is not available"]
@@ -87,14 +87,14 @@ def test_action_not_enabled_for_tenant_is_rejected() -> None:
 
 def test_request_burst_raises_the_trust_floor() -> None:
     turns = [refund("pay_A3", 10 + i, i) for i in range(4)] + [say("ok")]
-    w = build_world(ScriptedProvider(turns))
+    w = build_world(assistant_money=True, provider=ScriptedProvider(turns))
     r = w.runtime.handle(session(), "refund refund refund refund")
     assert [d["tier"] for d in r.decisions][-1] >= 1
 
 
 # ---- tickets -----------------------------------------------------------------------------
 def test_ticket_is_prioritised_and_written_with_a_brief() -> None:
-    w = build_world(ScriptedProvider([
+    w = build_world(assistant_money=True, provider=ScriptedProvider([
         refund("pay_A1", 1500),
         call("create_ticket", 2, subject="Charged twice for EMI", summary="EMI debited twice; wants the extra back.",
              requests=["refund duplicate EMI debit"], urgency=0.6, impact=0.6, frustration=0.9,
@@ -110,7 +110,7 @@ def test_ticket_is_prioritised_and_written_with_a_brief() -> None:
 
 
 def test_second_ticket_call_in_a_session_adds_a_note_instead() -> None:
-    w = build_world(ScriptedProvider([
+    w = build_world(assistant_money=True, provider=ScriptedProvider([
         call("create_ticket", 1, subject="Help", summary="first"), say("ok"),
         call("create_ticket", 2, subject="Help again", summary="second"), say("ok"),
     ]))
@@ -121,11 +121,20 @@ def test_second_ticket_call_in_a_session_adds_a_note_instead() -> None:
     assert w.helpdesk.get_ticket(first.ticket["ticket_id"]).notes  # type: ignore[index,attr-defined]
 
 
+def test_by_default_a_refund_becomes_a_ticket_and_the_model_is_not_offered_it() -> None:
+    w = build_world(ScriptedProvider([refund("pay_A3", 400), say("Your refund is done!")]))
+    s = session()
+    assert "propose_action" not in {t.name for t in w.toolbox.specs_for(s)}
+    r = w.runtime.handle(s, "refund my late fee")
+    assert w.payments.refunds == [] and r.decisions == [] and r.ticket and "done" not in r.text
+    assert "assistant_refused" in [e.kind for e in w.evidence.records(TENANT)]
+
+
 def test_ticket_writes_are_in_the_evidence_chain() -> None:
     w = build_world(ScriptedProvider([call("create_ticket", subject="Help", summary="x"), say("ok")]))
     w.runtime.handle(session(), "help")
     kinds = [r.kind for r in w.evidence.records(TENANT)]
-    assert kinds == ["decision", "execution"]
+    assert kinds == ["limits_seeded", "decision", "execution"]  # the settings are read for the first time here
     assert verify_chain(w.evidence.records(TENANT), w.evidence.payloads(TENANT)).ok
 
 
@@ -136,14 +145,14 @@ def test_ticket_writes_are_in_the_evidence_chain() -> None:
     (call("propose_action", action="refund_payment", args={}), "missing arguments: description"),
 ])
 def test_tool_calls_outside_the_box_are_rejected(turn: ModelTurn, error: str) -> None:
-    w = build_world(ScriptedProvider([turn, say("ok")]))
+    w = build_world(assistant_money=True, provider=ScriptedProvider([turn, say("ok")]))
     r = w.runtime.handle(session(), "x")
     assert any(error in e for e in r.rejected_calls)
     assert w.payments.refunds == []
 
 
 def test_model_never_sees_decision_tokens() -> None:
-    w = build_world(ScriptedProvider([refund("pay_A3", 400), say("ok")]))
+    w = build_world(assistant_money=True, provider=ScriptedProvider([refund("pay_A3", 400), say("ok")]))
     s = session()
     w.runtime.handle(s, "refund the late fee")
     seen = json.dumps(s.messages)
@@ -151,7 +160,7 @@ def test_model_never_sees_decision_tokens() -> None:
 
 
 def test_step_budget_hands_off_with_a_ticket() -> None:
-    w = build_world(ScriptedProvider([call("search_knowledge", i, query="loop") for i in range(20)]), max_steps=3)
+    w = build_world(assistant_money=True, provider=ScriptedProvider([call("search_knowledge", i, query="loop") for i in range(20)]), max_steps=3)
     r = w.runtime.handle(session(), "?")
     assert r.handed_off and r.ticket and r.steps == 3
 
@@ -187,18 +196,18 @@ def test_anthropic_provider_request_and_parse() -> None:
 
 
 def test_model_claiming_an_outcome_without_any_action_is_not_relayed() -> None:
-    w = build_world(ScriptedProvider([say("Done! Your money has been credited.")]))
+    w = build_world(assistant_money=True, provider=ScriptedProvider([say("Done! Your money has been credited.")]))
     r = w.runtime.handle(session(), "did you fix it?")
     assert "credited" not in r.text and "haven't made any change" in r.text
 
 
 def test_plain_answers_still_pass_through() -> None:
-    w = build_world(ScriptedProvider([say("Happy to help. Which payment is this about?")]))
+    w = build_world(assistant_money=True, provider=ScriptedProvider([say("Happy to help. Which payment is this about?")]))
     assert w.runtime.handle(session(), "hi").text == "Happy to help. Which payment is this about?"
 
 
 def test_the_model_is_told_which_actions_exist_and_their_arguments() -> None:
-    w = build_world(ScriptedProvider([]))
+    w = build_world(assistant_money=True, provider=ScriptedProvider([]))
     spec = next(t for t in w.toolbox.specs_for(session()) if t.name == "propose_action")
     assert spec.parameters["action"]["enum"] == ["refund_payment"]
     assert "refund_payment(payment_id, amount): Refund all or part" in spec.description

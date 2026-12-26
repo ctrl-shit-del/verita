@@ -90,12 +90,12 @@ def build_stack(provider: ModelProvider | None = None, *, tenant: str = TENANT, 
                 reuse: Stack | None = None, copilot_provider: ModelProvider | None = None,
                 sso: bool = False, key_login: bool = True, dispute_clock: Any = None,
                 autonomy_samples: int = 200, embedder: Any = None, audit: Any = None,
-                portal: Any = None) -> Stack:
+                portal: Any = None, assistant_money: bool = False) -> Stack:
     """The full channel stack. With `pg_dsn`, all state lives in Postgres; `reuse` keeps the previous stack's
     mock providers (WhatsApp, SMS, Razorpay, directory, helpdesk) to simulate restarting the servers."""
     world = build_world(provider or FunctionProvider(SimulatedModel()), payments="razorpay", tenant=tenant,
                         pg_dsn=pg_dsn, reuse=reuse.world if reuse else None, dispute_clock=dispute_clock,
-                        embedder=embedder, audit=audit, portal=portal)
+                        embedder=embedder, audit=audit, portal=portal, assistant_money=assistant_money)
     wa_state = reuse.whatsapp if reuse else MockWhatsApp()
     window = reuse.window if reuse else ServiceWindow()
     wa = WhatsAppClient("PNID", wa_state.token, base_url="http://testserver",

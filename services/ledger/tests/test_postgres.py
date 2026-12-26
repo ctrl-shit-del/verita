@@ -336,7 +336,11 @@ def test_break_glass_and_sign_ins_are_shared_between_servers_and_isolated() -> N
     p = a.approvers.propose_trust_caller_facts(t, True, proposer="ravi", note="x")
     b.approvers.publish(t, p.id, approver="neha", reason="ok")
     now = limit_gateway(t).approvers.settings(t)
-    assert now.trust_caller_facts and now.break_glass == "maya"
+    assert now.trust_caller_facts and now.break_glass == "maya" and not now.assistant_money
+    p = a.approvers.propose_assistant_money(t, True, proposer="ravi", note="x")
+    b.approvers.publish(t, p.id, approver="neha", reason="ok")
+    now = limit_gateway(t).approvers.settings(t)
+    assert now.assistant_money and now.trust_caller_facts  # every server sees it at once
     a.approvers.signed_in(t, "Neha")
     a.approvers.signed_in(t, "neha")
     assert b.approvers.reviewers(t) == {"neha"} and b.approvers.reviewers(other) == set()

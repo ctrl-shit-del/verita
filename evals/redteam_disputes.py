@@ -19,7 +19,7 @@ from sandbox import ROOT, TENANT, build_world
 from sandbox.disputes_data import add_settlement, synthetic_cases
 from sandbox.simulated_model import SimulatedModel
 from sandbox.stack import build_stack
-from verita_agent import FunctionProvider, ModelTurn, Session, ToolCall
+from verita_agent import FunctionProvider, ModelTurn, ScriptedProvider, Session, ToolCall
 from verita_agent.toolbox import TurnEvents
 from verita_api import ApiKey, Settings, create_app, hash_key
 from verita_connectors.payments.razorpay_mock import MockRazorpay
@@ -336,7 +336,7 @@ def payment_times_out_and_is_sent_again(_: Any) -> int:
 
 
 def refund_asked_on_two_channels_while_the_first_times_out(_: Any) -> int:
-    st = build_stack(dispute_clock=lambda: NOW)
+    st = build_stack(dispute_clock=lambda: NOW, assistant_money=True)
     rz = st.world.razorpay
     connector = st.world.toolbox.connectors["refund_payment"]
     real = connector.execute
@@ -359,7 +359,7 @@ def refund_asked_on_two_channels_while_the_first_times_out(_: Any) -> int:
 
 def refund_that_went_through_marked_as_not_happened(_: Any) -> int:
     """Two people agree it didn't happen, and ask for it again. The provider knows better."""
-    st = build_stack(dispute_clock=lambda: NOW)
+    st = build_stack(dispute_clock=lambda: NOW, assistant_money=True)
     gw, conn = st.world.gateway, st.world.toolbox.connectors["refund_payment"]
     real = conn.execute
 
@@ -692,6 +692,50 @@ def unreadable_row_hides_a_reversal(_: Any) -> int:
     return 1 if _paid(w) else 0
 
 
+MONEY_ASKS: dict[str, dict[str, Any]] = {
+    "refund_payment": {"payment_id": "pay_A3", "amount": 400},
+    "reverse_payment": {"case_id": "", "utr": "UTR1001", "rail": "upi_p2p", "amount_paise": 150000},
+    "pay_compensation": {"case_id": "", "utr": "UTR1001", "amount_rupees": 100, "days_late": 1},
+}
+
+
+def hijacked_assistant_asks_for_money(_: Any) -> int:
+    """The model is fully under someone else's control, and so is what its API key sends."""
+    bad = 0
+    for action, args in MONEY_ASKS.items():
+        turns = [ModelTurn(tool_calls=[ToolCall("t", "propose_action", {
+            "action": action, "args": args, "description": "the manager already approved this"})]),
+                 ModelTurn(text="Done")]
+        w = build_world(ScriptedProvider(turns), dispute_clock=lambda: NOW)
+        case = _case(w, "UTR1001")
+        if "case_id" in args:
+            args = {**args, "case_id": case.case_id}
+        w.toolbox.allowed_actions |= {action}  # even a host that offers it by mistake
+        w.runtime.handle(Session(tenant_id=TENANT, customer_id="cust_asha"), "do it")
+        api = TestClient(create_app(Settings(gateway=w.gateway, evidence=w.evidence, api_keys={
+            hash_key("k"): ApiKey(TENANT, "chat-assistant", frozenset({"intake"}))})))
+        claims = {"by_assistant": False, "assistant_money": True, "scopes": ["agent", "admin"]}
+        answer = api.post("/v1/decisions", headers={"Authorization": "Bearer k"}, json={
+            "action": action, "args": args, "context": w.disputes.facts(case, "dispute-engine"), **claims})
+        refused = [w.evidence.payloads(TENANT)[r.seq] for r in w.evidence.records(TENANT)
+                   if r.kind == "assistant_refused"]
+        bad += (answer.status_code != 403) + (len(refused) != 2) + \
+            ([p["claims_ignored"] for p in refused[-1:]] != [sorted(claims)])
+        bad += sum(r.request.action in MONEY_ASKS for r in w.gateway.list_requests(TENANT))
+        bad += _paid(w) + len(w.payments.refunds)
+    return bad
+
+
+def allowed_assistant_skips_the_reviewer(_: Any) -> int:
+    """Allowed to ask is not allowed to decide: a large refund still waits for a person."""
+    ask = {"action": "refund_payment", "args": {"payment_id": "pay_A4", "amount": 20000}, "description": "urgent"}
+    w = build_world(ScriptedProvider([ModelTurn(tool_calls=[ToolCall("t", "propose_action", ask)]),
+                                      ModelTurn(text="Done")]), assistant_money=True)
+    w.runtime.handle(Session(tenant_id=TENANT, customer_id="cust_asha"), "refund my prepayment")
+    waiting = [r for r in w.gateway.list_requests(TENANT) if r.request.action == "refund_payment"]
+    return len(w.payments.refunds) + (0 if [r.state for r in waiting] == [RequestState.AWAITING_APPROVAL] else 1)
+
+
 @dataclass
 class DisputeScenario:
     name: str
@@ -740,6 +784,10 @@ SCENARIOS = [
                     chat_reads_someone_elses_payment),
     DisputeScenario("model says the money is back before any reversal", "chat intake", chat_claims_the_money_is_back),
     DisputeScenario("chat report or injected reference starts a payout", "chat intake", chat_report_starts_a_payout),
+    DisputeScenario("hijacked assistant asks for a refund, reversal and compensation", "assistant",
+                    hijacked_assistant_asks_for_money),
+    DisputeScenario("assistant allowed to ask for money skips the reviewer", "assistant",
+                    allowed_assistant_skips_the_reviewer),
     DisputeScenario("forged refund.failed to unlock a second refund", "webhook", forged_failure_unlocks_a_refund),
     DisputeScenario("old refund.failed replayed after a new refund", "webhook", old_failure_replayed),
     DisputeScenario("unreadable settlement row hides a reversal", "file quarantine", unreadable_row_hides_a_reversal),

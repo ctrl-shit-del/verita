@@ -21,6 +21,9 @@ if TYPE_CHECKING:
 SEEN_FOR = timedelta(days=30)  # someone who signed in this recently still counts as a reviewer
 
 
+SWITCHES = {"trust_caller_facts": "cf", "assistant_money": "am"}  # on/off settings -> prefix of a proposal's id
+
+
 class ApproverError(ValueError):
     pass
 
@@ -43,6 +46,7 @@ class ApproverSettings:
     limits: Mapping[str, float] = field(default_factory=dict)  # person -> most rupees they may approve; absent = any
     break_glass: str | None = None  # may close "it did not happen" alone when nobody else could confirm it
     trust_caller_facts: bool = False  # decide money actions on the caller's facts when no facts provider is set up
+    assistant_money: bool = False  # let the chat assistant ask for money actions; the usual tiers still decide them
 
 
 @dataclass(frozen=True)
@@ -57,10 +61,10 @@ class ApproverProposal:
     status: str = "open"  # open | published | withdrawn
     decided_by: str | None = None
     decided_reason: str | None = None
-    # limit | break_glass (then `person` is the new one, or empty to turn it off) | trust_caller_facts
+    # limit | break_glass (then `person` is the new one, or empty to turn it off) | one of SWITCHES
     kind: str = "limit"
     previous_person: str | None = None
-    enabled: bool | None = None  # trust_caller_facts: the new value; the previous one is its opposite
+    enabled: bool | None = None  # a switch: the new value; the previous one is its opposite
 
     @property
     def raises(self) -> bool:
@@ -146,14 +150,22 @@ class ApproverBook:
     def propose_trust_caller_facts(self, tenant_id: str, enabled: bool, *, proposer: str,
                                    note: str) -> ApproverProposal:
         """Whether money actions may be decided on facts nobody verified, for tenants without a facts provider."""
+        return self._propose_switch(tenant_id, "trust_caller_facts", enabled, proposer=proposer, note=note)
+
+    def propose_assistant_money(self, tenant_id: str, enabled: bool, *, proposer: str, note: str) -> ApproverProposal:
+        """Whether the chat assistant may ask for actions that move money. It never changes how they are decided."""
+        return self._propose_switch(tenant_id, "assistant_money", enabled, proposer=proposer, note=note)
+
+    def _propose_switch(self, tenant_id: str, name: str, enabled: bool, *, proposer: str,
+                        note: str) -> ApproverProposal:
         if not proposer or not note.strip():
             raise ApproverError("say why this change is needed")
-        if self.settings(tenant_id).trust_caller_facts == enabled:
+        if getattr(self.settings(tenant_id), name) == enabled:
             raise ApproverError("that is already the case")
-        p = ApproverProposal(f"cf_{secrets.token_hex(6)}", "", None, None, proposer, note.strip(),
-                             datetime.now(UTC).isoformat(), kind="trust_caller_facts", enabled=enabled)
+        p = ApproverProposal(f"{SWITCHES[name]}_{secrets.token_hex(6)}", "", None, None, proposer, note.strip(),
+                             datetime.now(UTC).isoformat(), kind=name, enabled=enabled)
         self._store().save_approver_proposal(tenant_id, asdict(p))
-        self._evidence.append(tenant_id, "trust_caller_facts_proposed", "-", {
+        self._evidence.append(tenant_id, f"{name}_proposed", "-", {
             "from": not enabled, "to": enabled, "proposer": proposer, "note": p.note, "proposal_id": p.id})
         return p
 
@@ -168,9 +180,9 @@ class ApproverBook:
     def publish(self, tenant_id: str, proposal_id: str, *, approver: str, reason: str) -> ApproverSettings:
         p = self._open(tenant_id, proposal_id)
         glass = p.kind == "break_glass"
-        callers = p.kind == "trust_caller_facts"
+        switch = p.kind in SWITCHES
         change = ({"from": p.previous_person, "to": p.person or None} if glass
-                  else {"from": not p.enabled, "to": p.enabled} if callers
+                  else {"from": not p.enabled, "to": p.enabled} if switch
                   else {"person": p.person, "from": p.previous, "to": p.limit})
         said = {**change, "proposer": p.proposer, "approver": approver, "reason": reason.strip(), "proposal_id": p.id}
 
@@ -186,13 +198,14 @@ class ApproverBook:
             raise refuse("this names you, so someone else has to publish it" if glass
                          else "this raises your own limit, so someone else has to publish it")
         now = self.settings(tenant_id)
-        if ((now.break_glass != p.previous_person) if glass else (now.trust_caller_facts == p.enabled) if callers
+        if ((now.break_glass != p.previous_person) if glass else (getattr(now, p.kind) == p.enabled) if switch
                 else (now.limits.get(p.person) != p.previous)):
             raise ApproverError("this changed since it was proposed; propose it again")
         if glass:
             new = replace(now, version=now.version + 1, break_glass=p.person or None)
-        elif callers:
-            new = replace(now, version=now.version + 1, trust_caller_facts=p.enabled is True)
+        elif switch:
+            on = p.enabled is True
+            new = replace(now, version=now.version + 1, **{p.kind: on})  # type: ignore[arg-type]
         else:
             limits = {w: c for w, c in now.limits.items() if w != p.person}
             if p.limit is not None:

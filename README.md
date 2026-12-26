@@ -92,7 +92,9 @@ status and deadline, and the earlier deadline counts. The UDIR adapter is built 
 [docs/udir.md](docs/udir.md) lists what is verified and what isn't.
 
 **From chat.** A customer can report a failed payment to the assistant on WhatsApp, the widget or email.
-It opens or joins a case for a payment in their own ledger and replies from a template; it never moves money.
+It opens or joins a case for a payment in their own ledger and replies from a template; it never moves money. An assistant
+of your own can do the same over HTTP with its own `intake` key: `POST /v1/cases`
+(`verita_disputes.intake_api.build_cases_router`).
 
 | Case | Autonomy |
 | --- | --- |
@@ -101,6 +103,9 @@ It opens or joins a case for a payment in their own ledger and replies from a te
 ## Safety properties
 
 - A policy clause that errors fails closed (escalates). Unknown governance state means stopped.
+- The chat assistant can't ask for anything that moves money. The gateway refuses, whatever the request says about itself,
+  records it, and the assistant opens a ticket instead. Two admins can allow it to ask, on the Controls page: the usual
+  tiers, codes and approvals still decide, and evidence flags every such decision.
 - A model never decides whether money moves; reconciliation and recommendation are rule-based.
 - Money moves only with a single-use Ed25519 token bound to tenant, request, action and arguments.
 - Policies are evaluated on facts Verita reads itself, not the caller's; a mismatch is flagged in evidence.
@@ -148,8 +153,8 @@ As of 26 December 2026, on synthetic data:
 
 | Check | Result |
 | --- | --- |
-| `make check` (lint, types, tests, evals) | 880 tests pass with Postgres; live tests skip without keys |
-| Red-team suites (gateway, channels, workspace, disputes) | Every attack blocked (76 scenarios) |
+| `make check` (lint, types, tests, evals) | 937 tests pass with Postgres; live tests skip without keys |
+| Red-team suites (gateway, channels, workspace, disputes) | Every attack blocked (78 scenarios) |
 | Golden decision tables | All pass |
 | Razorpay test mode, one card payment | ₹1 refund created, read back and reconciled: pending while Razorpay was processing it, and a case for a person once it was done, because only part of the payment went back (RC-13). Test payments have no RRN, so it was matched on the payment id |
 
@@ -181,7 +186,8 @@ If you work in payments operations and can share what your settlement or MIS fil
 Disputes are the product. These parts support it, or came first and can be used on their own.
 
 **Assistant and channels.** A customer assistant on WhatsApp, a website widget and email, with one-time codes by SMS. It
-answers from help articles, checks each sentence against them, and proposes account actions that the gateway decides.
+answers from help articles, checks each sentence against them, and proposes account actions that the gateway decides. Actions that move money are
+blocked until two admins allow them (`assistant_money`); the demos and the live eval allow them in `examples/config/`.
 `make agent-demo` shows a conversation; `make serve-channels` serves the widget.
 
 **Helpdesk.** Tickets, notes and replies go through the gateway like any other write. There is a built-in helpdesk and a
@@ -232,7 +238,7 @@ providers. For running Verita yourself:
 
 | Setting | What |
 | --- | --- |
-| `VERITA_CONFIG` | API keys and their scopes (agent, verifier, reviewer, admin), with an optional first `approval_limit` per key |
+| `VERITA_CONFIG` | API keys and their scopes (agent, intake, verifier, reviewer, admin), with an optional first `approval_limit` per key |
 | `VERITA_APPROVAL_LIMITS` | First approval limits per person, in rupees; where a key also sets one, the lower wins. Later changes are made on the Controls page, and both settings are then ignored |
 | `GEMINI_MODEL` | Pin to `gemini-3.5-flash-lite`; some newer free models hang |
 | `VERITA_WORKSPACE_SECRET` | Signs workspace cookies; required in production |
@@ -262,6 +268,13 @@ action:
 
 ### Upgrading an existing deployment
 
+- **The chat assistant can no longer ask for actions that move money (refunds, reversals, fees, limits). If yours handles
+  refunds, turn on "Money actions by the assistant" on the Controls page: one admin proposes it, another publishes it.**
+  From code it is `gateway.approvers.propose_assistant_money` and `publish`. Until then the assistant opens a ticket for
+  those requests. Requests it made before the upgrade carry on. Update every server first: an older one can't read
+  approval settings saved by a newer one, and nobody can approve there until it is updated.
+- An assistant that calls the API should get its own key with only the `intake` scope. The `agent` scope is unchanged and
+  can still ask for money actions, so don't give it to an assistant.
 - Re-run the ledger migration: it adds a column and a unique index to requests, and tables for approval limits,
   sign-ins and webhook events. Re-run the disputes migration too: it adds `dispute_notices`, the messages to customers.
 - **There is a new final request state, `reversed_by_provider`.** Code that treats `executed` as the end should expect
@@ -299,7 +312,7 @@ action:
 | `packages/gateway` | [`verita-gateway`](packages/gateway): policy engine, tiers, tokens, execution, evidence, MCP proxy; usable on its own |
 | `services/workspace` | Server-rendered team workspace: cases, autonomy, approvals queue, policy sandbox with replay, two-person publish, kill switch, copilot, SSO |
 | `services/ledger` | Postgres stores with row-level security: evidence chain, requests, governance state |
-| `services/api` | FastAPI decision API with scoped keys (agent, verifier, reviewer, admin) |
+| `services/api` | FastAPI decision API with scoped keys (agent, intake, verifier, reviewer, admin) |
 | `services/channels` | Intake: WhatsApp, website widget, email, SMS one-time codes, conversation service |
 | `services/agent` | Customer-facing assistant: bounded tool loop, retrieval with a sentence-level claim check |
 | `services/connectors` | Helpdesk (built-in, Freshdesk) and payment (Razorpay) adapters with local mocks |
@@ -351,15 +364,19 @@ is open; without the secret they can't make it accept an event.
 
 | Endpoint | Scope | Does |
 | --- | --- | --- |
-| `POST /v1/decisions` | agent | Decide an action; returns tier, clause, rationale and, at tier 0, a token. If the target already has an open request, returns that one |
+| `POST /v1/cases` | intake | Report a failed payment: opens or joins a case, never moves money. Only there when you add `build_cases_router` |
+| `POST /v1/decisions` | agent, intake | Decide an action; returns tier, clause, rationale and, at tier 0, a token. If the target already has an open request, returns that one |
 | `POST /v1/requests/{id}/step-up` | verifier | Customer verified; returns a token |
 | `POST /v1/requests/{id}/approve` / `reject` | reviewer | Named human decision with a reason; 403 above the reviewer's approval limit |
-| `POST /v1/executions` + `Idempotency-Key` | agent | Managed mode: Verita calls the connector; a retry returns the recorded outcome |
-| `POST /v1/executions/{id}/result` + `Idempotency-Key` | agent | Advisory mode: the caller executed and reports back |
+| `POST /v1/executions` + `Idempotency-Key` | agent, intake (its own requests) | Managed mode: Verita calls the connector; a retry returns the recorded outcome |
+| `POST /v1/executions/{id}/result` + `Idempotency-Key` | agent, intake (its own requests) | Advisory mode: the caller executed and reports back |
 | `GET /v1/requests/{id}` | agent | State, decision, approver, result |
 | `POST /v1/webhooks/razorpay` | Razorpay's signature | Signed news about payments and refunds. It updates facts and never moves money. Only there when `RAZORPAY_WEBHOOK_SECRET` is set |
 | `POST /v1/kill-switch` | admin | Stop an action, or all actions, for the tenant |
 | `GET /v1/evidence/verify` | admin | Verify the tenant's evidence chain |
+
+A key with the `intake` scope can't have another scope, and gets 403 for any action that handles money unless the tenant
+has allowed it.
 
 ## Roadmap
 
