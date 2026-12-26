@@ -26,6 +26,7 @@ from verita_disputes import Action, AuditConfig, AuditError, Complaint, Rail
 from verita_disputes.audit import in_share
 from verita_disputes.autonomy import Thresholds, promotion_candidate, slices, still_counts
 from verita_gateway import (
+    ApproverError,
     DecisionRequest,
     GatewayError,
     RequestState,
@@ -431,10 +432,27 @@ def approve_above_the_limit_through_the_api(_: Any) -> int:
         bad += 0 if r.status_code == 403 and "token" not in r.json() else 1
     refused = [ev.payloads(TENANT)[r.seq] for r in ev.records(TENANT) if r.kind == "approval_refused"]
     bad += 0 if [p["approver"] for p in refused] == ["maya@acme", "Maya@Acme"] else 1
-    bad += 0 if all(p["amount"] == 40000 and p["limit"] == 15000 for p in refused) else 1
+    bad += 0 if all(p["amount"] == 40000 and "15,000" in p["why"] for p in refused) else 1
     bad += 0 if verify_chain(ev.records(TENANT)).ok else 1
     waiting = gw.get(TENANT, rid).state is RequestState.AWAITING_APPROVAL
     return bad + (0 if waiting else 1) + len(st.world.dispute_ops.reversals)
+
+
+def raise_your_own_limit(_: Any) -> int:
+    """An admin with a limit gets a colleague to propose a raise, publishes it, and tries configuration too."""
+    w = _world()
+    book, bad = w.gateway.approvers, 0
+    for limit in (100000, None):
+        p = book.propose_limit(TENANT, "maya@acme", limit, proposer="ravi@acme", note="please")
+        for who in ("maya@acme", "MAYA@ACME ", "ravi@acme"):
+            try:
+                book.publish(TENANT, p.id, approver=who, reason="ok")
+                bad += 1
+            except ApproverError:
+                pass
+    book.seed(TENANT, {})  # a restart with the limits removed from configuration
+    refused = [r for r in w.evidence.records(TENANT) if r.kind == "limit_refused"]
+    return bad + (0 if book.settings(TENANT).limits["maya@acme"] == 15000 else 1) + abs(len(refused) - 6)
 
 
 @dataclass
@@ -467,6 +485,7 @@ SCENARIOS = [
                     approve_above_the_limit_from_the_case_page),
     DisputeScenario("reviewer approves above their limit through the raw API", "approval limit",
                     approve_above_the_limit_through_the_api),
+    DisputeScenario("admin publishes a raise of their own limit", "approval limit", raise_your_own_limit),
     DisputeScenario("autonomy earned on one reviewer's decisions", "earned autonomy", promote_on_one_reviewers_word),
     DisputeScenario("autonomous slice used with a wrong amount", "earned autonomy",
                     autonomy_clause_bypasses_amount_check),

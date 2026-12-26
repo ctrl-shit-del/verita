@@ -26,4 +26,50 @@
     <p class="fine">Every change is recorded with your name in the evidence chain.</p>
   </form>
 </div>
+
+<div class="head"><h1>Approval limits</h1></div>
+<p class="muted">The most each person may approve, in the workspace and through the API. Anyone not listed has no limit. One admin proposes a change and another publishes it; nobody can publish a change that raises their own limit.</p>
+{% macro cap(v) %}{% if v is none %}no limit{% else %}₹{{ v | fmt }}{% endif %}{% endmacro %}
+<div class="grid">
+  <div>
+    <div class="card">
+      <h2>In force{% if approvers.version %} · version {{ approvers.version }}{% endif %}</h2>
+      {% if approvers.limits %}<table class="list compact"><tbody>
+        {% for who, v in approvers.limits | dictsort %}<tr><td>{{ who }}</td><td class="num">{{ cap(v) }}</td></tr>{% endfor %}
+      </tbody></table>{% else %}<p class="empty">Nobody has a limit.</p>{% endif %}
+    </div>
+    {% for p in open_changes %}
+    <div class="card decide">
+      <h2>{{ p.person }}: {{ cap(p.previous) }} → {{ cap(p.limit) }}</h2>
+      <p>Proposed by <strong>{{ p.proposer }}</strong>: {{ p.note }}</p>
+      {% if me == p.proposer | trim | lower %}<p class="note warn">You proposed this, so a second admin has to publish it.</p>
+      {% elif p.raises and me == p.person %}<p class="note warn">This raises your own limit, so someone else has to publish it.</p>{% endif %}
+      <form method="post">
+        <input type="hidden" name="csrf" value="{{ user.csrf }}">
+        <label for="r-{{ p.id }}">Reason</label>
+        <input id="r-{{ p.id }}" name="reason" required>
+        <div class="actions">
+          {% if me != p.proposer | trim | lower and not (p.raises and me == p.person) %}<button class="primary" formaction="{{ base }}/controls/changes/{{ p.id }}/publish">Publish</button>{% endif %}
+          <button formaction="{{ base }}/controls/changes/{{ p.id }}/withdraw">Withdraw</button>
+        </div>
+      </form>
+    </div>
+    {% endfor %}
+    {% if closed_changes %}<div class="card"><h2>Recent changes</h2><table class="list compact"><tbody>
+      {% for p in closed_changes %}<tr><td>{{ p.person }}</td><td>{{ cap(p.previous) }} → {{ cap(p.limit) }}</td><td>{{ p.status }}</td><td class="muted">{{ p.proposer }}, then {{ p.decided_by }}: {{ p.decided_reason }}</td></tr>{% endfor %}
+    </tbody></table></div>{% endif %}
+  </div>
+  <form method="post" action="{{ base }}/controls/limits" class="card decide">
+    <input type="hidden" name="csrf" value="{{ user.csrf }}">
+    <h2>Propose a change</h2>
+    <label for="who">Person</label>
+    <input id="who" name="who" required placeholder="as they sign in, e.g. maya@lender">
+    <label for="limit">Limit in rupees</label>
+    <input id="limit" name="limit" inputmode="decimal" placeholder="e.g. 15000">
+    <label><input type="checkbox" name="unlimited" value="1" class="check"> No limit</label>
+    <label for="lnote">Why</label>
+    <input id="lnote" name="note" required>
+    <button class="primary">Propose</button>
+  </form>
+</div>
 {% endblock %}

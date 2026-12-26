@@ -27,6 +27,8 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Protocol
 
+from .approvers import ApproverBook
+from .approvers import person as _person
 from .evidence import EvidenceStore
 from .governance import GovernanceStore, InMemoryGovernanceStore, PublishedPolicy
 from .models import (
@@ -203,11 +205,6 @@ def _outcome_of(exc: BaseException) -> ExecutionResult:
     return ExecutionResult(ok=False, error=f"connector_error: {type(exc).__name__}", outcome_unknown=True)
 
 
-def _person(principal: str) -> str:
-    """Identity providers don't agree on the case of an email address; Maya@x and maya@x are one person."""
-    return principal.strip().casefold()
-
-
 def _unavailable(cause: str) -> ExecutionResult:
     return ExecutionResult(ok=False, error="fresh check unavailable", detail={"cause": cause})
 
@@ -260,13 +257,13 @@ class Gateway:
         governance: GovernanceStore | None = None,
         stall_after: timedelta = timedelta(minutes=10),  # must be longer than any connector call can take
         step_up_ttl: timedelta = timedelta(hours=1),  # an unanswered verification stops holding its target
-        approval_limits: Mapping[str, float] | None = None,  # approver -> most rupees they may approve
+        approval_limits: Mapping[str, float] | None = None,  # first limits, until a version is stored
         reconcile_limit: float | None = None,  # above this, "it did not happen" takes two people; default: lowest limit
     ) -> None:
-        self._limits = {_person(who): float(cap) for who, cap in (approval_limits or {}).items()}
-        if not all(math.isfinite(c) and c >= 0 for c in (*self._limits.values(), reconcile_limit or 0)):
-            raise ValueError("approval limits must be zero or more")
-        self._reconcile_limit = min(self._limits.values(), default=None) if reconcile_limit is None else reconcile_limit
+        if reconcile_limit is not None and not (math.isfinite(reconcile_limit) and reconcile_limit >= 0):
+            raise ValueError("the reconcile limit must be zero or more")
+        self.approvers = ApproverBook(lambda: self._governance, evidence, approval_limits)
+        self._reconcile_limit = reconcile_limit
         self._stall_after = stall_after
         self._step_up_ttl = step_up_ttl
         self._base = registries  # policies loaded from files at startup
@@ -452,7 +449,10 @@ class Gateway:
 
     def approval_problem(self, tenant_id: str, request_id: str, approver: str) -> str | None:
         """Why this person's limit doesn't cover this request, or None. The only place limits are checked."""
-        cap = self._limits.get(_person(approver))
+        try:
+            cap = self.approvers.settings(tenant_id).limits.get(_person(approver))
+        except Exception:  # their limit is unknown, and so is everyone else's
+            return "Approval limits can't be read right now, so nobody can decide this. Try again shortly."
         if cap is None:
             return None
         amount, compiled = self._amount(self._store.get(tenant_id, request_id))
@@ -466,11 +466,17 @@ class Gateway:
 
     def needs_second_reviewer(self, tenant_id: str, request_id: str) -> bool:
         """"It did not happen" allows a second payment, so above the limit two people have to say it."""
-        if self._reconcile_limit is None:
+        limit = self._reconcile_limit
+        if limit is None:
+            try:
+                limit = min(self.approvers.settings(tenant_id).limits.values(), default=None)
+            except Exception:
+                return True
+        if limit is None:
             return False
         amount, compiled = self._amount(self._store.get(tenant_id, request_id))
         if amount is not None:
-            return amount > self._reconcile_limit
+            return amount > limit
         return compiled is None or compiled.needs_amount \
             or compiled.action.risk_class not in {RiskClass.READ, RiskClass.REVERSIBLE}
 
@@ -490,8 +496,7 @@ class Gateway:
         if current.state is RequestState.AWAITING_APPROVAL \
                 and (why := self.approval_problem(tenant_id, request_id, approver)):
             self._evidence.append(tenant_id, "approval_refused", request_id, {
-                "approver": approver, "reason": reason, "why": why, "limit": self._limits[_person(approver)],
-                "amount": self._amount(current)[0]})
+                "approver": approver, "reason": reason, "why": why, "amount": self._amount(current)[0]})
             raise ApprovalRefused(why)
         rec = self._store.transition(tenant_id, request_id, {RequestState.AWAITING_APPROVAL},
                                      RequestState.AUTHORIZED, approver=approver, approval_reason=reason)

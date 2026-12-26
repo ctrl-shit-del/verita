@@ -4,8 +4,9 @@ Configuration (environment variables):
     VERITA_CONFIG        path to a JSON file: {"tenants": {"acme": "policies/fintech"},
                          "keys": [{"key": "...", "tenant": "acme", "principal": "support-bot", "scopes": ["agent"]}]}
                          A reviewer's key can also have "approval_limit": 15000 (rupees)
-    VERITA_APPROVAL_LIMITS  optional JSON {"maya@lender": 50000}: limits by person, for keys and SSO alike. With both,
-                         the lower one counts. The gateway enforces them on every route
+    VERITA_APPROVAL_LIMITS  optional JSON {"maya@lender": 50000}: limits by person, in every tenant.
+                         Both only set a tenant's first limits. After that they are changed on the workspace's
+                         Controls page by two admins, and these settings are ignored
     VERITA_DSN           Postgres DSN for the verita_app role (omit for in-memory, dev only)
     VERITA_ADMIN_DSN     optional; if set, the schema is applied at startup
     VERITA_SIGNING_KEY   hex Ed25519 private key (32 bytes). Omit only in dev: tokens die on restart.
@@ -32,6 +33,7 @@ from verita_gateway import (
     TokenSigner,
     TokenVerifier,
 )
+from verita_gateway.approvers import person
 from verita_gateway.evidence import EvidenceStore
 from verita_gateway.execution import RequestStore
 from verita_gateway.tokens import NonceStore
@@ -41,13 +43,18 @@ from .app import ApiKey, Settings, hash_key
 log = logging.getLogger("verita")
 
 
-def approval_limits(keys: list[dict[str, Any]], env: str) -> dict[str, float]:
-    """A limit belongs to the person, so it holds whichever key or sign-in they use. The lowest one wins."""
-    found = [(k["principal"], k["approval_limit"]) for k in keys if k.get("approval_limit") is not None]
-    out: dict[str, float] = {}
-    for who, cap in [*found, *json.loads(env or "{}").items()]:
-        who = who.strip().casefold()
-        out[who] = min(float(cap), out.get(who, float("inf")))
+def first_limits(cfg: dict[str, Any], env: str) -> dict[str, dict[str, float]]:
+    """Per tenant, the limits to start with. A limit on a key covers every key that person has in that tenant; the
+    lowest one wins."""
+    everyone = {person(who): float(cap) for who, cap in json.loads(env or "{}").items()}
+    out = {}
+    for tenant in cfg["tenants"]:
+        limits = dict(everyone)
+        for k in cfg["keys"]:
+            if k["tenant"] == tenant and k.get("approval_limit") is not None:
+                who = person(k["principal"])
+                limits[who] = min(float(k["approval_limit"]), limits.get(who, float("inf")))
+        out[tenant] = limits
     return out
 
 
@@ -88,6 +95,7 @@ def build_settings() -> Settings:
         governance = InMemoryGovernanceStore()
 
     gateway = Gateway(registries=registries, store=store, evidence=evidence, signer=signer,
-                      verifier=TokenVerifier(signer.public_key, nonces), governance=governance,
-                      approval_limits=approval_limits(cfg["keys"], os.environ.get("VERITA_APPROVAL_LIMITS", "")))
+                      verifier=TokenVerifier(signer.public_key, nonces), governance=governance)
+    for tenant, limits in first_limits(cfg, os.environ.get("VERITA_APPROVAL_LIMITS", "")).items():
+        gateway.approvers.seed(tenant, limits)
     return Settings(gateway=gateway, evidence=evidence, api_keys=keys, token_ttl_seconds=signer.ttl_seconds)

@@ -9,12 +9,14 @@ from __future__ import annotations
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 import psycopg
 from psycopg.types.json import Jsonb
 
+from verita_gateway.approvers import ApproverSettings
 from verita_gateway.evidence import GENESIS_HASH, build_record
 from verita_gateway.execution import GatewayError, InvalidTransition, NotFound
 from verita_gateway.governance import GovernanceState, PublishedPolicy
@@ -226,6 +228,49 @@ class PostgresGovernanceStore(_Base):
                 (tenant_id, policy.action, policy.version, policy.content_hash, policy.source, policy.published_by))
             conn.execute("INSERT INTO governance_epoch (tenant_id, epoch) VALUES (%s, 1) ON CONFLICT (tenant_id) "
                          "DO UPDATE SET epoch = governance_epoch.epoch + 1", (tenant_id,))
+
+    def approvers(self, tenant_id: str) -> ApproverSettings | None:
+        with self._tx(tenant_id) as conn:
+            row = conn.execute("SELECT version, doc FROM approver_settings WHERE tenant_id = %s "
+                               "ORDER BY version DESC LIMIT 1", (tenant_id,)).fetchone()
+        return ApproverSettings(version=row[0], **row[1]) if row else None
+
+    def publish_approvers(self, tenant_id: str, settings: ApproverSettings, *, by: str,
+                          proposal: dict[str, Any] | None = None) -> bool:
+        doc = {k: v for k, v in asdict(settings).items() if k != "version"}
+        with self._tx(tenant_id) as conn:
+            if proposal is not None:  # locked, so it can't be withdrawn or published twice meanwhile
+                row = conn.execute("SELECT status FROM approver_proposals WHERE tenant_id = %s AND id = %s FOR UPDATE",
+                                   (tenant_id, proposal["id"])).fetchone()
+                if row is None or row[0] != "open":
+                    return False
+            cur = conn.execute("INSERT INTO approver_settings (tenant_id, version, doc, published_by) "
+                               "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                               (tenant_id, settings.version, Jsonb(doc), by))
+            if cur.rowcount != 1:
+                return False
+            if proposal is not None:
+                conn.execute("UPDATE approver_proposals SET status = %s, doc = %s WHERE tenant_id = %s AND id = %s",
+                             (proposal["status"], Jsonb(proposal), tenant_id, proposal["id"]))
+        return True
+
+    def approver_proposals(self, tenant_id: str) -> list[dict[str, Any]]:
+        with self._tx(tenant_id) as conn:
+            rows = conn.execute("SELECT doc FROM approver_proposals WHERE tenant_id = %s ORDER BY created_at DESC",
+                                (tenant_id,)).fetchall()
+        return [dict(r[0]) for r in rows]
+
+    def save_approver_proposal(self, tenant_id: str, proposal: dict[str, Any]) -> None:
+        with self._tx(tenant_id) as conn:
+            conn.execute("INSERT INTO approver_proposals (tenant_id, id, status, doc) VALUES (%s, %s, %s, %s)",
+                         (tenant_id, proposal["id"], proposal["status"], Jsonb(proposal)))
+
+    def close_approver_proposal(self, tenant_id: str, proposal: dict[str, Any]) -> bool:
+        with self._tx(tenant_id) as conn:
+            cur = conn.execute("UPDATE approver_proposals SET status = %s, doc = %s "
+                               "WHERE tenant_id = %s AND id = %s AND status = 'open'",
+                               (proposal["status"], Jsonb(proposal), tenant_id, proposal["id"]))
+            return cur.rowcount == 1
 
 
 class PostgresDocStore(_Base):

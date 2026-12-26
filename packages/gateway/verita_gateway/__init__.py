@@ -1,5 +1,6 @@
 """verita-gateway: governed actions for AI agents."""
 
+from .approvers import ApproverBook, ApproverError, ApproverProposal, ApproverSettings
 from .evidence import (
     Checkpoint,
     InMemoryEvidenceStore,
@@ -43,6 +44,10 @@ from .tokens import InMemoryNonceStore, TokenError, TokenSigner, TokenVerifier
 __all__ = [
     "ActionSpec",
     "ApprovalRefused",
+    "ApproverBook",
+    "ApproverError",
+    "ApproverProposal",
+    "ApproverSettings",
     "ChainedContextProvider",
     "Checkpoint",
     "Clause",

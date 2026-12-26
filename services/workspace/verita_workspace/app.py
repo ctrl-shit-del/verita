@@ -38,6 +38,7 @@ from verita_gateway import (
     RequestState,
     verify_chain,
 )
+from verita_gateway.approvers import person
 from verita_gateway.evidence import EvidenceStore
 
 from .brief import EVENT_LABEL, STATE_LABEL, build_brief, fmt
@@ -78,6 +79,8 @@ FLASH = {
     "proposed": "Proposal saved with its replay report. A second admin must publish it.",
     "published": "Published. New decisions use this version from now on.",
     "withdrawn": "Proposal withdrawn.",
+    "limit_proposed": "Change proposed. A second admin must publish it.",
+    "limit_published": "Published. It applies from now on.",
     "kill_on": "Kill switch on. Matching actions now escalate to the team.",
     "kill_off": "Kill switch off.",
     "sent": "Reply sent to the customer.",
@@ -719,11 +722,48 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
         raise _Redirect(f"/proposals/{p.id}?done=autonomy_proposed")
 
     # ---- controls and evidence ---------------------------------------------------------
+    def controls_page(request: Request, user: User, status: int = 200, **ctx: Any) -> HTMLResponse:
+        proposals = gw.approvers.proposals(user.tenant_id)
+        return render(request, "controls.html", user, status, killed=gw.killed(user.tenant_id),
+                      actions=sorted(p.action.name for p in gw.policies(user.tenant_id)),
+                      approvers=gw.approvers.settings(user.tenant_id), me=person(user.principal),
+                      open_changes=[p for p in proposals if p.status == "open"],
+                      closed_changes=[p for p in proposals if p.status != "open"][:10], **ctx)
+
     @app.get("/controls", response_class=HTMLResponse)
     def controls(request: Request, session: Session = None) -> HTMLResponse:
+        return controls_page(request, current(session, admin=True))
+
+    @app.post("/controls/limits")
+    def propose_limit(request: Request, session: Session = None, csrf: Annotated[str, Form()] = "",
+                      who: Annotated[str, Form()] = "", limit: Annotated[str, Form()] = "",
+                      unlimited: Annotated[str, Form()] = "", note: Annotated[str, Form()] = "") -> Response:
         user = current(session, admin=True)
-        actions = sorted(p.action.name for p in gw.policies(user.tenant_id))
-        return render(request, "controls.html", user, actions=actions, killed=gw.killed(user.tenant_id))
+        check_csrf(user, csrf)
+        try:
+            if bool(limit.strip()) == (unlimited == "1"):  # an empty box must never mean "no limit"
+                raise ValueError("Enter a limit in rupees, or tick 'No limit'.")
+            cap = None if unlimited == "1" else float(limit.replace(",", ""))
+            gw.approvers.propose_limit(user.tenant_id, who, cap, proposer=user.principal, note=note)
+        except ValueError as exc:
+            return controls_page(request, user, 400, error=str(exc))
+        raise _Redirect("/controls?done=limit_proposed")
+
+    @app.post("/controls/changes/{proposal_id}/{verb}")
+    def decide_change(request: Request, proposal_id: str, verb: str, session: Session = None,
+                      csrf: Annotated[str, Form()] = "", reason: Annotated[str, Form()] = "") -> Response:
+        user = current(session, admin=True)
+        check_csrf(user, csrf)
+        if verb not in {"publish", "withdraw"}:
+            raise HTTPException(404)
+        try:
+            if verb == "publish":
+                gw.approvers.publish(user.tenant_id, proposal_id, approver=user.principal, reason=reason)
+            else:
+                gw.approvers.withdraw(user.tenant_id, proposal_id, by=user.principal, reason=reason)
+        except ValueError as exc:
+            return controls_page(request, user, 400, error=str(exc))
+        raise _Redirect(f"/controls?done={'limit_published' if verb == 'publish' else 'withdrawn'}")
 
     @app.post("/controls/kill")
     def kill(request: Request, session: Session = None, csrf: Annotated[str, Form()] = "",
@@ -733,8 +773,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
         check_csrf(user, csrf)
         known = {p.action.name for p in gw.policies(user.tenant_id)} | {"*"}
         if action not in known or not reason.strip():
-            return render(request, "controls.html", user, 400, actions=sorted(known - {"*"}),
-                          killed=gw.killed(user.tenant_id), error="Pick an action and give a reason.")
+            return controls_page(request, user, 400, error="Pick an action and give a reason.")
         if on == "1":
             gw.kill(user.tenant_id, action, by=user.principal, reason=reason)
         else:

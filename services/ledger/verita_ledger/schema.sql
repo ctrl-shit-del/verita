@@ -104,6 +104,23 @@ CREATE TABLE IF NOT EXISTS published_policies (
     published_at  timestamptz NOT NULL DEFAULT now(),
     UNIQUE (tenant_id, action, version)
 );
+-- Approval limits: one row per published version, and the changes waiting for a second person.
+CREATE TABLE IF NOT EXISTS approver_settings (
+    tenant_id     text NOT NULL,
+    version       integer NOT NULL,
+    doc           jsonb NOT NULL,
+    published_by  text NOT NULL,
+    published_at  timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, version)
+);
+CREATE TABLE IF NOT EXISTS approver_proposals (
+    tenant_id   text NOT NULL,
+    id          text NOT NULL,
+    status      text NOT NULL,
+    doc         jsonb NOT NULL,
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, id)
+);
 CREATE TABLE IF NOT EXISTS policy_proposals (
     tenant_id   text NOT NULL,
     id          text NOT NULL,
@@ -116,7 +133,8 @@ CREATE TABLE IF NOT EXISTS policy_proposals (
 DO $$
 DECLARE t text;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['kill_switch', 'governance_epoch', 'published_policies', 'policy_proposals'] LOOP
+    FOREACH t IN ARRAY ARRAY['kill_switch', 'governance_epoch', 'published_policies', 'policy_proposals',
+                             'approver_settings', 'approver_proposals'] LOOP
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON %I', t);
         EXECUTE format(
@@ -126,6 +144,6 @@ BEGIN
 END $$;
 
 GRANT SELECT, INSERT, DELETE ON kill_switch TO verita_app;
-GRANT SELECT, INSERT, UPDATE ON governance_epoch, policy_proposals TO verita_app;
-GRANT SELECT, INSERT ON published_policies TO verita_app;  -- history is append-only
+GRANT SELECT, INSERT, UPDATE ON governance_epoch, policy_proposals, approver_proposals TO verita_app;
+GRANT SELECT, INSERT ON published_policies, approver_settings TO verita_app;  -- history is append-only
 GRANT USAGE ON SEQUENCE published_policies_seq_seq TO verita_app;

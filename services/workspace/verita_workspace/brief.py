@@ -51,6 +51,11 @@ EVENT_LABEL = {
     "kill_switch_off": "Kill switch off",
     "policy_proposed": "Policy change proposed",
     "policy_published": "Policy published",
+    "limits_seeded": "First approval limits set from configuration",
+    "limit_proposed": "Approval limit change proposed",
+    "limit_published": "Approval limit changed",
+    "limit_refused": "Approval limit change refused",
+    "limit_withdrawn": "Approval limit change withdrawn",
     "autonomy_reviewed": "Automatic decision reviewed",
     "autonomy_alarm": "Autonomy alarm",
 }

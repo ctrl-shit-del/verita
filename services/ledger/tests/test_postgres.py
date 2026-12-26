@@ -15,6 +15,7 @@ import psycopg
 import pytest
 
 from verita_gateway import (
+    ApproverError,
     DecisionRequest,
     ExecutionResult,
     Gateway,
@@ -24,7 +25,13 @@ from verita_gateway import (
     TokenVerifier,
     verify_chain,
 )
-from verita_ledger import PostgresEvidenceStore, PostgresNonceStore, PostgresRequestStore, migrate
+from verita_ledger import (
+    PostgresEvidenceStore,
+    PostgresGovernanceStore,
+    PostgresNonceStore,
+    PostgresRequestStore,
+    migrate,
+)
 
 ADMIN = os.environ.get("VERITA_TEST_ADMIN_DSN", "postgresql://verita@/verita?host=/tmp&port=5433")
 APP = os.environ.get("VERITA_TEST_APP_DSN", "postgresql://verita_app:verita_app@/verita?host=/tmp&port=5433")
@@ -250,3 +257,58 @@ def test_index_covers_exactly_the_holding_states() -> None:
     with psycopg.connect(ADMIN) as conn:
         row = conn.execute("SELECT indexdef FROM pg_indexes WHERE indexname = 'requests_one_open_per_target'").fetchone()
     assert row and set(re.findall(r"'([a-z_]+)'", row[0])) == {s.value for s in HOLDING_STATES}
+
+
+# ---- approval limits -----------------------------------------------------------------------
+def limit_gateway(t: str, seed: dict[str, float] | None = None) -> Gateway:
+    signer = TokenSigner()
+    return Gateway(registries={t: PolicyRegistry()}, store=PostgresRequestStore(APP),
+                   evidence=PostgresEvidenceStore(APP), signer=signer, approval_limits=seed,
+                   verifier=TokenVerifier(signer.public_key, PostgresNonceStore(APP)),
+                   governance=PostgresGovernanceStore(APP))
+
+
+def test_a_limit_change_reaches_other_servers_and_survives_a_restart() -> None:
+    t = tenant()
+    a, b = limit_gateway(t, {"maya": 100}), limit_gateway(t, {"maya": 100})
+    assert b.approvers.settings(t).limits == {"maya": 100}
+    p = a.approvers.propose_limit(t, "maya", 500, proposer="ravi", note="x")
+    assert b.approvers.publish(t, p.id, approver="neha", reason="ok").version == 2
+    assert a.approvers.settings(t).limits == {"maya": 500}
+    restarted = limit_gateway(t, {"maya": 9_999_999})  # changed configuration is ignored now
+    assert restarted.approvers.settings(t).limits == {"maya": 500}
+    kinds = [r.kind for r in PostgresEvidenceStore(APP).records(t)]
+    assert kinds.count("limits_seeded") == 1 and kinds[-1] == "limit_published"
+
+
+def test_one_proposal_published_by_many_at_once_counts_once() -> None:
+    t, n = tenant(), 8
+    gateways = [limit_gateway(t, {"maya": 100}) for _ in range(n)]
+    p = gateways[0].approvers.propose_limit(t, "maya", 500, proposer="ravi", note="x")
+    start, results = threading.Barrier(n), []
+
+    def publish(i: int) -> None:
+        start.wait()
+        try:
+            results.append(gateways[i].approvers.publish(t, p.id, approver=f"admin{i}", reason="ok").version)
+        except ApproverError:
+            results.append(0)
+
+    threads = [threading.Thread(target=publish, args=(i,)) for i in range(n)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert sorted(results) == [0] * (n - 1) + [2]
+
+
+def test_limits_are_isolated_per_tenant_and_history_is_append_only() -> None:
+    t, other = tenant(), tenant()
+    g = limit_gateway(t, {"maya": 100})
+    g.approvers.propose_limit(t, "maya", 500, proposer="ravi", note="x")
+    with psycopg.connect(APP) as conn:
+        conn.execute("SELECT set_config('verita.tenant_id', %s, true)", (other,))
+        for table in ("approver_settings", "approver_proposals"):
+            assert conn.execute(f"SELECT 1 FROM {table} WHERE tenant_id = %s", (t,)).fetchone() is None
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            conn.execute("UPDATE approver_settings SET doc = '{}'")

@@ -20,6 +20,7 @@ Part of [Verita](https://github.com/ctrl-shit-del/verita); usable on its own in 
 - **Exactly-once execution.** Compare-and-set state transitions, mandatory idempotency
   keys, a fresh-state re-check before every write, and a kill switch.
 - **Approval limits.** `Gateway(approval_limits={"maya@acme": 15000})` caps what a person can approve on any route.
+  Those are the first limits; after that two people change them with `gateway.approvers`, without a restart.
   Policies that handle money declare `amount_arg` (and `amount_unit: paise` if needed), or they don't load.
 - **Evidence.** Per-tenant hash chain; payloads stored beside it so personal data can be
   erased without breaking verification; signed checkpoints catch a rewritten history.

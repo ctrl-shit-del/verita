@@ -416,3 +416,25 @@ def test_closing_needs_an_outcome_a_reason_and_csrf(st: Stack) -> None:
     for what in ("reconcile", "check"):
         assert neha.post(f"{WS}/requests/{rid}/{what}", data={"csrf": "x"}).status_code == 403
     assert st.world.gateway.get(TENANT, rid).state is RequestState.NEEDS_RECONCILIATION
+
+
+# ---- approval limits -------------------------------------------------------------------------
+def test_two_admins_change_a_limit_from_the_controls_page(st: Stack) -> None:
+    rid = approval_request(st)  # 20,000; Maya's limit is 15,000
+    maya, ravi, neha = login(st, "rev-maya-dev"), login(st, "adm-ravi-dev"), login(st, "adm-neha-dev")
+    page = ravi.get(f"{WS}/controls").text
+    assert "maya@acme" in page and "15,000" in page
+    form = {"csrf": csrf(page), "who": "maya@acme", "note": "covers for the lead"}
+    for bad in ({}, {"limit": "abc"}, {"limit": "nan"}, {"limit": "5", "unlimited": "1"}):
+        assert ravi.post(f"{WS}/controls/limits", data={**form, **bad}).status_code == 400
+    page = ravi.post(f"{WS}/controls/limits", data={**form, "limit": "25,000"}).text
+    assert "A second admin must publish it" in page and "You proposed this" in page
+    pid = re.search(r"/controls/changes/(al_[0-9a-f]+)/withdraw", page).group(1)  # type: ignore[union-attr]
+    url = f"{WS}/controls/changes/{pid}/publish"
+    own = ravi.post(url, data={"csrf": csrf(page), "reason": "ship"})
+    assert own.status_code == 400 and "someone else has to publish" in own.text
+    assert maya.post(url, data={"csrf": "x", "reason": "me"}).status_code == 403  # not an admin
+    assert "Above your approval limit" in maya.get(f"{WS}/requests/{rid}").text
+    done = neha.post(url, data={"csrf": csrf(neha.get(f"{WS}/controls").text), "reason": "agreed"})
+    assert "It applies from now on" in done.text and "25,000" in done.text
+    assert "Approve and run" in maya.get(f"{WS}/requests/{rid}").text

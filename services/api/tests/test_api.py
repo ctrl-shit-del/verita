@@ -184,12 +184,15 @@ def test_a_caller_can_report_an_unknown_outcome(env) -> None:  # type: ignore[no
     assert r.json()["state"] == "needs_reconciliation" and decide(client, 300)["repeat"]
 
 
-def test_limits_come_from_the_key_or_the_person_and_the_lowest_wins() -> None:
-    from verita_api.config import approval_limits
+def test_first_limits_are_per_tenant_and_the_lowest_wins() -> None:
+    from verita_api.config import first_limits
 
-    keys = [{"principal": "Maya@acme", "approval_limit": 15000}, {"principal": "maya@acme"}, {"principal": "neha@acme"}]
-    assert approval_limits(keys, "") == {"maya@acme": 15000}
-    assert approval_limits(keys, '{"maya@acme": 50000, "ravi@acme": 900}') == {"maya@acme": 15000, "ravi@acme": 900}
+    cfg = {"tenants": {"acme": "x", "globex": "y"}, "keys": [
+        {"tenant": "acme", "principal": "Maya@acme", "approval_limit": 15000},
+        {"tenant": "acme", "principal": "maya@acme"}, {"tenant": "globex", "principal": "bo@globex"}]}
+    assert first_limits(cfg, "") == {"acme": {"maya@acme": 15000}, "globex": {}}
+    assert first_limits(cfg, '{"maya@acme": 50000, "ravi@acme": 900}')["acme"] == {"maya@acme": 15000,
+                                                                                    "ravi@acme": 900}
 
 
 def test_configured_limits_reach_the_gateway(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -203,4 +206,4 @@ def test_configured_limits_reach_the_gateway(tmp_path: Path, monkeypatch: pytest
     for name in ("VERITA_DSN", "VERITA_APPROVAL_LIMITS", "VERITA_SIGNING_KEY"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("VERITA_CONFIG", str(cfg))
-    assert build_settings().gateway._limits == {"maya@acme": 15000}
+    assert build_settings().gateway.approvers.settings("acme").limits == {"maya@acme": 15000}

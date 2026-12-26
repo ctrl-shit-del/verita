@@ -108,6 +108,8 @@ It opens or joins a case for a payment in their own ledger and replies from a te
 - Approval limits belong to the person and are checked in the gateway, so they hold in the workspace, the API and the
   MCP proxy alike. Refusals are in evidence. An amount that can't be read needs an approver without a limit, and a
   policy that handles money won't load unless it says which argument is the amount.
+- Changing a limit takes two admins, is recorded in evidence and applies on every server at once. Nobody can publish a
+  change that raises their own limit. If the limits can't be read, nobody can approve.
 - The person who requests an action can never approve it; policy changes need two people.
 - Compensation is computed from the regulation table; any other amount escalates.
 - Tenants are isolated with Postgres row-level security.
@@ -155,8 +157,8 @@ providers. For running Verita yourself:
 
 | Setting | What |
 | --- | --- |
-| `VERITA_CONFIG` | API keys and their scopes (agent, verifier, reviewer, admin), with an optional `approval_limit` per key |
-| `VERITA_APPROVAL_LIMITS` | Approval limits per person, in rupees; where a key also sets one, the lower wins |
+| `VERITA_CONFIG` | API keys and their scopes (agent, verifier, reviewer, admin), with an optional first `approval_limit` per key |
+| `VERITA_APPROVAL_LIMITS` | First approval limits per person, in rupees; where a key also sets one, the lower wins. Later changes are made on the Controls page, and both settings are then ignored |
 | `GEMINI_MODEL` | Pin to `gemini-3.5-flash-lite`; some newer free models hang |
 | `VERITA_WORKSPACE_SECRET` | Signs workspace cookies; required in production |
 | `VERITA_DSN` | Postgres for the stores; in-memory without it |
@@ -177,7 +179,7 @@ action:
 
 ### Upgrading an existing deployment
 
-- Re-run the ledger migration: it adds a column and a unique index to requests.
+- Re-run the ledger migration: it adds a column and a unique index to requests, and tables for approval limits.
 - Add `amount_arg` to your own policy files that move money, or the server won't start.
 - Republish refund, reversal and compensation policies that were published from the workspace before
   this release. Until then the one-open-request rule doesn't cover them and reviewers with a limit
@@ -238,7 +240,6 @@ Production entry points: `uvicorn verita_api.main:app` (decision API) and
 - Real file formats from payments-ops partners, Razorpay test-mode settlement reports, and a UDIR
   adapter written to the published spec
 - Tell customers in their own channel when their dispute is resolved
-- Approval limits in governed storage, changed by two people and recorded in evidence
 - A break-glass approver for teams with only one reviewer above the limit
 - Suggest "it didn't happen" once a provider's settlement window has passed
 - Provider status checks for helpdesk writes, partner disputes and MCP tools
