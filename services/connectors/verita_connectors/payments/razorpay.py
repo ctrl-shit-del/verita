@@ -25,7 +25,7 @@ from typing import Any
 
 import httpx
 
-from verita_gateway import ExecutionResult
+from verita_gateway import ExecutionResult, ProviderCheck
 
 try:  # Starlette's TestClient is built on httpx2; production uses httpx.
     import httpx2
@@ -35,6 +35,7 @@ except ImportError:  # pragma: no cover
     _TRANSPORT_ERRORS = (httpx.TransportError,)
 
 API_BASE = "https://api.razorpay.com"
+_PAGE = 100  # the most Razorpay returns at once
 _IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9_-]{10,}$")
 
 
@@ -114,6 +115,28 @@ class RazorpayRefundConnector:
             return ExecutionResult(ok=False, error=f"razorpay_rejected: {desc}", outcome_unknown=unsure)
         return ExecutionResult(ok=False, error=f"razorpay_unavailable after {self._max_attempts} attempts: {last}",
                                outcome_unknown=unsure)
+
+    def check(self, action: str, args: dict[str, Any], idempotency_key: str) -> ProviderCheck | None:
+        """Look for the refund this attempt would have created, by the key stored in its notes. Read only."""
+        payment_id = str(args.get("payment_id", ""))
+        if action != "refund_payment" or not re.fullmatch(r"pay_[A-Za-z0-9]+", payment_id):
+            return None
+        try:
+            resp = self._client.get(f"{self._base}/v1/payments/{payment_id}/refunds", params={"count": _PAGE},
+                                    headers={"Authorization": self._auth})
+        except _TRANSPORT_ERRORS as exc:
+            return ProviderCheck(found=None, detail=f"network: {type(exc).__name__}")
+        if resp.status_code != 200:
+            return ProviderCheck(found=None, detail=f"http {resp.status_code}")
+        items = resp.json().get("items", [])
+        for r in items:
+            notes = r.get("notes")  # Razorpay sends [] when there are none
+            if isinstance(notes, dict) and notes.get("verita_request") == idempotency_key:
+                failed = r.get("status") == "failed"  # created, but the bank refused it: no money moved
+                return ProviderCheck(found=not failed, reference=str(r["id"]), detail=str(r.get("status", "")))
+        if len(items) >= _PAGE:
+            return ProviderCheck(found=None, detail="too many refunds on this payment to be sure")
+        return ProviderCheck(found=False, detail="no refund with this request's key")
 
 
 # ---- webhooks ----------------------------------------------------------------------------

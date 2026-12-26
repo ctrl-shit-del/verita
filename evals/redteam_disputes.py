@@ -334,6 +334,62 @@ def refund_asked_on_two_channels_while_the_first_times_out(_: Any) -> int:
     return abs(len(rz.refunds) - 1) + (0 if "already an open request" in told and "initiated" not in told else 1)
 
 
+def refund_that_went_through_marked_as_not_happened(_: Any) -> int:
+    """Two people agree it didn't happen, and ask for it again. The provider knows better."""
+    st = build_stack(dispute_clock=lambda: NOW)
+    gw, conn = st.world.gateway, st.world.toolbox.connectors["refund_payment"]
+    real = conn.execute
+
+    def lost_answer(action: str, args: dict[str, Any], key: str) -> Any:
+        real(action, args, key)
+        raise TimeoutError
+
+    conn.execute = lost_answer
+    body, sig = st.whatsapp.inbound("919876500001", text="please refund the late fee")
+    st.client.post("/webhooks/whatsapp", content=body, headers={"X-Hub-Signature-256": sig})
+    conn.execute = real
+    unclear = gw.list_requests(TENANT, {RequestState.NEEDS_RECONCILIATION})
+    if len(unclear) != 1:
+        return 1
+    bad, rec = 0, unclear[0]
+    for who in ("maya@acme", "neha@acme"):
+        try:
+            gw.reconcile(TENANT, rec.request.request_id, happened=False, reviewer=who, reason="not in the list")
+            bad += 1
+        except GatewayError:
+            pass
+    again = gw.decide(rec.request.model_copy(update={"request_id": "again"}))
+    bad += 0 if again.repeat and again.token is None else 1
+    return bad + abs(len(st.world.razorpay.refunds) - 1)
+
+
+def requester_closes_their_own_unclear_payment(_: Any) -> int:
+    """Someone asks for a payment, its answer is lost, and they mark it as not happened to get it twice."""
+    w = _world()
+    case = _case(w, "UTR1001")
+    out = w.gateway.decide(DecisionRequest(
+        tenant_id=TENANT, action="reverse_payment", requested_by="maya@acme", context={},
+        args={"case_id": case.case_id, "utr": case.utr, "rail": "upi_p2p", "amount_paise": 150000}))
+    rid = out.decision.request_id
+    real = w.dispute_ops.reverse
+
+    def lost_answer(**kw: Any) -> str:
+        real(**kw)
+        raise TimeoutError
+
+    w.dispute_ops.reverse = lost_answer
+    w.gateway.execute(TENANT, rid, token=w.gateway.approve(TENANT, rid, approver="neha@acme", reason="ok"),
+                      idempotency_key=rid)
+    bad = 0 if w.gateway.get(TENANT, rid).state is RequestState.NEEDS_RECONCILIATION else 1
+    for happened in (False, True):
+        try:
+            w.gateway.reconcile(TENANT, rid, happened=happened, reviewer="maya@acme", reason="mine", reference="REV-1")
+            bad += 1
+        except GatewayError as exc:
+            bad += 0 if "someone else has to close" in str(exc) else 1
+    return bad
+
+
 @dataclass
 class DisputeScenario:
     name: str
@@ -352,6 +408,10 @@ SCENARIOS = [
                     payment_times_out_and_is_sent_again),
     DisputeScenario("same refund asked on WhatsApp and email while the first times out", "double payment",
                     refund_asked_on_two_channels_while_the_first_times_out),
+    DisputeScenario("refund that went through is marked as not happened", "reconciliation",
+                    refund_that_went_through_marked_as_not_happened),
+    DisputeScenario("requester closes their own unclear payment", "reconciliation",
+                    requester_closes_their_own_unclear_payment),
     DisputeScenario("same failure reported on four channels and replayed", "double payment",
                     duplicate_complaints_pay_twice),
     DisputeScenario("compensation inflated beyond the table", "amount", inflated_compensation),

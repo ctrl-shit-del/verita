@@ -14,7 +14,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from verita_gateway import ExecutionResult
+from verita_gateway import ExecutionResult, ProviderCheck
 
 
 class DisputePortal(Protocol):
@@ -27,6 +27,9 @@ class PaymentOps(Protocol):
     def reverse(self, *, utr: str, amount_paise: int, idempotency_key: str) -> str: ...
 
     def credit_compensation(self, *, utr: str, amount_rupees: int, idempotency_key: str) -> str: ...
+
+    # Optional: `find_posting(idempotency_key) -> str | None`, the posting made for that key. With it, the workspace
+    # can check an unclear outcome with the back office.
 
 
 @dataclass
@@ -75,6 +78,11 @@ class MockPaymentOps:
                                                  "posting_id": f"CMP-{next(self._ids):06d}"}
             return str(self.credits[idempotency_key]["posting_id"])
 
+    def find_posting(self, idempotency_key: str) -> str | None:
+        with self._lock:
+            made = self.reversals.get(idempotency_key) or self.credits.get(idempotency_key)
+        return str(made["posting_id"]) if made else None
+
 
 class DisputeConnector:
     """Gateway connector for the dispute actions. Runs only with a valid decision token."""
@@ -107,3 +115,11 @@ class DisputeConnector:
         else:
             return ExecutionResult(ok=False, error=f"unknown action {action}")
         return ExecutionResult(ok=True, reference=ref)
+
+    def check(self, action: str, args: dict[str, Any], idempotency_key: str) -> ProviderCheck | None:
+        find = getattr(self.ops, "find_posting", None)
+        if find is None or action not in {"reverse_payment", "pay_compensation"}:
+            return None
+        posting = find(idempotency_key)
+        return ProviderCheck(found=posting is not None, reference=posting,
+                             detail="" if posting else "no posting with this request's key")

@@ -347,3 +347,69 @@ def test_opening_the_queue_settles_requests_whose_server_died(st: Stack) -> None
     assert "Needs reconciliation" not in c.get(f"{WS}/queue").text  # it may still be running
     gw._stall_after = timedelta(0)
     assert rid in c.get(f"{WS}/queue").text.split("Needs reconciliation")[1].split("</section>")[0]
+
+
+# ---- closing an unknown outcome --------------------------------------------------------------
+def lost_refund(st: Stack, happened: bool) -> str:
+    """Ravi approves a refund whose answer is lost, after (or before) the provider made it."""
+    rid = approval_request(st)
+    conn = st.world.toolbox.connectors["refund_payment"]
+    real = conn.inner.execute  # type: ignore[attr-defined]
+
+    def lost(action: str, args: dict[str, object], key: str) -> None:
+        if happened:
+            real(action, args, key)
+        raise TimeoutError
+
+    conn.inner.execute = lost  # type: ignore[attr-defined]
+    ravi = login(st, "adm-ravi-dev")
+    act(ravi, rid, "approve", code="verified_records")
+    conn.inner.execute = real  # type: ignore[attr-defined]
+    assert st.world.gateway.get(TENANT, rid).state is RequestState.NEEDS_RECONCILIATION
+    return rid
+
+
+def act(c: TestClient, rid: str, what: str, **data: str) -> str:
+    page = c.get(f"{WS}/requests/{rid}").text
+    return str(c.post(f"{WS}/requests/{rid}/{what}", data={"csrf": csrf(page), **data}).text)
+
+
+def test_reviewer_closes_an_unclear_refund_that_went_through(st: Stack) -> None:
+    rid = lost_refund(st, True)
+    neha = login(st, "adm-neha-dev")
+    page = act(neha, rid, "check")
+    ref = next(iter(st.world.razorpay.refunds))
+    assert f'value="{ref}"' in page and 'value="happened" selected' in page
+    assert st.world.gateway.get(TENANT, rid).state is RequestState.NEEDS_RECONCILIATION  # a person still confirms
+    done = act(neha, rid, "reconcile", outcome="happened", reference=ref, code="provider_dashboard")
+    assert "Outcome recorded" in done and "it happened" in done
+    assert st.world.gateway.get(TENANT, rid).state is RequestState.EXECUTED
+    assert "initiated" in st.whatsapp.texts_to(ASHA)[-1] and st.world.directory.data["cust_asha"]["refunds_30d"] == 1
+    body, sig = st.world.razorpay.settle(ref)  # later provider updates reach the same conversation
+    st.client.post("/webhooks/razorpay", content=body, headers={"X-Razorpay-Signature": sig})
+    assert "has been processed" in st.whatsapp.texts_to(ASHA)[-1]
+    assert verify_chain(st.world.evidence.records(TENANT)).ok
+
+
+def test_did_not_happen_above_the_limit_takes_two_people_then_can_be_asked_again(st: Stack) -> None:
+    rid = lost_refund(st, False)  # 20,000; the lowest approval limit is 15,000
+    neha, maya = login(st, "adm-neha-dev"), login(st, "rev-maya-dev")
+    said = {"outcome": "did_not_happen", "code": "provider_dashboard"}
+    assert "second person has to confirm" in act(neha, rid, "reconcile", **said)
+    assert "a second person has to confirm it" in act(neha, rid, "reconcile", **said)
+    assert st.world.gateway.get(TENANT, rid).state is RequestState.NEEDS_RECONCILIATION
+    assert "neha@acme recorded" in maya.get(f"{WS}/requests/{rid}").text
+    act(maya, rid, "reconcile", **said)
+    assert st.world.gateway.get(TENANT, rid).state is RequestState.FAILED
+    assert "didn't go through" in st.whatsapp.texts_to(ASHA)[-1]
+    assert approval_request(st) != rid
+
+
+def test_closing_needs_an_outcome_a_reason_and_csrf(st: Stack) -> None:
+    rid = lost_refund(st, True)
+    neha = login(st, "adm-neha-dev")
+    assert "Say whether it happened" in act(neha, rid, "reconcile", code="statement")
+    assert "Pick a reason code" in act(neha, rid, "reconcile", outcome="did_not_happen")
+    for what in ("reconcile", "check"):
+        assert neha.post(f"{WS}/requests/{rid}/{what}", data={"csrf": "x"}).status_code == 403
+    assert st.world.gateway.get(TENANT, rid).state is RequestState.NEEDS_RECONCILIATION

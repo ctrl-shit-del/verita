@@ -291,20 +291,51 @@ class DisputeService:
                      error=result.error, detail=result.detail)
             self.store.save(case)
             return case
-        case.log("executed", action=action, reference=result.reference, by=by)
+        return self._executed(case, action, result.reference, by=by)
+
+    def _executed(self, case: Case, action: str, reference: str | None, *, by: str, on: date | None = None) -> Case:
+        case.log("executed", action=action, reference=reference, by=by)
         if action == Action.RAISE_PARTNER.value:
-            case.partner_reference = result.reference
+            case.partner_reference = reference
             case.status = CaseStatus.WAITING_ON_PARTNER
             self.store.save(case)
             return case
         status = CaseStatus.REJECTED if action == Action.REJECT.value else CaseStatus.RESOLVED
-        return self._resolve(case, status, f"{action}: {result.reference}", by=by)
+        return self._resolve(case, status, f"{action}: {reference}", by=by, on=on)
 
-    def _resolve(self, case: Case, status: CaseStatus, resolution: str, *, by: str) -> Case:
+    def after_reconcile(self, request_id: str, *, happened: bool, by: str) -> bool:
+        """A person settled an unknown outcome in the workspace: carry on from what really happened."""
+        rec = self.gateway.get(self.tenant_id, request_id)
+        case = self.store.get(self.tenant_id, str(rec.request.args.get("case_id", "")))
+        if case is None:
+            return False
+        action, reference = rec.request.action, rec.result.reference if rec.result else None
+        if action == "pay_compensation":
+            case.log("compensation", amount_rupees=rec.request.args.get("amount_rupees"), reference=reference,
+                     ok=happened, by=by)
+            self.store.save(case)
+            if not happened:
+                self._compensate(case)  # it is still owed; a new request goes through the policy again
+            return True
+        if case.request_id != request_id:
+            return False  # the case has moved on
+        if happened:  # the clock stops when the money moved, not when someone got round to checking
+            sent = rec.connector_called_at
+            today = self.tat.today(self.clock())
+            self._executed(case, action, reference, by=by, on=min(self.tat.today(sent), today) if sent else today)
+            return True
+        case.status = CaseStatus.OPEN
+        case.log("did_not_happen", action=action, by=by)
+        self.store.save(case)
+        self.refresh(case.case_id)  # back to a recommendation someone can submit again
+        return True
+
+    def _resolve(self, case: Case, status: CaseStatus, resolution: str, *, by: str, on: date | None = None) -> Case:
         case.status, case.resolution = status, resolution
+        case.resolved_on = on or self.tat.today(self.clock())
         if case.txn_date is not None:
             case.deadline = self.tat.deadline(case.rail, case.scenario, case.txn_date,
-                                              resolved_on=self.tat.today(self.clock()), now=self.clock())
+                                              resolved_on=case.resolved_on, now=self.clock())
         case.log("resolved", status=status.value, resolution=resolution, by=by)
         self.store.save(case)
         if (status is CaseStatus.RESOLVED and case.deadline and case.deadline.compensation_due > 0
@@ -366,5 +397,6 @@ class DisputeContextProvider:
         case.reconciliation = recon
         if case.txn_date is not None and request.action == "pay_compensation":
             case.deadline = svc.tat.deadline(case.rail, case.scenario, case.txn_date,
-                                             resolved_on=svc.tat.today(svc.clock()), now=svc.clock())
+                                             resolved_on=case.resolved_on or svc.tat.today(svc.clock()),
+                                             now=svc.clock())
         return svc.facts(case, request.requested_by)

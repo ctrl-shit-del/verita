@@ -19,10 +19,12 @@ from typing import Any
 from sandbox.simulated_model import SimulatedModel
 from sandbox.stack import build_stack
 from verita_agent import FunctionProvider, embedder_from_env, provider_from_env
+from verita_gateway import Sweeper
 
 stack = build_stack(provider_from_env(simulated=FunctionProvider(SimulatedModel())),
                     embedder=embedder_from_env())
 app = stack.app
+Sweeper(stack.world.gateway).start()
 
 
 @app.get("/dev/sms")

@@ -111,3 +111,31 @@ def test_failed_and_speed_changed_messages() -> None:
     assert slow and "5-7 working days" in (customer_message(slow) or "")
     failed = parse_refund_event(rz.settle(a.reference or "", "failed")[0])
     assert failed and "team has been alerted" in (customer_message(failed) or "")
+
+
+# ---- status check ------------------------------------------------------------------------
+def test_check_finds_the_refund_an_attempt_created() -> None:
+    conn, rz, _ = setup()
+    args = {"payment_id": "pay_A1", "amount": 400}
+    before = conn.check("refund_payment", args, KEY)
+    assert before is not None and before.found is False and rz.refunds == {}
+    conn.execute("refund_payment", args, "req_someone_else")
+    ref = conn.execute("refund_payment", args, KEY).reference
+    after = conn.check("refund_payment", args, KEY)
+    assert after is not None and after.found and after.reference == ref
+    rz.settle(str(ref), "failed")  # created, then refused by the bank: the money didn't move
+    failed = conn.check("refund_payment", args, KEY)
+    assert failed is not None and failed.found is False and failed.reference == ref
+
+
+def test_check_admits_when_it_cannot_tell() -> None:
+    _, rz, _ = setup()
+    wrong = RazorpayRefundConnector(rz.key_id, "nope", base_url="http://testserver", client=TestClient(build_app(rz)))
+    res = wrong.check("refund_payment", {"payment_id": "pay_A1"}, KEY)
+    assert res is not None and res.found is None and res.detail == "http 401"
+    rz.refunds = {f"r{i}": {"id": f"r{i}", "payment_id": "pay_A1", "notes": []} for i in range(100)}
+    conn = RazorpayRefundConnector(rz.key_id, rz.key_secret, base_url="http://testserver",
+                                   client=TestClient(build_app(rz)))
+    full = conn.check("refund_payment", {"payment_id": "pay_A1"}, KEY)
+    assert full is not None and full.found is None
+    assert conn.check("something_else", {}, KEY) is None

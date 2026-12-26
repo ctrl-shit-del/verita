@@ -152,6 +152,7 @@ class Case(BaseModel):
     request_id: str | None = None  # gateway request for the current action
     partner_reference: str | None = None
     resolution: str | None = None
+    resolved_on: date | None = None  # when the money moved, which can be before the case was closed
     history: list[dict[str, Any]] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))

@@ -195,3 +195,86 @@ def test_a_payment_with_an_unknown_outcome_is_not_sent_again(world) -> None:  # 
     world.dispute_ops.reverse = real
     again = world.disputes.submit(case.case_id)  # someone presses the button again
     assert again.request_id == case.request_id and len(sent) == 1 and world.dispute_ops.reversals == {}
+
+
+def unclear_reversal(world, happened: bool):  # type: ignore[no-untyped-def]
+    """The back office's answer is lost, after (or before) it moved the money."""
+    case = world.disputes.submit(open_case(world, "UTR1011").case_id)
+    ops = world.dispute_ops
+    real, posted = ops.reverse, ops.on_reversal
+
+    def lost(**kw):  # type: ignore[no-untyped-def]
+        if happened:
+            ops.on_reversal = None
+            real(**kw)
+        raise TimeoutError
+
+    ops.reverse = lost
+    case = world.disputes.decide(case.case_id, by="maya@acme", accept=True, reason="settlement shows R")
+    ops.reverse, ops.on_reversal = real, posted
+    return case
+
+
+def test_confirming_an_unclear_reversal_resolves_the_case_and_pays_compensation(world) -> None:  # type: ignore[no-untyped-def]
+    told = []
+    world.disputes.notify = lambda case, status: told.append(status)
+    case = unclear_reversal(world, True)
+    found = world.gateway.check_provider(TENANT, case.request_id, by="neha@acme")
+    assert found.found and found.reference.startswith("REV-")
+    world.gateway.reconcile(TENANT, case.request_id, happened=True, reviewer="neha@acme", reason="posting seen",
+                            reference=found.reference)
+    assert world.disputes.after_reconcile(case.request_id, happened=True, by="neha@acme")
+    done = world.disputes.get(case.case_id)
+    assert done.status is CaseStatus.RESOLVED and told == ["resolved"] and len(world.dispute_ops.reversals) == 1
+    assert [c["amount_rupees"] for c in world.dispute_ops.credits.values()] == [400] == [done.deadline.compensation_due]
+
+
+def test_an_unclear_reversal_that_never_happened_can_be_submitted_again(world) -> None:  # type: ignore[no-untyped-def]
+    case = unclear_reversal(world, False)
+    world.gateway.reconcile(TENANT, case.request_id, happened=False, reviewer="neha@acme", reason="no posting")
+    world.disputes.after_reconcile(case.request_id, happened=False, by="neha@acme")
+    assert world.disputes.get(case.case_id).status is CaseStatus.RECOMMENDED
+    again = world.disputes.submit(case.case_id)
+    assert again.request_id != case.request_id
+    world.disputes.decide(case.case_id, by="maya@acme", accept=True, reason="second try")
+    assert len(world.dispute_ops.reversals) == 1
+
+
+@pytest.mark.parametrize("happened", [True, False])
+def test_unclear_compensation_is_paid_exactly_once(world, happened: bool) -> None:  # type: ignore[no-untyped-def]
+    ops, real = world.dispute_ops, world.dispute_ops.credit_compensation
+
+    def lost(**kw):  # type: ignore[no-untyped-def]
+        if happened:
+            real(**kw)
+        raise TimeoutError
+
+    ops.credit_compensation = lost
+    case = world.disputes.submit(open_case(world, "UTR1011").case_id)
+    world.disputes.decide(case.case_id, by="maya@acme", accept=True, reason="settlement shows R")
+    ops.credit_compensation = real
+    rid = world.gateway.list_requests(TENANT, {RequestState.NEEDS_RECONCILIATION})[0].request.request_id
+    found = world.gateway.check_provider(TENANT, rid, by="neha@acme")
+    assert found.found is happened
+    world.gateway.reconcile(TENANT, rid, happened=happened, reviewer="neha@acme", reason="checked",
+                            reference=found.reference)
+    assert world.disputes.after_reconcile(rid, happened=happened, by="neha@acme")
+    assert len(ops.credits) == 1
+
+
+def test_compensation_counts_days_until_the_money_moved_not_until_someone_checked(world) -> None:  # type: ignore[no-untyped-def]
+    from datetime import UTC, timedelta
+
+    clock = world.disputes.clock
+    case = unclear_reversal(world, True)
+    moved_on = world.disputes.tat.today(clock())
+    world.gateway._store.transition(TENANT, case.request_id, {RequestState.NEEDS_RECONCILIATION},
+                                    RequestState.NEEDS_RECONCILIATION,
+                                    connector_called_at=clock().astimezone(UTC))
+    world.disputes.clock = lambda: clock() + timedelta(days=3)
+    ref = world.gateway.check_provider(TENANT, case.request_id, by="neha@acme").reference
+    world.gateway.reconcile(TENANT, case.request_id, happened=True, reviewer="neha@acme", reason="ok", reference=ref)
+    world.disputes.after_reconcile(case.request_id, happened=True, by="neha@acme")
+    done = world.disputes.get(case.case_id)
+    assert done.resolved_on == moved_on
+    assert [c["amount_rupees"] for c in world.dispute_ops.credits.values()] == [400]  # not 700

@@ -28,12 +28,14 @@ from .models import (
     EvidenceRecord,
     ExecutionResult,
     Policy,
+    ProviderCheck,
     RequestRecord,
     RequestState,
     RiskClass,
     Tier,
 )
 from .policy import CompiledPolicy, PolicyError, PolicyRegistry, compile_policy, load_policy_file, load_policy_text
+from .sweeper import Sweeper
 from .tokens import InMemoryNonceStore, TokenError, TokenSigner, TokenVerifier
 
 __all__ = [
@@ -61,10 +63,12 @@ __all__ = [
     "Policy",
     "PolicyError",
     "PolicyRegistry",
+    "ProviderCheck",
     "PublishedPolicy",
     "RequestRecord",
     "RequestState",
     "RiskClass",
+    "Sweeper",
     "Tier",
     "TokenError",
     "TokenSigner",

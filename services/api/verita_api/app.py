@@ -14,8 +14,10 @@ Execution modes:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Annotated, Any
 
@@ -31,6 +33,7 @@ from verita_gateway import (
     GatewayError,
     InvalidTransition,
     NotFound,
+    Sweeper,
     Tier,
     TokenError,
     verify_chain,
@@ -53,6 +56,7 @@ class Settings:
     evidence: EvidenceStore
     api_keys: dict[str, ApiKey] = field(default_factory=dict)  # sha256(key) -> ApiKey
     token_ttl_seconds: int = 300
+    sweep_seconds: float = 60  # how often unfinished requests are settled; 0 turns it off
 
 
 def hash_key(raw: str) -> str:
@@ -108,8 +112,17 @@ class KillIn(BaseModel):
 
 
 def create_app(settings: Settings) -> FastAPI:
-    app = FastAPI(title="Verita decision API", version="0.1.0")
     gw = settings.gateway
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        sweeper = Sweeper(gw, settings.sweep_seconds).start()
+        try:
+            yield
+        finally:
+            sweeper.stop()
+
+    app = FastAPI(title="Verita decision API", version="0.1.0", lifespan=lifespan)
 
     def auth(scope: str) -> Any:
         def dep(authorization: Annotated[str | None, Header()] = None) -> ApiKey:

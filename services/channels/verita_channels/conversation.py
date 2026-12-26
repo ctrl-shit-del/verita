@@ -110,6 +110,9 @@ EMAIL_UNVERIFIED = ("Thanks for your email. We couldn't confirm it really came f
                     "look at your account over email this time. Please reply from your usual mail app, message us "
                     "on WhatsApp from your registered number, or chat with us after logging in on our website.")
 
+RECONCILED_DONE = "We've checked, and your earlier request did go through."
+RECONCILED_NOT_DONE = ("We've checked, and your earlier request didn't go through, so nothing was changed. "
+                       "If you still need it, please ask again.")
 REVIEW_DECLINED = ("Our team reviewed your request and couldn't approve it this time. They'll follow up with the "
                    "details, and you can reply here if you have questions.")
 
@@ -243,6 +246,18 @@ class ConversationService:
         self.outboxes[target[0]].deliver(target[1], msg, proactive=True)
         return True
 
+    def on_reconciled(self, request_id: str, *, happened: bool) -> bool:
+        """The team found out what really happened to an unclear attempt; tell the customer."""
+        target = self.store.target(request_id)
+        if target is None:
+            return False
+        rec = self.gateway.get(self.tenant_id, request_id)
+        if happened and rec.result and rec.result.reference:
+            self.store.watch(rec.result.reference, *target)  # later status changes reach the same conversation
+        text = (rec.decision.completion_message or RECONCILED_DONE) if happened else RECONCILED_NOT_DONE
+        self.outboxes[target[0]].deliver(target[1], OutMessage(text, meta={"request_id": request_id}), proactive=True)
+        return True
+
     # -- internals --
     def _conv(self, channel: str, user_key: str, customer_id: str) -> _Conv:
         loaded = self.store.load(channel, user_key)
@@ -261,8 +276,8 @@ class ConversationService:
 
     def _watch_executed(self, conv: _Conv, reply: AgentReply) -> None:
         for d in reply.decisions:
-            if d["state"] == RequestState.AWAITING_APPROVAL.value:
-                self.store.watch(d["request_id"], conv.channel, conv.user_key)  # the reviewer's answer comes back here
+            if d["state"] in {RequestState.AWAITING_APPROVAL.value, RequestState.NEEDS_RECONCILIATION.value}:
+                self.store.watch(d["request_id"], conv.channel, conv.user_key)  # the team's answer comes back here
             if d["state"] == RequestState.EXECUTED.value:
                 rec = self.gateway.get(self.tenant_id, d["request_id"])
                 if rec.result and rec.result.reference:

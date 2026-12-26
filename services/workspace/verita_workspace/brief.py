@@ -40,6 +40,10 @@ EVENT_LABEL = {
     "execution": "Execution",
     "blocked": "Blocked before running",
     "repeat_refused": "Asked again while open",
+    "provider_checked": "Checked with the provider",
+    "reconcile_proposed": "Recorded as not happened, needs a second person",
+    "reconcile_refused": "Closing refused",
+    "reconciled": "Outcome recorded",
     "token_rejected": "Token rejected",
     "external_status": "Provider status update",
     "kill_switch_on": "Kill switch on",
@@ -100,6 +104,10 @@ class CaseBrief:
         return self.state == RequestState.AWAITING_APPROVAL.value
 
     @property
+    def can_reconcile(self) -> bool:
+        return self.state == RequestState.NEEDS_RECONCILIATION.value
+
+    @property
     def can_reject(self) -> bool:
         return self.state in {RequestState.AWAITING_APPROVAL.value, RequestState.ESCALATED.value,
                               RequestState.AWAITING_STEP_UP.value}
@@ -152,6 +160,13 @@ def _event_detail(kind: str, payload: dict[str, Any] | None) -> str:
         result = payload.get("result", {})
         outcome = result.get("reference") or result.get("error") or result.get("detail") or ""
         return f"{payload.get('state', '')}: {outcome}".strip(": ")
+    if kind in {"reconcile_proposed", "reconcile_refused", "reconciled"}:
+        said = "it happened" if payload.get("happened") else "it did not happen"
+        return ": ".join(str(x) for x in (payload.get("reviewer"), said, payload.get("why") or payload.get("reason"))
+                         if x)
+    if kind == "provider_checked":
+        answer = {True: "it happened", False: "no record of it"}.get(payload["found"], "no answer")
+        return " ".join(str(x) for x in (answer, payload.get("reference") or "", payload.get("detail") or "") if x)
     if kind == "external_status":
         return ", ".join(f"{k}={v}" for k, v in payload.items() if k in {"provider", "event", "status"})
     return ", ".join(f"{k}={v}" for k, v in list(payload.items())[:4])

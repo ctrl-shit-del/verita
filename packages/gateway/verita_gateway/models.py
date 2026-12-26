@@ -174,6 +174,14 @@ HOLDING_STATES = frozenset({RequestState.AWAITING_STEP_UP, RequestState.AWAITING
                             RequestState.EXECUTING, RequestState.NEEDS_RECONCILIATION})
 
 
+class ProviderCheck(BaseModel):
+    """What the provider says about an attempt. `found` is None when it can't tell."""
+
+    found: bool | None
+    reference: str | None = None
+    detail: str = ""
+
+
 class ExecutionResult(BaseModel):
     ok: bool
     reference: str | None = None  # system-of-record id from the connector
@@ -194,6 +202,8 @@ class RequestRecord(BaseModel):
     caller_facts: dict[str, Any] = Field(default_factory=dict)
     idempotency_key: str | None = None  # of the execution attempt; a request only ever has one
     exclusive_key: str | None = None  # the target this request holds while it is open (ActionSpec.exclusive_on)
+    reconcile_first_by: str | None = None  # said "it did not happen"; a second person has to confirm
+    reconcile_first_reason: str | None = None
     connector_called_at: datetime | None = None  # stored just before the call, so a crash can be told apart
 
 

@@ -32,6 +32,7 @@ from .models import (
     Decision,
     DecisionRequest,
     ExecutionResult,
+    ProviderCheck,
     RequestRecord,
     RequestState,
     RiskClass,
@@ -57,6 +58,9 @@ class InvalidTransition(GatewayError):
 
 
 class Connector(Protocol):
+    """May also offer `check(action, args, idempotency_key) -> ProviderCheck | None`: a read that says whether that
+    attempt happened, or None if there is nothing to ask. Closing a reconciliation uses it."""
+
     def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult: ...
 
 
@@ -268,6 +272,9 @@ class Gateway:
         except Exception:
             return True
         return "*" in killed or action in killed
+
+    def tenants(self) -> list[str]:
+        return sorted(self._base)
 
     def _registry(self, tenant_id: str) -> PolicyRegistry | None:
         """File policies with published versions layered on top; reloads when another node publishes."""
@@ -484,7 +491,7 @@ class Gateway:
             prior_request, prior_result = prior
             if prior_request != request_id:
                 raise GatewayError("idempotency key was already used for a different request")
-            return prior_result
+            return self._store.get(tenant_id, request_id).result or prior_result  # a person may have settled it since
 
         rec = self._store.get(tenant_id, request_id)
         if rec.idempotency_key == idempotency_key:  # a retry whose first attempt was cut short
@@ -571,6 +578,71 @@ class Gateway:
             self._finish(rec, RequestState.NEEDS_RECONCILIATION, key,
                          ExecutionResult(ok=False, error="interrupted", outcome_unknown=True), "execution")
         return self._store.get(rec.request.tenant_id, rec.request.request_id)
+
+    # ---- reconciliation ------------------------------------------------------------
+    def check_provider(self, tenant_id: str, request_id: str, *, by: str) -> ProviderCheck | None:
+        """Ask the provider whether an unclear attempt happened. None: this connector can't be asked."""
+        rec = self._store.get(tenant_id, request_id)
+        ask = getattr(self._connectors.get(rec.decision.action), "check", None)
+        if ask is None or not rec.idempotency_key:
+            return None
+        try:
+            found: ProviderCheck | None = ask(rec.decision.action, rec.request.args, rec.idempotency_key)
+        except Exception as exc:
+            found = ProviderCheck(found=None, detail=f"check failed: {type(exc).__name__}")
+        if found is not None:
+            self._evidence.append(tenant_id, "provider_checked", request_id, {"by": by, **found.model_dump()})
+        return found
+
+    def reconcile(self, tenant_id: str, request_id: str, *, happened: bool, reviewer: str, reason: str,
+                  reference: str | None = None, second_reviewer: bool = False) -> RequestRecord:
+        """A person records what really happened to a request whose outcome was unknown.
+
+        The provider is asked again here, whatever the reviewer saw, and a contradiction is refused. "It did not
+        happen" frees the target for a new request, so it takes a second person when `second_reviewer` is set or the
+        provider should have been able to answer and couldn't. Until then the request stays as it is.
+        """
+        reason, reference = reason.strip(), (reference or "").strip()
+        rec = self._store.get(tenant_id, request_id)
+        if rec.state is not RequestState.NEEDS_RECONCILIATION:
+            raise InvalidTransition(f"request {request_id} is {rec.state.value}; there is nothing to reconcile")
+        if not reviewer or not reason:
+            raise GatewayError("closing this needs a named reviewer and a reason")
+        said = {"happened": happened, "reviewer": reviewer, "reason": reason, "reference": reference or None}
+
+        def refuse(why: str) -> GatewayError:
+            self._evidence.append(tenant_id, "reconcile_refused", request_id, {**said, "why": why})
+            return GatewayError(why)
+
+        if rec.request.requested_by == reviewer:
+            raise refuse("you made this request, so someone else has to close it")
+        if happened and not reference:
+            raise GatewayError("give the provider's reference for it")
+        check = self.check_provider(tenant_id, request_id, by=reviewer)
+        if check is not None and check.found is not None:
+            if check.found != happened:
+                raise refuse("the provider says it did happen" if check.found else "the provider has no record of it")
+            if happened and check.reference and check.reference != reference:
+                raise refuse("the provider has a different reference for it")
+        if not happened and (second_reviewer or (check is not None and check.found is None)):
+            if rec.reconcile_first_by == reviewer:
+                raise GatewayError("you already recorded this; a second person has to confirm it")
+            if rec.reconcile_first_by is None:
+                self._evidence.append(tenant_id, "reconcile_proposed", request_id, said)
+                return self._store.transition(tenant_id, request_id, {RequestState.NEEDS_RECONCILIATION},
+                                              RequestState.NEEDS_RECONCILIATION, reconcile_first_by=reviewer,
+                                              reconcile_first_reason=reason)
+            said["first_reviewer"] = rec.reconcile_first_by
+        result = (ExecutionResult(ok=True, reference=reference, detail={"reconciled_by": reviewer}) if happened
+                  else ExecutionResult(ok=False, error="did not happen", detail={"reconciled_by": reviewer}))
+        state = RequestState.EXECUTED if happened else RequestState.FAILED
+        self._evidence.append(tenant_id, "reconciled", request_id, {
+            **said, "state": state.value, "result": result.model_dump(mode="json")})
+        try:
+            return self._store.transition(tenant_id, request_id, {RequestState.NEEDS_RECONCILIATION}, state,
+                                          result=result)
+        except InvalidTransition as exc:
+            raise refuse("someone else closed this first") from exc
 
     def recheck(self, req: DecisionRequest, fresh_context: dict[str, Any]) -> Tier:
         try:

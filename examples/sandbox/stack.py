@@ -141,6 +141,13 @@ def build_stack(provider: ModelProvider | None = None, *, tenant: str = TENANT, 
     def on_review(tenant_id: str, request_id: str, approved: bool, token: str | None) -> bool:
         return service.on_review(request_id, approved=approved, token=token)
 
+    def on_reconciled(tenant_id: str, request_id: str, happened: bool) -> bool:
+        rec = world.gateway.get(tenant_id, request_id)
+        if happened and rec.request.action == "refund_payment" and hasattr(world.toolbox.connectors["refund_payment"],
+                                                                           "happened"):
+            world.toolbox.connectors["refund_payment"].happened(rec.request.args)
+        return service.on_reconciled(request_id, happened=happened)
+
     w = world
     copilot = Copilot(
         tenant_id=tenant, directory=w.directory, helpdesk=w.helpdesk, retriever=w.toolbox.knowledge, gateway=w.gateway,
@@ -164,7 +171,7 @@ def build_stack(provider: ModelProvider | None = None, *, tenant: str = TENANT, 
         autonomy_thresholds=Thresholds(min_samples=autonomy_samples),
         gateway=world.gateway, evidence=world.evidence, secret_key="workspace-secret-dev-only",
         api_keys={hash_key(k): ApiKey(tenant, who, frozenset(scopes)) for k, (who, scopes) in WORKSPACE_KEYS.items()},
-        proposal_store=_doc_store(pg_dsn), on_review=on_review,
+        proposal_store=_doc_store(pg_dsn), on_review=on_review, on_reconciled=on_reconciled,
         approval_limits={"maya@acme": 15000, "maya@acme.example": 15000},
         segment_by={"refund_payment": ["profile.standing"]},
         secure_cookies=False,

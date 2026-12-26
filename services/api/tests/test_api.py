@@ -162,3 +162,15 @@ def test_a_repeat_points_at_the_open_request(env) -> None:  # type: ignore[no-un
     a, b = decide(client, 1500), decide(client, 1500)
     assert not a["repeat"] and b["repeat"] and b["request_id"] == a["request_id"]
     assert b["tier"] == 3 and b["token"] is None and b["state"] == "awaiting_step_up"
+
+
+def test_the_api_sweeps_while_it_runs(env, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    import threading
+
+    client, _ = env
+    swept = threading.Event()
+    monkeypatch.setattr("verita_gateway.sweeper.Sweeper.run_once", lambda self: swept.set() or 0)
+    monkeypatch.setattr("random.uniform", lambda a, b: 0.0001)
+    with client:  # entering the client starts the app the way a server does
+        assert swept.wait(5)
+    assert not any(t.name == "verita-sweeper" for t in threading.enumerate())

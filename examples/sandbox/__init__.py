@@ -154,10 +154,17 @@ class HistoryUpdatingConnector:
     def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult:
         result: ExecutionResult = self.inner.execute(action, args, idempotency_key)
         if result.ok:
-            for c in self.directory.data.values():
-                if any(p["payment_id"] == args.get("payment_id") for p in c["payments"]):
-                    c["refunds_30d"] += 1
+            self.happened(args)
         return result
+
+    def check(self, action: str, args: dict[str, Any], idempotency_key: str) -> Any:
+        ask = getattr(self.inner, "check", None)
+        return ask(action, args, idempotency_key) if ask else None
+
+    def happened(self, args: dict[str, Any]) -> None:
+        for c in self.directory.data.values():
+            if any(p["payment_id"] == args.get("payment_id") for p in c["payments"]):
+                c["refunds_30d"] += 1
 
 
 @dataclass

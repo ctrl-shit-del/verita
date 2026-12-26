@@ -15,6 +15,7 @@ Security properties:
 from __future__ import annotations
 
 import hmac
+import logging
 import secrets
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -35,6 +36,7 @@ from verita_gateway import (
     NotFound,
     PolicyError,
     RequestState,
+    RiskClass,
     verify_chain,
 )
 from verita_gateway.evidence import EvidenceStore
@@ -43,6 +45,7 @@ from .brief import EVENT_LABEL, STATE_LABEL, build_brief, fmt
 from .proposals import ProposalBook, ProposalError, compile_candidate, run_replay
 
 HERE = Path(__file__).parent
+log = logging.getLogger("verita.workspace")
 COOKIE = "verita_ws"
 OIDC_COOKIE = "verita_ws_oidc"
 
@@ -51,6 +54,12 @@ APPROVE_CODES = {
     "duplicate_confirmed": "Duplicate or failed debit confirmed",
     "goodwill": "Within goodwill guidelines",
     "documents_checked": "Supporting documents checked",
+    "other": "Other (explain in the note)",
+}
+RECONCILE_CODES = {
+    "provider_dashboard": "Checked in the provider's dashboard",
+    "provider_support": "Confirmed by the provider's support",
+    "statement": "Checked against a statement or settlement file",
     "other": "Other (explain in the note)",
 }
 REJECT_CODES = {
@@ -64,6 +73,9 @@ FLASH = {
     "approved": "Approved. The action ran and the customer has been told.",
     "approved_nohook": "Approved. The agent will finish the action.",
     "rejected": "Rejected. The customer has been told the team will follow up.",
+    "reconciled": "Outcome recorded. The case and the customer have been updated.",
+    "reconciled_nohook": "Outcome recorded. Nobody was told automatically, so follow up with the customer.",
+    "reconcile_second": "Recorded. A second person has to confirm that it didn't happen.",
     "proposed": "Proposal saved with its replay report. A second admin must publish it.",
     "published": "Published. New decisions use this version from now on.",
     "withdrawn": "Proposal withdrawn.",
@@ -83,7 +95,16 @@ SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'",
     "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin", "Cache-Control": "no-store",
 }
+ReconcileHook = Callable[[str, str, bool], bool]  # (tenant, request_id, happened) -> handled
 ReviewHook = Callable[[str, str, bool, str | None], bool]  # (tenant, request_id, approved, token) -> handled
+
+
+def money(args: dict[str, Any]) -> float | None:
+    """The amount a request moves, whatever unit its arguments use."""
+    for name, unit in (("amount", 1), ("amount_rupees", 1), ("amount_paise", 100)):
+        if isinstance(value := args.get(name), int | float):
+            return value / unit
+    return None
 
 
 @dataclass
@@ -93,6 +114,8 @@ class WorkspaceSettings:
     api_keys: dict[str, ApiKey]
     secret_key: str
     on_review: ReviewHook | None = None
+    on_reconciled: ReconcileHook | None = None  # a person recorded what happened to an unclear request
+    reconcile_limit: float | None = None  # above this, "it did not happen" takes two people; default: lowest limit
     approval_limits: dict[str, float] = field(default_factory=dict)  # principal -> max amount they may approve
     segment_by: dict[str, list[str]] = field(default_factory=dict)  # action -> context paths for replay segments
     proposal_store: Any = None  # DocStore; in-memory when None, PostgresDocStore in production
@@ -287,8 +310,65 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
     def request_detail(request: Request, request_id: str, session: Session = None) -> HTMLResponse:
         user = current(session)
         rec, brief = brief_for(user, request_id)
+        if brief.can_reconcile:
+            return reconcile_page(request, user, request_id)
         return render(request, "request.html", user, b=brief, approve_codes=APPROVE_CODES, reject_codes=REJECT_CODES,
                       over_limit=limit_note(user, rec.request.args.get("amount")))
+
+    def needs_second(rec: Any) -> bool:
+        """"It did not happen" allows a second payment, so above the limit two people have to say it."""
+        compiled = gw.policy(rec.request.tenant_id, rec.request.action)
+        if compiled is not None and compiled.action.risk_class in {RiskClass.READ, RiskClass.REVERSIBLE}:
+            return False
+        limit = settings.reconcile_limit
+        if limit is None:
+            limit = min(settings.approval_limits.values(), default=None)
+        amount = money(rec.request.args)
+        return limit is not None and (amount is None or amount > limit)
+
+    def reconcile_page(request: Request, user: User, request_id: str, status: int = 200, **ctx: Any) -> HTMLResponse:
+        rec, brief = brief_for(user, request_id)
+        return render(request, "request.html", user, status, b=brief, approve_codes=APPROVE_CODES,
+                      reject_codes=REJECT_CODES, reconcile_codes=RECONCILE_CODES, second=needs_second(rec),
+                      first_by=rec.reconcile_first_by,
+                      over_limit=limit_note(user, rec.request.args.get("amount")), **ctx)
+
+    @app.post("/requests/{request_id}/check", response_class=HTMLResponse)
+    def check(request: Request, request_id: str, session: Session = None,
+              csrf: Annotated[str, Form()] = "") -> HTMLResponse:
+        user = current(session)
+        check_csrf(user, csrf)
+        brief_for(user, request_id)  # 404 when it isn't this tenant's
+        found = gw.check_provider(user.tenant_id, request_id, by=user.principal)
+        return reconcile_page(request, user, request_id, checked=True, check=found)
+
+    @app.post("/requests/{request_id}/reconcile")
+    def reconcile(request: Request, request_id: str, session: Session = None, csrf: Annotated[str, Form()] = "",
+                  outcome: Annotated[str, Form()] = "", reference: Annotated[str, Form()] = "",
+                  code: Annotated[str, Form()] = "", note: Annotated[str, Form()] = "") -> Response:
+        user = current(session)
+        check_csrf(user, csrf)
+        rec, _ = brief_for(user, request_id)
+        try:
+            if outcome not in {"happened", "did_not_happen"}:
+                raise ValueError("Say whether it happened.")
+            happened = outcome == "happened"
+            closed = gw.reconcile(user.tenant_id, request_id, happened=happened, reviewer=user.principal,
+                                  reason=reason_from(RECONCILE_CODES, code, note), reference=reference,
+                                  second_reviewer=needs_second(rec))
+        except (ValueError, GatewayError) as exc:
+            return reconcile_page(request, user, request_id, 400, error=str(exc))
+        if closed.state is RequestState.NEEDS_RECONCILIATION:
+            raise _Redirect(f"/requests/{request_id}?done=reconcile_second")
+        try:
+            if settings.disputes is not None and rec.request.channel == "disputes":
+                handled = settings.disputes.after_reconcile(request_id, happened=happened, by=user.principal)
+            else:
+                handled = bool(settings.on_reconciled and settings.on_reconciled(user.tenant_id, request_id, happened))
+        except Exception as exc:  # the outcome is recorded either way; a person has to do the rest
+            log.warning("reconcile follow-up failed: %s", type(exc).__name__)
+            handled = False
+        raise _Redirect(f"/requests/{request_id}?done={'reconciled' if handled else 'reconciled_nohook'}")
 
     def reason_from(codes: dict[str, str], code: str, note: str) -> str:
         if code not in codes:
