@@ -30,5 +30,11 @@
   </tbody>
 </table>
 {% else %}<p class="empty">No {{ show }} cases.</p>{% endif %}
+{% if unreadable %}
+<details class="card"><summary>{{ unreadable | length }} row{{ 's' if unreadable | length != 1 }} in the loaded files couldn't be read</summary>
+  <table class="list compact"><tbody>
+  {% for q in unreadable[:100] %}<tr><td>{{ q.source | replace('_', ' ') }}</td><td class="mono">{{ q.file }}#{{ q.line }}</td><td>{{ q.reason }}</td></tr>{% endfor %}
+  </tbody></table></details>
+{% endif %}
 <p class="fine">Sorted by deadline. Clocks follow the RBI Digital Payments – Customer Protection Directions, 2026 (stored as data in policies/regulatory).</p>
 {% endblock %}

@@ -18,16 +18,22 @@
       <table class="list compact matrix">
         <thead><tr><th>Source</th><th>Status</th><th class="num">Amount</th><th>Line</th></tr></thead>
         <tbody>
-        {% for src in ['ledger', 'gateway', 'switch', 'settlement'] %}
+        {% for src in ['ledger', 'gateway', 'switch', 'settlement'] + (['bank_statement'] if 'bank_statement' in r.statuses else []) %}
           {% set lines = r.records | selectattr('source', 'equalto', src) | list %}
           {% if lines %}{% for ln in lines %}
-          <tr><td>{{ src }}</td><td><span class="st st-{{ ln.status }}">{{ ln.status | replace('_', ' ') }}</span></td><td class="num">{{ (ln.amount_paise / 100) | fmt }}</td><td class="mono">{{ ln.file }}#{{ ln.line }}</td></tr>
+          <tr><td>{{ src | replace('_', ' ') }}</td><td><span class="st st-{{ ln.status }}">{{ ln.status | replace('_', ' ') }}</span></td><td class="num">{{ (ln.amount_paise / 100) | fmt }}</td><td class="mono">{{ ln.file }}#{{ ln.line }}{% if ln.also_in %} <span class="muted" title="{{ ln.also_in | join(', ') }}">+{{ ln.also_in | length }} same</span>{% endif %}</td></tr>
           {% endfor %}{% else %}
           <tr class="muted"><td>{{ src }}</td><td>missing</td><td></td><td></td></tr>
           {% endif %}
         {% endfor %}
         </tbody>
       </table>
+      {% if r.quarantined %}
+      <p class="note warn">{{ r.quarantined | length }} row{{ 's' if r.quarantined | length != 1 }} about this payment couldn't be read:</p>
+      <table class="list compact"><tbody>
+      {% for q in r.quarantined %}<tr><td>{{ q.source | replace('_', ' ') }}</td><td class="mono">{{ q.file }}#{{ q.line }}</td><td>{{ q.reason }}</td></tr>{% endfor %}
+      </tbody></table>
+      {% endif %}
       <p class="fine">{{ r.sources_agree }} of {{ r.sources_seen }} sources support this outcome. Each line links to its file and the file's SHA-256 in the evidence pack.</p>
     </div>
     {% endif %}

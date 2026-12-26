@@ -1,11 +1,13 @@
 """Reconciliation: establish what really happened to a payment from four independent systems.
 
-Sources, each normalised to a small status vocabulary:
+Files are read by the parsers in `parsers.py`, each into a small status vocabulary:
 - ledger      the institution's own books: debited | reversed
 - gateway     the payment gateway / PSP report: success | failed | pending
 - switch      the network response log (e.g. NPCI): success | failed | pending
 - settlement  the settlement file, the final word on whether the beneficiary got the money:
               credited | not_credited (for ATM: cash dispensed or not)
+- bank_statement  the institution's account at its bank: debited | credited. Shown as evidence; it can raise a
+              disagreement about the amount but never decides the outcome
 
 Records are matched by UTR, falling back to RRN. Every rule that decides the outcome has an id
 (RC-x) and lists the exact file lines it relied on, so the decision can be shown to an auditor.
@@ -14,109 +16,75 @@ Decisions are deterministic; no model is involved.
 
 from __future__ import annotations
 
-import csv
-import hashlib
-import io
-import json
-from collections.abc import Iterable
-from decimal import Decimal, InvalidOperation
+import re
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from .models import Finding, Outcome, Reconciliation, SourceRecord
-
-SWITCH_CODES = {"00": "success"}  # anything else is a decline, unless listed as deemed/pending
-SWITCH_PENDING = {"RB", "BT", "91", "U68"}  # timeouts and deemed-approved responses: outcome not final
-
-
-def _paise(value: str) -> int:
-    try:
-        return int((Decimal(value.strip()) * 100).to_integral_value())
-    except (InvalidOperation, AttributeError) as exc:
-        raise ValueError(f"bad amount: {value!r}") from exc
+from .formats import default_registry
+from .models import Finding, Outcome, QuarantinedRow, Reconciliation, SourceRecord
+from .parsers import FileRejected, Kind, ParserRegistry, SourceFile, label
 
 
-def _sha(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+@dataclass
+class LoadReport:
+    file: str
+    sha256: str
+    parser: str  # format id/version
+    loaded: int = 0
+    duplicates: int = 0  # lines another file (or an earlier line) already had
+    skipped: int = 0
+    quarantined: list[QuarantinedRow] = field(default_factory=list)
+    already_loaded: bool = False  # the same bytes were loaded before, under any name: nothing changed
 
 
 class Sources:
     """All loaded source lines, indexed by reference."""
 
-    def __init__(self) -> None:
+    def __init__(self, registry: ParserRegistry | None = None) -> None:
+        self.registry = registry or default_registry()
         self.records: list[SourceRecord] = []
+        self.quarantined: list[QuarantinedRow] = []
         self.files: dict[str, str] = {}  # file name -> sha256
+        self._reports: dict[str, LoadReport] = {}  # sha256 -> what loading it did
+        self._lines: dict[tuple[object, ...], SourceRecord] = {}
 
-    # ---- loaders --------------------------------------------------------------------
-    def _rows(self, name: str, data: bytes) -> Iterable[tuple[int, dict[str, str]]]:
-        self.files[name] = _sha(data)
-        reader = csv.DictReader(io.StringIO(data.decode("utf-8-sig")))
-        for i, row in enumerate(reader, start=2):  # line 1 is the header
-            yield i, {k.strip().lower(): (v or "").strip() for k, v in row.items() if k}
-
-    def load_ledger(self, name: str, data: bytes) -> int:
-        n = 0
-        for line, r in self._rows(name, data):
-            status = {"debit": "debited", "dr": "debited", "reversal": "reversed", "rev": "reversed"}.get(
-                r["status"].lower())
-            if status is None:
-                raise ValueError(f"{name}:{line}: unknown ledger status {r['status']!r}")
-            self.records.append(SourceRecord(source="ledger", utr=r["utr"], rrn=r.get("rrn", ""),
-                                             amount_paise=_paise(r["amount"]), status=status, at=r.get("posted_at", ""),
-                                             file=name, line=line, file_sha256=self.files[name], raw=r))
-            n += 1
-        return n
-
-    def load_gateway(self, name: str, data: bytes) -> int:
-        n = 0
-        for line, r in self._rows(name, data):
-            status = {"success": "success", "captured": "success", "failed": "failed", "failure": "failed",
-                      "pending": "pending", "deemed": "pending"}.get(r["status"].lower())
-            if status is None:
-                raise ValueError(f"{name}:{line}: unknown gateway status {r['status']!r}")
-            self.records.append(SourceRecord(source="gateway", utr=r["utr"], rrn=r.get("rrn", ""),
-                                             amount_paise=_paise(r["amount"]), status=status,
-                                             at=r.get("updated_at", ""), file=name, line=line,
-                                             file_sha256=self.files[name], raw=r))
-            n += 1
-        return n
-
-    def load_switch(self, name: str, data: bytes) -> int:
-        self.files[name] = _sha(data)
-        n = 0
-        for line, text in enumerate(data.decode("utf-8").splitlines(), start=1):
-            if not text.strip():
+    # ---- loading --------------------------------------------------------------------
+    def load(self, name: str, data: bytes, *, kind: Kind | None = None, format_id: str | None = None,
+             version: str | None = None) -> LoadReport:
+        """Load one file. All of it or none: a rejected file (`FileRejected`) leaves nothing behind. Loading the same
+        bytes again changes nothing."""
+        file = SourceFile(name, data)
+        if (before := self._reports.get(file.sha256)) is not None:
+            return LoadReport(before.file, file.sha256, before.parser, already_loaded=True)
+        if name in self.files:  # a corrected file under the old name: "file#line" must still mean one line
+            file = SourceFile(f"{name}@{file.sha256[:8]}", data)
+        parser, parsed = self.registry.parse(file, kind=kind, format_id=format_id, version=version)
+        report = LoadReport(file.name, file.sha256, label(parser), skipped=parsed.skipped,
+                            quarantined=parsed.quarantined)
+        for record in parsed.records:
+            key = (record.source, tuple(sorted((k, str(v)) for k, v in record.raw.items())))
+            if (first := self._lines.get(key)) is not None:
+                first.also_in.append(f"{record.file}#{record.line}")
+                report.duplicates += 1
                 continue
-            r = json.loads(text)
-            code = str(r["resp_code"]).upper()
-            status = SWITCH_CODES.get(code) or ("pending" if code in SWITCH_PENDING else "failed")
-            self.records.append(SourceRecord(source="switch", utr=str(r.get("utr", "")), rrn=str(r.get("rrn", "")),
-                                             amount_paise=_paise(str(r["amount"])), status=status,
-                                             at=str(r.get("ts", "")), file=name, line=line,
-                                             file_sha256=self.files[name], raw={k: str(v) for k, v in r.items()}))
-            n += 1
-        return n
+            self._lines[key] = record
+            self.records.append(record)
+            report.loaded += 1
+        self.quarantined += parsed.quarantined
+        self.files[file.name] = file.sha256
+        self._reports[file.sha256] = report
+        return report
 
-    def load_settlement(self, name: str, data: bytes) -> int:
-        n = 0
-        for line, r in self._rows(name, data):
-            status = {"c": "credited", "credited": "credited", "y": "credited", "r": "not_credited",
-                      "returned": "not_credited", "n": "not_credited"}.get(r["credit_status"].lower())
-            if status is None:
-                raise ValueError(f"{name}:{line}: unknown settlement status {r['credit_status']!r}")
-            self.records.append(SourceRecord(source="settlement", utr=r["utr"], rrn=r.get("rrn", ""),
-                                             amount_paise=_paise(r["amount"]), status=status,
-                                             at=r.get("settlement_date", ""), file=name, line=line,
-                                             file_sha256=self.files[name], raw=r))
-            n += 1
-        return n
-
-    def load_dir(self, folder: str | Path) -> None:
-        """Convenience for files named ledger*.csv, gateway*.csv, switch*.jsonl, settlement*.csv."""
+    def load_dir(self, folder: str | Path) -> tuple[list[LoadReport], list[FileRejected]]:
+        """Load every file in a folder, in name order. Rejected files are returned, not skipped silently."""
+        loaded, rejected = [], []
         for p in sorted(Path(folder).iterdir()):
-            loader = {"ledger": self.load_ledger, "gateway": self.load_gateway, "switch": self.load_switch,
-                      "settlement": self.load_settlement}.get(p.name.split("_")[0].split(".")[0])
-            if loader:
-                loader(p.name, p.read_bytes())
+            if p.is_file() and not p.name.startswith("."):
+                try:
+                    loaded.append(self.load(p.name, p.read_bytes()))
+                except FileRejected as exc:
+                    rejected.append(exc)
+        return loaded, rejected
 
     # ---- lookup ---------------------------------------------------------------------
     def for_reference(self, utr: str, rrn: str = "") -> list[SourceRecord]:
@@ -124,21 +92,35 @@ class Sources:
         return [x for x in self.records
                 if (u and x.utr.upper() == u) or (r and x.rrn and x.rrn.upper() == r)]
 
+    def quarantined_for(self, records: list[SourceRecord], utr: str, rrn: str = "") -> list[QuarantinedRow]:
+        """Unreadable rows that mention this payment anywhere in their text, by any reference it is known by."""
+        refs = {x.strip().upper() for x in (utr, rrn, *(r.utr for r in records), *(r.rrn for r in records))} - {""}
+        return [q for q in self.quarantined
+                if refs & {t.upper() for t in re.findall(r"[A-Za-z0-9_-]+", q.raw)}]
+
+    def reconcile(self, utr: str, rrn: str = "") -> Reconciliation:
+        records = self.for_reference(utr, rrn)
+        return reconcile(records, self.quarantined_for(records, utr, rrn))
+
 
 def _ref(r: SourceRecord) -> str:
     return f"{r.source}:{r.file}#{r.line}"
 
 
-def reconcile(records: list[SourceRecord]) -> Reconciliation:
+def reconcile(records: list[SourceRecord], quarantined: list[QuarantinedRow] | None = None) -> Reconciliation:
+    unreadable = quarantined or []
     by: dict[str, list[SourceRecord]] = {}
     for r in records:
         by.setdefault(r.source, []).append(r)
     latest = {s: rs[-1] for s, rs in by.items()}
     ledger = by.get("ledger", [])
+    statement = by.get("bank_statement", [])
     statuses = {s: (latest[s].status if s in latest else "missing")
                 for s in ("ledger", "gateway", "switch", "settlement")}
     if any(r.status == "reversed" for r in ledger):
         statuses["ledger"] = "reversed"
+    if statement:
+        statuses["bank_statement"] = statement[-1].status
     debit = next((r for r in ledger if r.status == "debited"), None)
     seen = sum(1 for s in statuses.values() if s != "missing")
 
@@ -148,8 +130,14 @@ def reconcile(records: list[SourceRecord]) -> Reconciliation:
         return Reconciliation(outcome=outcome, rule=rule, findings=findings, statuses=statuses, sources_seen=seen,
                               sources_agree=len({r.source for r in support}),
                               amount_paise=debit.amount_paise if debit else None, amount_mismatch=mismatch,
-                              records=records)
+                              records=records, quarantined=unreadable)
 
+    if unreadable and not any(r.status == "reversed" for r in ledger):
+        # The missing row could be the credit or the reversal, so nothing may run on the others alone.
+        unclear = result(Outcome.CONFLICT, "RC-10", "A row about this payment couldn't be read, so the sources are "
+                   "incomplete until someone checks it.", [])
+        unclear.findings[0].evidence = [f"{q.source}:{q.file}#{q.line}" for q in unreadable]
+        return unclear
     if debit is None:
         return result(Outcome.NOT_FOUND, "RC-0", "No debit for this reference in the ledger.", [])
     reversal = next((r for r in ledger if r.status == "reversed"), None)

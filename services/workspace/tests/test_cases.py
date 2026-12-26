@@ -51,6 +51,17 @@ def test_case_list_is_sorted_by_deadline_with_compensation(st: Stack) -> None:
     assert "4d late · ₹400" in page and "₹400" in page and "due today" in page
 
 
+def test_unreadable_rows_are_shown_on_the_case_and_the_list(st: Stack) -> None:
+    st.world.disputes.sources.load("late.csv", b"utr,rrn,amount,credit_status,settlement_date\n"
+                                               b"UTR1001,,1500.00,<b>?</b>,\n")
+    cid = open_case(st, "UTR1001")
+    c = login(st, "rev-maya-dev")
+    page = c.get(f"{WS}/cases/{cid}").text
+    assert "couldn&#39;t be read" in page or "couldn't be read" in page
+    assert "late.csv#2" in page and "&lt;b&gt;?" in page and "<b>?" not in page and "RC-10" in page
+    assert "late.csv#2" in c.get(f"{WS}/cases").text
+
+
 def test_case_page_shows_matrix_clock_citation_and_lets_a_person_decide(st: Stack) -> None:
     cid = open_case(st, "UTR1001")
     c = login(st, "rev-maya-dev")

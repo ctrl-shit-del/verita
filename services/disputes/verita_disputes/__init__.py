@@ -9,6 +9,7 @@ from .models import (
     Complaint,
     Deadline,
     Outcome,
+    QuarantinedRow,
     Rail,
     Recommendation,
     Reconciliation,
@@ -16,14 +17,16 @@ from .models import (
     SourceRecord,
     amount_band,
 )
+from .parsers import AmbiguousFormat, FileRejected, Kind, ParserRegistry, UnknownFormat, VersionMismatch
 from .partners import DisputeConnector, MockDisputePortal, MockPaymentOps
-from .recon import Sources, reconcile
+from .recon import LoadReport, Sources, reconcile
 from .service import ENGINE, DisputeContextProvider, DisputeError, DisputeService, recommend
 from .store import AuditRecord, AuditSample, InMemoryCaseStore, PostgresCaseStore, ShadowRecord, migrate
 
 __all__ = [
     "ENGINE",
     "Action",
+    "AmbiguousFormat",
     "AuditConfig",
     "AuditError",
     "AuditRecord",
@@ -37,11 +40,16 @@ __all__ = [
     "DisputeContextProvider",
     "DisputeError",
     "DisputeService",
+    "FileRejected",
     "InMemoryCaseStore",
+    "Kind",
+    "LoadReport",
     "MockDisputePortal",
     "MockPaymentOps",
     "Outcome",
+    "ParserRegistry",
     "PostgresCaseStore",
+    "QuarantinedRow",
     "Rail",
     "Recommendation",
     "Reconciliation",
@@ -51,6 +59,8 @@ __all__ = [
     "Sources",
     "TatRule",
     "TatTable",
+    "UnknownFormat",
+    "VersionMismatch",
     "amount_band",
     "migrate",
     "recommend",

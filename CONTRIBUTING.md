@@ -37,5 +37,6 @@ make live-check           # optional: real providers, using the keys in your .en
 
 ## Sharing file formats
 
-Open an issue with the "File format" template. Please anonymise: replace UTRs, RRNs, account
+[docs/parsers.md](docs/parsers.md) shows how to add a bank's layout yourself. Or open an issue with the
+"File format" template. Please anonymise: replace UTRs, RRNs, account
 numbers, names and amounts with realistic fakes, and keep the column layout, codes and quirks.

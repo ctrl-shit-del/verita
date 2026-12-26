@@ -129,7 +129,7 @@ def test_bad_references_open_nothing_and_explain(st: Stack) -> None:
 
 
 def test_ledger_decides_the_rail_and_spaces_are_ignored(st: Stack) -> None:
-    st.world.disputes.sources.load_ledger("real.csv", (
+    st.world.disputes.sources.load("real.csv", (
         b"txn_id,utr,customer_id,amount,status,posted_at,rail\n"
         b"R1,412345678901,cust_asha,99.50,DEBIT,2026-12-24T09:00:00+05:30,upi_p2m\n"
         b"R2,412345678902,cust_asha,10.00,DEBIT,2026-12-24T09:00:00+05:30,\n"))

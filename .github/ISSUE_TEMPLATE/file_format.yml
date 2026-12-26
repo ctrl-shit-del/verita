@@ -2,10 +2,25 @@ name: File format
 description: Share what a settlement, switch, MIS or gateway report looks like (anonymised)
 labels: [file-format, data]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Want to add the layout yourself? [docs/parsers.md](https://github.com/ctrl-shit-del/verita/blob/main/docs/parsers.md)
+        has a worked example and a test template; most reports need a description, not code. `verita parsers check <file>`
+        shows whether Verita can already read a file. Otherwise, fill this in and we'll write the parser.
   - type: input
     id: source
     attributes: {label: Which system produces it, placeholder: "e.g. NPCI UPI settlement, sponsor bank MIS, PG daily report"}
     validations: {required: true}
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What kind of file is it
+      options: [ledger, gateway, switch, settlement, bank_statement]
+    validations: {required: true}
+  - type: input
+    id: version
+    attributes: {label: Layout version or the date it changed, placeholder: "e.g. v3.1, or since 1 Nov 2026"}
   - type: textarea
     id: sample
     attributes:

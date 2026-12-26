@@ -19,10 +19,10 @@ BASE = date(2026, 12, 24)
 def sources() -> Sources:
     s = Sources()
     f = sample_files(BASE)
-    s.load_ledger("ledger_day.csv", f["ledger_day.csv"])
-    s.load_gateway("gateway_day.csv", f["gateway_day.csv"])
-    s.load_switch("switch_day.jsonl", f["switch_day.jsonl"])
-    s.load_settlement("settlement_day.csv", f["settlement_day.csv"])
+    s.load("ledger_day.csv", f["ledger_day.csv"])
+    s.load("gateway_day.csv", f["gateway_day.csv"])
+    s.load("switch_day.jsonl", f["switch_day.jsonl"])
+    s.load("settlement_day.csv", f["settlement_day.csv"])
     return s
 
 
@@ -56,17 +56,10 @@ def test_rrn_matches_when_utr_differs(sources: Sources) -> None:
 
 def test_gateway_success_but_settlement_returned_is_a_conflict() -> None:
     s = Sources()
-    s.load_ledger("l.csv", b"txn_id,utr,customer_id,amount,status,posted_at,rail\n1,U9,c,100.00,DEBIT,2026-12-24,upi_p2p")
-    s.load_gateway("g.csv", b"utr,rrn,amount,status,updated_at\nU9,,100.00,SUCCESS,")
-    s.load_settlement("s.csv", b"utr,rrn,amount,credit_status,settlement_date\nU9,,100.00,R,")
+    s.load("l.csv", b"txn_id,utr,customer_id,amount,status,posted_at,rail\n1,U9,c,100.00,DEBIT,2026-12-24,upi_p2p")
+    s.load("g.csv", b"utr,rrn,amount,status,updated_at\nU9,,100.00,SUCCESS,")
+    s.load("s.csv", b"utr,rrn,amount,credit_status,settlement_date\nU9,,100.00,R,")
     assert reconcile(s.for_reference("U9")).rule == "RC-6"
-
-
-def test_bad_files_are_rejected_loudly() -> None:
-    with pytest.raises(ValueError, match="unknown ledger status"):
-        Sources().load_ledger("l.csv", b"txn_id,utr,customer_id,amount,status,posted_at,rail\n1,U,c,1,WHAT,,upi")
-    with pytest.raises(ValueError, match="bad amount"):
-        Sources().load_gateway("g.csv", b"utr,rrn,amount,status,updated_at\nU,,abc,SUCCESS,")
 
 
 def test_tat_table_matches_the_directions() -> None:

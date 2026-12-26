@@ -78,7 +78,7 @@ class Complaint(BaseModel):
 class SourceRecord(BaseModel):
     """One line from one system about the payment, with where it came from."""
 
-    source: str  # ledger | gateway | switch | settlement
+    source: str  # ledger | gateway | switch | settlement | bank_statement
     utr: str
     rrn: str = ""
     amount_paise: int
@@ -88,6 +88,18 @@ class SourceRecord(BaseModel):
     line: int = 0
     file_sha256: str = ""
     raw: dict[str, Any] = Field(default_factory=dict)
+    also_in: list[str] = Field(default_factory=list)  # "file#line" of the same line in other files
+
+
+class QuarantinedRow(BaseModel):
+    """A row that couldn't be read. Nobody knows what it says, so a case it may belong to needs a person."""
+
+    source: str
+    file: str
+    line: int
+    file_sha256: str
+    reason: str
+    raw: str = ""
 
 
 class Finding(BaseModel):
@@ -106,6 +118,7 @@ class Reconciliation(BaseModel):
     amount_paise: int | None = None
     amount_mismatch: bool = False
     records: list[SourceRecord] = Field(default_factory=list)
+    quarantined: list[QuarantinedRow] = Field(default_factory=list)  # rows naming this payment that can't be read
 
 
 class Deadline(BaseModel):

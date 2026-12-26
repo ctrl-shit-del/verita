@@ -568,7 +568,8 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
                  "late": sum(1 for c in open_ if c.deadline and c.deadline.days_late > 0),
                  "accruing": sum(c.deadline.compensation_due for c in open_ if c.deadline),
                  "waiting": sum(1 for c in open_ if c.status.value == "awaiting_decision")}
-        return render(request, "cases.html", user, rows=rows, stats=stats, show=show)
+        return render(request, "cases.html", user, rows=rows, stats=stats, show=show,
+                      unreadable=svc.sources.quarantined)
 
     def case_page(request: Request, user: User, case_id: str, status: int = 200, **ctx: Any) -> HTMLResponse:
         from verita_disputes import Action, DisputeError

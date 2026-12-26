@@ -29,7 +29,7 @@ from .models import (
     Scenario,
     SourceRecord,
 )
-from .recon import Sources, reconcile
+from .recon import Sources
 from .store import CaseStore, InMemoryCaseStore, ShadowRecord
 
 ENGINE = "dispute-engine"
@@ -130,7 +130,7 @@ class DisputeService:
         case = self.get(case_id)
         if case.status in {CaseStatus.RESOLVED, CaseStatus.REJECTED}:
             return case
-        recon = reconcile(self.sources.for_reference(case.utr))
+        recon = self.sources.reconcile(case.utr)
         debit = next((r for r in recon.records if r.source == "ledger" and r.status == "debited"), None)
         if debit is not None:
             case.amount_paise = debit.amount_paise
@@ -396,7 +396,7 @@ class DisputeContextProvider:
             return {"recon": {"outcome": "unknown", "sources_agree": 0, "amount_mismatch": True,
                               "amount_paise": -1}}
         case = svc.get(str(request.args["case_id"])).model_copy()  # reading facts must not change the case
-        recon = reconcile(svc.sources.for_reference(case.utr))
+        recon = svc.sources.reconcile(case.utr)
         case.reconciliation = recon
         if case.txn_date is not None and request.action == "pay_compensation":
             case.deadline = svc.tat.deadline(case.rail, case.scenario, case.txn_date,
