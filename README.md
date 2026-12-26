@@ -15,7 +15,8 @@ every action until the data shows a kind of case can safely run on its own.
 India's RBI (Digital Payments – Customer Protection) Directions, 2026 (RBI/DPSS/2026-27/484) set
 turnaround times for failed transactions, for example T+1 to reverse a UPI or IMPS transfer that
 never reached the beneficiary and T+5 for a UPI merchant payment, with ₹100 per day of compensation
-paid automatically after that. Most teams still resolve these cases across spreadsheets, partner
+paid automatically after that. They also decide **which** bank has to act and who is paid, so the right
+action depends on which side of the payment you are on. Most teams still resolve these cases across spreadsheets, partner
 portals and several systems that disagree with each other.
 
 The hard parts are not chat. They are **reconciliation** (four systems, four answers), **deadlines**,
@@ -35,8 +36,8 @@ with an approval limit).
 The demo seeds a dozen cases covering every outcome, a payment reported on three channels, and 90
 earlier decisions, so the Autonomy page has one slice ready to promote and one blocked by an error.
 It then prints six scenes in the terminal, with what the customer is told in each: a bank's own file
-layout with a row nobody could read, payments pulled from Razorpay (test fixtures), a rejection, a late
-reversal with compensation, a complaint from the UDIR mock, and a refund that fails days later.
+layout with a row nobody could read, payments pulled from Razorpay (test fixtures), a rejection, a failed ATM
+withdrawal reversed late with compensation, a complaint from the UDIR mock, and a refund that fails days later.
 No API keys, no database: everything runs on local mocks.
 
 ## How it works
@@ -47,9 +48,9 @@ No API keys, no database: everything runs on local mocks.
         ▼
  reconciliation ── ledger · gateway · switch · settlement files ──► outcome + rule RC-x + file:line
         ▼
- deadline ──────── regulation stored as data (policies/regulatory) ──► due date, compensation owed
+ deadline ──────── regulation stored as data (policies/regulatory) ──► due date, who must act, who is paid
         ▼
- recommendation ── deterministic rules RA-x (no model decides money) ──► reverse · reject · chase · escalate
+ recommendation ── deterministic rules RA-x (no model decides money) ──► reverse · reject · dispute · escalate
         ▼
  policy gateway ── tiers: 0 auto · 1 verify · 2 person approves · 3 escalate
         │          one open request per target · approval limits per person
@@ -62,6 +63,18 @@ No API keys, no database: everything runs on local mocks.
         ▼
  evidence chain ── tamper-evident; per-case evidence pack (PDF + JSON)
 ```
+
+**Your role decides who pays.** `DisputeService(role=...)` says which part you have in the payments: `originator_bank`,
+`beneficiary_bank`, `acquirer`, `psp` or `tpap`. Take a UPI transfer that was debited and never credited:
+
+| Role | What Verita recommends |
+| --- | --- |
+| `beneficiary_bank` | Return the money, and pay the beneficiary ₹100 for each day after T+1 |
+| `originator_bank` | Dispute the beneficiary bank and follow its deadline. When the money is back, credit the customer the same day (para 4.6); missing that day is flagged as a breach. Never pay the beneficiary bank's compensation |
+| `acquirer`, `psp`, `tpap` | Dispute the beneficiary bank |
+
+The policies check the role again, so a person can't approve a payment that another bank owes. International payments get
+no deadline and go to a person, because the Directions cover only payments inside India (para 4.3).
 
 **Shadow mode and earned autonomy.** Every decision a person makes is compared with the
 recommendation, per slice (action, payment rail, failure type, amount band), and errors are split by
@@ -136,9 +149,12 @@ of your own can do the same over HTTP with its own `intake` key: `POST /v1/cases
   reviewer (a workspace key holder, or anyone who signed in within 30 days) could confirm it. Off by default, appointed
   by two other people, and every use is flagged in evidence and on the Controls page.
 - The person who requests an action can never approve it; policy changes need two people.
-- Compensation is computed from the regulation table; any other amount escalates.
+- Compensation is computed from the regulation table; any other amount escalates. So does compensation that Table 1 puts on
+  another party, or that names a payee other than the row's.
+- As the payer's bank, Verita reverses only money that has come back, or that we have to return ourselves.
 - Customers hear an outcome only once the gateway's own record is final, never on an approval. The words are fixed
-  templates; a rejection says why and how to go to the grievance officer and the RBI Ombudsman.
+  templates; a rejection says why and how to go to the grievance officer and the Reserve Bank –
+  Integrated Ombudsman Scheme, 2026.
 - A webhook with a missing, wrong or non-matching signature changes nothing, and a repeat of one does nothing new.
 - Tenants are isolated with Postgres row-level security.
 
@@ -153,9 +169,9 @@ As of 26 December 2026, on synthetic data:
 
 | Check | Result |
 | --- | --- |
-| `make check` (lint, types, tests, evals) | 937 tests pass with Postgres; live tests skip without keys |
-| Red-team suites (gateway, channels, workspace, disputes) | Every attack blocked (78 scenarios) |
-| Golden decision tables | All pass |
+| `make check` (lint, types, tests, evals) | 995 tests pass with Postgres; live tests skip without keys |
+| Red-team suites (gateway, channels, workspace, disputes) | Every attack blocked (80 scenarios) |
+| Golden decision tables, including one per tenant role | All 63 pass |
 | Razorpay test mode, one card payment | ₹1 refund created, read back and reconciled: pending while Razorpay was processing it, and a case for a person once it was done, because only part of the payment went back (RC-13). Test payments have no RRN, so it was matched on the payment id |
 
 ## What is real and what is mocked
@@ -165,18 +181,26 @@ As of 26 December 2026, on synthetic data:
 | Policy engine, tokens, execution, evidence chain, Postgres stores | Bank, switch and NPCI file layouts: the sample ones are realistic, not official. The parser registry is real |
 | Reconciliation, deadline and recommendation logic | NPCI UDIR: the adapter follows public documents and has only talked to a mock server. Other bank portals |
 | Workspace, shadow metrics, earned autonomy, evidence packs | Back-office posting of reversals and compensation |
-| RBI turnaround table: 5 rows, none checked against the original PDF yet ([status](#the-rbi-table)) | WhatsApp, email providers, Freshdesk, identity provider |
+| RBI turnaround table: every row of Table 1, checked against the original PDF ([details](#the-rbi-table)) | WhatsApp, email providers, Freshdesk, identity provider |
 | Razorpay: refunds, reading payments, refunds and settlements, and signed webhooks, when you add keys | Razorpay in every test. The scenarios are written by hand from its documentation and checked against answers recorded from a test account (`make record-razorpay`) |
 | Model providers, local embeddings (fastembed) and SMS through Twilio, when you add keys | The same three, by default and in every test |
 
 ### The RBI table
 
-Every row of `policies/regulatory/rbi-dpcp-2026.yaml` names its source: the circular and its line in Table 1. **All five are
-marked `unverified: true`, because none has been compared with RBI's original PDF.** On 26 December 2026 the days and
-amounts were compared with the text on [RBI's own page](https://www.rbi.org.in/scripts/NotificationUser.aspx?Id=13807) and
-matched; the PDF couldn't be downloaded. Table 1 names who has to act only for UPI transfers and IMPS, so
-`obligated_party` in the other three rows is our reading. Table 1 also has rows Verita doesn't cover, such as online card
-payments, Aadhaar, NACH and wallets. Have your compliance team compare the rows with the PDF before relying on them.
+`policies/regulatory/rbi-dpcp-2026.yaml` holds every row of Table 1, **verified on 26 December 2026 against the original
+PDF**, which is in the repository ([RBI-DPSS-2026-27-484.pdf](docs/regulatory/RBI-DPSS-2026-27-484.pdf); a test compares
+its SHA-256). Each row names its Sl. no., its days, who has to act and who is paid, with the paragraph for each. T is the
+calendar date of the payment in India (para 4.5). An off-us wallet payment takes the row of the system it rode on (8a).
+
+The times and amounts are RBI's words. **Who acts and who is paid is partly our reading**, so both are data you can change
+without touching code. Have your compliance team confirm:
+
+| Open question | What Verita does | Why it is open |
+| --- | --- | --- |
+| Who gets the compensation when a transfer isn't credited (2a, 3a, 4a, 5b, 6a, 7a, 8b) | `compensation_payee: beneficiary` | Para 4.4(a) says the penalty is paid "to the beneficiary". But the customer who was debited is the one left without the money until it is reversed, and para 4.1 speaks only of paying "customers", which para 3.1 defines as any end-user |
+| Who gets it when a merchant payment isn't confirmed (2b, 2c, 4b, 5a, 8b), or after a revoked mandate (7b) | `account_holder`, the customer who was debited | Para 4.4(a) is about transfers to a beneficiary. Paras 4.1 and 4.8 say "the customer". Only row 1a names the account holder |
+| Who has to act in rows 1a, 2a, 2b, 2c, 4b and 8b | Issuer, beneficiary bank, acquirer, acquirer, acquirer, issuer | Table 1 names nobody there. We follow the rows with the same failure (3a, 4a, 5a) and para 4.6 |
+| What is owed when the payer's bank sits on returned money | A breach is flagged and a person decides | Para 4.6 sets the day but no amount |
 
 If you work in payments operations and can share what your settlement or MIS files look like
 (anonymised), please open an issue: real formats are the most useful contribution right now.
@@ -248,8 +272,11 @@ providers. For running Verita yourself:
 | `RAZORPAY_WEBHOOK_SECRET` | The secret you gave the webhook. Turns on `POST /v1/webhooks/razorpay` |
 | `RAZORPAY_TENANT` | Whose Razorpay account it is; only needed with several tenants |
 
-Two things are set in code, next to your own services: the grievance contact in customers' messages, and the texts
-themselves (`policies/notices/dispute-outcomes.yaml`). Have your compliance team read those first.
+Three things are set in code, next to your own services: your role in the payments (`DisputeService(role=...)`, see
+[above](#how-it-works)), the grievance contact in customers' messages, and the texts themselves
+(`policies/notices/dispute-outcomes.yaml`). Have your compliance team read the texts first. The role has no default, and
+one service has one role: a bank that is the originator in some payments and the beneficiary bank in others needs one
+service for each.
 
 Policies say how the gateway reads the amount and which requests can't overlap
 (see `policies/disputes/reverse_payment.yaml`):
@@ -268,6 +295,15 @@ action:
 
 ### Upgrading an existing deployment
 
+- **`DisputeService` needs a `role`.** As an `originator_bank` you no longer pay compensation for UPI and IMPS transfers, and
+  a reversal waits until the money is back; before that Verita recommends a dispute with the beneficiary bank.
+- Republish `reverse_payment` and `pay_compensation` (both 1.1) if you published your own versions, for example by promoting
+  a slice to autonomy. The old ones don't check the role. Compensation requests that are waiting have no `payee` and escalate
+  under the new policy.
+- `PaymentOps.credit_compensation` gets a `payee` argument: `beneficiary`, `originator` or `account_holder`.
+- Settlement parsers can return `returned` next to `not_credited`. Use it for codes that mean the money is back at the payer's
+  bank; without it (or a credit on the bank statement) an originator never sees that it can credit the customer.
+- Your own notice texts need a `reversed_to_bank` entry, or loading fails.
 - **The chat assistant can no longer ask for actions that move money (refunds, reversals, fees, limits). If yours handles
   refunds, turn on "Money actions by the assistant" on the Controls page: one admin proposes it, another publishes it.**
   From code it is `gateway.approvers.propose_assistant_money` and `publish`. Until then the assistant opens a ticket for
@@ -380,6 +416,8 @@ has allowed it.
 
 ## Roadmap
 
+- A role per payment instead of per service, for banks on both sides
+- A governed way to pay back a debit after a revoked mandate (row 7b); today it goes to a person with its deadline
 - Real file formats from payments-ops partners, recorded Razorpay settlements, and the UDIR adapter
   checked against NPCI's own specification
 - Keep loaded source files in Postgres; today they are in memory and have to be loaded again after a restart
