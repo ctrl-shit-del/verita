@@ -21,8 +21,22 @@ jobs:
       - run: python -m build packages/gateway -o dist
       - name: Test the built wheel in isolation
         run: |
-          python -m venv /tmp/v && /tmp/v/bin/pip install dist/*.whl pytest
-          cd packages/gateway && /tmp/v/bin/python -m pytest -q tests
+          repo=$PWD
+          work=$(mktemp -d)
+          python -m venv "$work/venv"
+          "$work/venv/bin/pip" install dist/*.whl pytest
+          # Only the tests and the policy files they read; same layout, because the tests find policies by path.
+          mkdir -p "$work/src/packages/gateway"
+          cp -r packages/gateway/tests "$work/src/packages/gateway/tests"
+          cp -r policies "$work/src/policies"
+          cd "$work/src/packages/gateway/tests"
+          unset PYTHONPATH
+          where=$("$work/venv/bin/python" -c "import verita_gateway, sys; print(verita_gateway.__file__)")
+          echo "testing $where"
+          case "$(realpath "$where")" in
+            "$(realpath "$repo")"/*) echo "imported from the repository, not the wheel"; exit 1 ;;
+          esac
+          "$work/venv/bin/python" -m pytest -q .
       - uses: actions/upload-artifact@v4
         with: { name: dist, path: dist/ }
 
