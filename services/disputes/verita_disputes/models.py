@@ -196,7 +196,7 @@ class Deadline(BaseModel):
     t: date | None = None  # T: the calendar date of the payment (para 4.5)
     tat_days: int | None = None
     due: date  # by regulation
-    days_left: int  # to whichever comes first, that or the portal's
+    days_left: int  # to whichever comes first: that, the portal's, or crediting the customer (para 4.6)
     days_late: int
     compensation_per_day: int
     compensation_due: int
@@ -221,6 +221,23 @@ class Deadline(BaseModel):
         return not self.breached and self.days_left <= 0
 
 
+class PassThrough(BaseModel):
+    """Para 4.6: once the money is back with the payer's bank, that bank credits the customer the same day."""
+
+    received_on: date
+    credited_on: date | None = None
+    days_late: int = 0  # until it was credited, or until now
+    citation: str = "RBI/DPSS/2026-27/484, para 4.6"
+
+    @property
+    def due(self) -> date:
+        return self.received_on
+
+    @property
+    def breached(self) -> bool:
+        return self.days_late > 0
+
+
 class Recommendation(BaseModel):
     action: Action
     because: str
@@ -243,6 +260,7 @@ class Case(BaseModel):
     our_role: str = ""  # TenantRole; empty on cases from before it was a setting
     funds: Funds = Funds.NOT_BACK
     returned_on: date | None = None  # R: when the money got back to the payer's bank, if a file says when
+    pass_through: PassThrough | None = None  # only when we are the payer's bank and the money came back
     status: CaseStatus = CaseStatus.OPEN
     complaints: list[Complaint] = Field(default_factory=list)
     reconciliation: Reconciliation | None = None

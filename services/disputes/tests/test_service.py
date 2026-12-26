@@ -390,3 +390,62 @@ def test_the_role_has_to_be_declared(world: Any) -> None:
         DisputeService(**kw)
     with pytest.raises(ValueError, match="lender"):
         DisputeService(**kw, role="lender")
+
+
+# ---- para 4.6: credit the customer the day the money comes back --------------------------------------
+def test_money_that_came_back_today_is_due_today(world: Any) -> None:
+    svc = world.disputes
+    case = open_case(world, "UTR1001")  # paid on the 24th, back on the 25th, which is today
+    p = case.pass_through
+    assert (str(p.received_on), p.due, p.breached, p.credited_on) == ("2026-12-25", p.received_on, False, None)
+    assert "para 4.6" in p.citation and "para 4.6" in case.recommendation.cites
+    svc.submit(case.case_id)
+    done = svc.decide(case.case_id, by="maya@acme", accept=True, reason="settlement R")
+    assert str(done.pass_through.credited_on) == "2026-12-25" and not done.pass_through.breached
+    assert not any(h["event"] == "pass_through_breached" for h in done.history)
+
+
+def test_holding_on_to_returned_money_is_flagged_as_a_breach(world: Any) -> None:
+    from datetime import timedelta
+
+    svc, start = world.disputes, world.disputes.clock()
+    case = open_case(world, "UTR1001")
+    svc.clock = lambda: start + timedelta(days=2)
+    case = svc.refresh(svc.refresh(case.case_id).case_id)
+    assert case.pass_through.breached and case.pass_through.days_late == 2 and case.deadline.days_left == -2
+    assert case.deadline.days_late == case.deadline.compensation_due == 0  # the beneficiary bank was in time
+    svc.submit(case.case_id)
+    svc.clock = lambda: start + timedelta(days=3)
+    done = svc.decide(case.case_id, by="maya@acme", accept=True, reason="settlement R")
+    assert done.pass_through.days_late == 3 and str(done.pass_through.credited_on) == "2026-12-28"
+    assert [h["event"] for h in done.history].count("pass_through_breached") == 1
+    assert world.dispute_ops.credits == {}  # the Directions set no amount for it: a person decides
+    pack = build_pack(done, world.gateway, world.evidence)
+    assert pack["pass_through"]["breached"] and pack["pass_through"]["due"] == "2026-12-25"
+    assert pack_pdf(pack)[:5] == b"%PDF-"
+
+
+def test_a_late_credit_already_in_the_ledger_is_flagged_too(world: Any) -> None:
+    world.disputes.sources.load("l.csv", (
+        b"txn_id,utr,customer_id,amount,status,posted_at,rail\n"
+        b"P1,PT1,cust_asha,650.00,DEBIT,2026-12-20T10:00:00+05:30,upi_p2p\n"
+        b"P2,PT1,cust_asha,650.00,REVERSAL,2026-12-23T10:00:00+05:30,upi_p2p"))
+    settle(world, "PT1", "R", "2026-12-21")
+    p = open_case(world, "PT1").pass_through
+    assert p.breached and p.days_late == 2 and str(p.credited_on) == "2026-12-23"
+
+
+@AT_THE_BENEFICIARY_BANK
+def test_only_the_payers_bank_passes_money_on(world: Any) -> None:
+    assert open_case(world, "UTR1001").pass_through is None
+    assert open_case(world, "UTR1011").pass_through is None
+
+
+def test_a_return_without_a_usable_date_is_credited_but_not_timed(world: Any) -> None:
+    for utr, day in (("ND1", ""), ("ND2", "2026-12-01")):  # no date, and one before the payment
+        world.disputes.sources.load(f"{utr}.csv", (
+            "txn_id,utr,customer_id,amount,status,posted_at,rail\n"
+            f"{utr},{utr},cust_asha,650.00,DEBIT,2026-12-24T10:00:00+05:30,upi_p2p").encode())
+        settle(world, utr, "R", day)
+        case = open_case(world, utr)
+        assert case.recommendation.rule == "RA-7" and case.pass_through is None

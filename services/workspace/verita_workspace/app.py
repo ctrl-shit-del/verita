@@ -594,6 +594,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
                  "due_today": sum(1 for c in open_ if c.deadline and c.deadline.days_left == 0),
                  "late": sum(1 for c in open_ if c.deadline and c.deadline.days_late > 0),
                  "accruing": sum(c.deadline.compensation_due for c in open_ if c.deadline and c.deadline.ours),
+                 "pass_through": sum(1 for c in everything if c.pass_through and c.pass_through.breached),
                  "waiting": sum(1 for c in open_ if c.status.value == "awaiting_decision")}
         return render(request, "cases.html", user, rows=rows, stats=stats, show=show,
                       unreadable=svc.sources.quarantined, portal=svc.portal is not None)

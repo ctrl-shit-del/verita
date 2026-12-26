@@ -84,10 +84,19 @@
     {% if c.deadline %}{% set d = c.deadline %}
     <div class="card clock {{ 'late' if d.days_late > 0 else ('today' if d.days_left == 0 else '') }}">
       <h2>{{ 'Our deadline' if d.ours else ('Deadline of the ' ~ d.obligated_party | replace('_', ' ') if d.regulated else 'Deadline') }}</h2>
-      <p class="big">{% if d.days_late > 0 %}{{ d.days_late }} day{{ 's' if d.days_late != 1 }} late{% elif d.days_left == 0 %}Due today{% elif d.days_left < 0 %}Portal deadline passed{% else %}{{ d.days_left }} day{{ 's' if d.days_left != 1 }} left{% endif %}</p>
+      <p class="big">{% if d.days_late > 0 %}{{ d.days_late }} day{{ 's' if d.days_late != 1 }} late{% elif d.days_left == 0 %}Due today{% elif d.days_left < 0 %}{{ 'Portal deadline passed' if d.portal_due and d.portal_due < d.due else 'Settled by them, now ours to credit' }}{% else %}{{ d.days_left }} day{{ 's' if d.days_left != 1 }} left{% endif %}</p>
       {% if d.portal_due %}<p><strong>Portal wants an answer by {{ d.portal_due.strftime('%d %b %Y') }}</strong>{% if d.rule_id != 'PORTAL' %}. The {{ 'portal' if d.portal_due < d.due else 'regulation' }} comes first{% endif %}.</p>{% endif %}
       <p>Due {{ d.due.strftime('%d %b %Y') }} {% if d.regulated %} · ₹{{ d.compensation_per_day }}/day after · {{ 'we owe' if d.ours else 'they owe' }} ₹{{ d.compensation_due }} now{% endif %}</p>
       <p class="fine"><span class="clause">{{ d.rule_id }}</span> {{ d.citation }} ({{ d.reference }}). Obligated: {{ d.obligated_party | replace('_', ' ') }}{% if d.obligated_party_basis %} ({{ d.obligated_party_basis }}){% endif %}.{% if d.compensation_payee %} Compensation goes to the {{ d.compensation_payee | replace('_', ' ') }} ({{ d.compensation_payee_basis }}).{% endif %}</p>
+    </div>
+    {% endif %}
+
+    {% if c.pass_through %}{% set p = c.pass_through %}
+    <div class="card clock {{ 'late' if p.breached else ('today' if not p.credited_on else '') }}">
+      <h2>Credit the customer the same day</h2>
+      <p class="big">{% if p.breached %}Breach: {{ p.days_late }} day{{ 's' if p.days_late != 1 }} late{% elif p.credited_on %}Done in time{% else %}Due today{% endif %}</p>
+      <p>The money came back to us on {{ p.received_on.strftime('%d %b %Y') }}{% if p.credited_on %} and was credited on {{ p.credited_on.strftime('%d %b %Y') }}{% endif %}.</p>
+      <p class="fine">{{ p.citation }}. The Directions set no amount for this, so a person decides whether the customer is owed anything (para 4.4(b)).</p>
     </div>
     {% endif %}
 

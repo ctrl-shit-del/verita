@@ -47,6 +47,8 @@ def build_pack(case: Case, gateway: Gateway, evidence: EvidenceStore) -> dict[st
                       for r in rec.records],
             "unreadable_rows": [q.model_dump() for q in rec.quarantined]},
         "deadline": None if dl is None else {**dl.model_dump(mode="json")},
+        "pass_through": {**case.pass_through.model_dump(mode="json"), "due": str(case.pass_through.due),
+                         "breached": case.pass_through.breached} if case.pass_through else None,
         "recommendation": case.recommendation.model_dump(mode="json") if case.recommendation else None,
         "decisions": [{
             "request_id": r.request.request_id, "action": r.request.action, "state": r.state.value,
@@ -114,6 +116,13 @@ def pack_pdf(pack: dict[str, Any]) -> bytes:
                             f"({escape(dl['compensation_payee_basis'])}). "
                             f"Our role: {plain(c['our_role']) or '-'}, so this is "
                             f"{'our own deadline' if dl['ours'] else 'the deadline of that party'}.",
+                            styles["BodyText"])]
+    if pack["pass_through"]:
+        pt = pack["pass_through"]
+        story += [Paragraph(f"The money came back to us on {pt['received_on']} and had to be credited to the customer "
+                            f"the same day ({pt['citation']}). "
+                            + (f"Credited on {pt['credited_on']}. " if pt["credited_on"] else "Not credited yet. ")
+                            + (f"BREACH: {pt['days_late']} day(s) late." if pt["breached"] else "In time."),
                             styles["BodyText"])]
     if pack["recommendation"]:
         r = pack["recommendation"]

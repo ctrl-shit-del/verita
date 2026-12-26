@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -378,3 +378,16 @@ def test_messages_to_the_customer_show_on_the_case() -> None:
     assert "sent again shortly" in maya.post(f"{WS}/cases/{cid}/send-again", data=data).text
     assert svc.notices.run_once() >= 1 and "sent " in maya.get(f"{WS}/cases/{cid}").text
     assert "can&#39;t be sent again" in maya.post(f"{WS}/cases/{cid}/send-again", data=data).text
+
+
+def test_the_case_page_says_whose_deadline_it_is_and_flags_a_late_credit(st: Stack) -> None:
+    late, theirs = open_case(st, "UTR1001"), open_case(st, "UTR1011")
+    st.world.disputes.clock = lambda: NOW + timedelta(days=2)
+    st.world.disputes.refresh_all()
+    client = login(st, "rev-maya-dev")
+    page = client.get(f"{WS}/cases/{late}").text
+    assert "Breach: 2 days late" in page and "para 4.6" in page and "we are the originator bank" in page
+    page = client.get(f"{WS}/cases/{theirs}").text
+    assert "Deadline of the beneficiary bank" in page and "they owe ₹600 now" in page and "4.4(a)" in page
+    listed = client.get(f"{WS}/cases").text
+    assert "credit the customer: 2d late" in listed and "<span>₹0</span>compensation we owe so far" in listed

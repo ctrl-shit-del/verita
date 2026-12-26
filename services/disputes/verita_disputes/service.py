@@ -28,6 +28,7 @@ from .models import (
     Funds,
     Outcome,
     Party,
+    PassThrough,
     Rail,
     Recommendation,
     Reconciliation,
@@ -204,6 +205,7 @@ class DisputeService:
             case.rode_on = case.rode_on or _rail(debit.raw.get("rode_on"))
         self._take(case, recon)
         case.deadline = self._clock_for(case, self._reversed_on(case))
+        self._pass_through(case, self._reversed_on(case))
         previous = case.recommendation.action if case.recommendation else None
         case.recommendation = recommend(case)
         if case.recommendation.action is not previous:
@@ -225,6 +227,22 @@ class DisputeService:
         case.funds = Funds.NOT_BACK if not back else Funds.WITH_US if payer else Funds.SENT_BACK
         days = [d for r in back if (d := self.tat.day_of(r.at)) and (case.txn_date is None or d >= case.txn_date)]
         case.returned_on = min(days, default=None)
+
+    def _pass_through(self, case: Case, credited_on: date | None) -> None:
+        """Para 4.6: the day the money came back is also the day we have to credit the customer. The Directions set no
+        amount for missing it, so a breach is flagged for a person and nothing is paid for it."""
+        if case.funds is not Funds.WITH_US or case.returned_on is None:
+            case.pass_through = None
+            return
+        today = self.tat.today(self.clock())
+        late = max(0, ((credited_on or today) - case.returned_on).days)
+        case.pass_through = PassThrough(received_on=case.returned_on, credited_on=credited_on, days_late=late)
+        if credited_on is None and case.deadline is not None:
+            case.deadline.days_left = min(case.deadline.days_left, (case.returned_on - today).days)
+        if late and not any(h["event"] == "pass_through_breached" and h["received_on"] == str(case.returned_on)
+                            for h in case.history):
+            case.log("pass_through_breached", received_on=str(case.returned_on), rule="para 4.6",
+                     credited_on=str(credited_on) if credited_on else None)
 
     def _reversed_on(self, case: Case) -> date | None:
         """When our own ledger shows the customer getting the money back."""
@@ -609,6 +627,8 @@ class DisputeService:
         case.status, case.resolution = status, resolution
         case.resolved_on = on or self.tat.today(self.clock())
         case.deadline = self._clock_for(case, case.resolved_on)
+        if status is CaseStatus.RESOLVED:
+            self._pass_through(case, case.resolved_on)
         case.log("resolved", status=status.value, resolution=resolution, by=by)
         self.store.save(case)
         if status is CaseStatus.RESOLVED and case.deadline and case.deadline.compensation_due > 0:
