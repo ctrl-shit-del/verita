@@ -106,7 +106,9 @@ def test_a_rejection_gives_the_reason_and_how_to_escalate(st: Stack) -> None:
     st.world.disputes.notices.run_once()
     text = heard(st)["whatsapp"][0]
     assert "money reached the receiver" in text and "files agree" not in text  # never the reviewer's own words
-    assert "grievance@acme-lending.example" in text and "https://cms.rbi.org.in" in text and "30 days" in text
+    assert "grievance@acme-lending.example" in text and "https://cms.rbi.org.in" in text
+    assert "under the Reserve Bank – Integrated Ombudsman Scheme, 2026" in text  # noqa: RUF001 (paras 4.9, 5.4(c))
+    assert "within one month" in text and "30 days" not in text  # para 5.4(c)
 
 
 def test_compensation_is_its_own_message(st: Stack) -> None:

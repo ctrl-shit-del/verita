@@ -24,18 +24,18 @@ issued: "2026-12-24"
 document: docs/regulatory/RBI-DPSS-2026-27-484.pdf
 document_sha256: 43cee8c9ba6d2bfb4a0f523b3b304214f473d59314d7500286ee0189f8c0505e
 timezone: "Asia/Kolkata"
-# What a customer whose complaint is rejected must be told about going further. From RBI's FAQ on the Reserve Bank -
-# Integrated Ombudsman Scheme, 2026 (in force from 1 July 2026),
-# https://www.rbi.org.in/commonman/english/scripts/FAQs.aspx?Id=3407: first the bank itself; the Ombudsman if there is
-# no reply within 30 days (or the longer time RBI, NPCI or card network rules allow) or the customer isn't satisfied
-# (Q17); within 90 days of that time running out or of the bank's last message, whichever is later (Q17); free of
-# charge (Q21). Read on 26 December 2026; compare with the Scheme itself before relying on it.
+# What a customer whose complaint is rejected must be told about going further. The name of the Scheme is the one in paras
+# 4.9 and 5.4(c), and so is the time: "if the grievance remains unresolved up to one month" (para 5.4(c)).
+# The Directions don't say the rest. It is from RBI's FAQ on the Scheme (in force from 1 July 2026),
+# https://www.rbi.org.in/commonman/english/scripts/FAQs.aspx?Id=3407, read on 26 December 2026: the bank first, and also
+# when the customer isn't satisfied with its answer (Q17); within 90 days (Q17); free of charge (Q21). Compare those with
+# the Scheme itself before relying on them.
 escalation:
   text: >-
-    If you don't agree, write to our grievance officer at {grievance_contact}. If you aren't satisfied with the answer,
-    or get none within 30 days (or the longer time that payment rules allow), you can complain to the RBI Ombudsman free
-    of charge at https://cms.rbi.org.in, within 90 days of our last message or of that time running out, whichever is
-    later.
+    If you don't agree, write to our grievance officer at {grievance_contact}. If your complaint isn't resolved within one
+    month, or you aren't satisfied with the answer, you can complain free of charge under the Reserve Bank – Integrated
+    Ombudsman Scheme, 2026, at https://cms.rbi.org.in, within 90 days of that month ending or of our last message,
+    whichever is later.
 rules:
   # ---- 1 ATMs, including micro-ATMs
   - id: DPCP-ATM
