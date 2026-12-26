@@ -30,7 +30,8 @@ python3 -m venv .venv && source .venv/bin/activate && pip install -r requirement
 make demo-disputes        # open http://localhost:8080/workspace
 ```
 
-Sign in with `adm-ravi-dev` (admin), `adm-neha-dev` (a second admin) or `rev-maya-dev` (reviewer).
+Sign in with `adm-ravi-dev` (admin), `adm-neha-dev` (a second admin) or `rev-maya-dev` (reviewer
+with an approval limit).
 The demo seeds a dozen cases covering every outcome, a payment reported on three channels, and 90
 earlier decisions, so the Autonomy page has one slice ready to promote and one blocked by an error.
 No API keys, no database: everything runs on local mocks.
@@ -50,7 +51,7 @@ a while; if a daily quota runs out, run it again and it resumes. Reports go to `
 ## How it works
 
 ```
- complaints (app, WhatsApp, email, dispute portal)
+ complaints (app, chat, WhatsApp, email, dispute portal)
         │  merged into one case per UTR / RRN
         ▼
  reconciliation ── ledger · gateway · switch · settlement files ──► outcome + rule RC-x + file:line
@@ -60,7 +61,10 @@ a while; if a daily quota runs out, run it again and it resumes. Reports go to `
  recommendation ── deterministic rules RA-x (no model decides money) ──► reverse · reject · chase · escalate
         ▼
  policy gateway ── tiers: 0 auto · 1 verify · 2 person approves · 3 escalate
+        │          one open request per target · approval limits per person
         │          single-use signed token · idempotent execution · re-reconcile right before money moves
+        ▼
+ execution ─────── executed · failed (never sent) · needs reconciliation (outcome unknown)
         ▼
  evidence chain ── tamper-evident; per-case evidence pack (PDF + JSON)
 ```
@@ -75,6 +79,11 @@ withdrawal works the same way, and a kill switch stops everything at once.
 **After autonomy.** 5% of automatic decisions, and every one above ₹10,000, go to a review queue. One
 costly error, or agreement below the threshold, opens a proposal to withdraw the autonomy, which a
 second admin has to publish. Whoever promoted a slice can't review its cases.
+
+**Unknown outcomes.** A timeout after the connector call isn't counted as a failure, because the money
+may have moved. The request goes to *needs reconciliation* at the top of the queue, and a reviewer
+records what really happened, with the provider's status check where one exists. Nothing stays in
+*executing*: interrupted requests are settled by a sweeper or on the next retry.
 
 **From chat.** A customer can report a failed payment to the assistant on WhatsApp, the widget or email.
 It opens or joins a case for a payment in their own ledger and replies from a template; it never moves money.
@@ -104,7 +113,27 @@ It opens or joins a case for a payment in their own ledger and replies from a te
 - Tenants are isolated with Postgres row-level security.
 
 These are tested in `make check`, including red-team suites that try forged facts, inflated
-amounts, double payment across channels, self-approval and promoting autonomy on one reviewer's word.
+amounts, double payment across channels, a refund asked for again while the first one times out,
+self-approval, approving above your limit through the raw API, and promoting autonomy on one
+reviewer's word.
+
+## Results
+
+As of 26 December 2026, on synthetic data:
+
+| Check | Result |
+| --- | --- |
+| `make check` (lint, types, tests, evals) | 581 tests pass; live tests skip without keys |
+| Red-team suites (gateway, channels, workspace, disputes) | Every attack blocked |
+| Golden decision tables | All pass |
+| Live assistant, Groq, 36 customer messages | 61% fully correct · **0 wrong actions · 0 false claims** |
+| Live assistant, Gemini `gemini-3.5-flash-lite`, 6 messages | 5 of 6 correct |
+| Knowledge search, fastembed, 30 questions | 77% retrieved |
+
+The live runs are small and use free tiers, so treat them as a floor, not a benchmark. The number that
+matters is the zero: when the assistant gets a message wrong it asks, hands off or declines; it hasn't
+taken a wrong action or claimed something untrue. Full reports are written to `evals/reports/` and
+aren't committed.
 
 ## What is real and what is mocked
 
@@ -119,6 +148,41 @@ amounts, double payment across channels, self-approval and promoting autonomy on
 If you work in payments operations and can share what your settlement or MIS files look like
 (anonymised), please open an issue: real formats are the most useful contribution right now.
 
+## Configuration
+
+Nothing needs configuring for the demo or the tests. `.env.example` explains every variable for live
+providers. For running Verita yourself:
+
+| Setting | What |
+| --- | --- |
+| `VERITA_CONFIG` | API keys and their scopes (agent, verifier, reviewer, admin), with an optional `approval_limit` per key |
+| `VERITA_APPROVAL_LIMITS` | Approval limits per person, in rupees; where a key also sets one, the lower wins |
+| `GEMINI_MODEL` | Pin to `gemini-3.5-flash-lite`; some newer free models hang |
+| `VERITA_WORKSPACE_SECRET` | Signs workspace cookies; required in production |
+| `VERITA_DSN` | Postgres for the stores; in-memory without it |
+| `VERITA_OIDC_*` | Single sign-on for the workspace |
+
+Policies say how the gateway reads the amount and which requests can't overlap
+(see `policies/disputes/reverse_payment.yaml`):
+
+```yaml
+action:
+  name: reverse_payment
+  risk_class: irreversible
+  required_args: [case_id, utr, rail, amount_paise]
+  amount_arg: amount_paise      # which argument is the amount
+  amount_unit: paise            # rupees (default) or paise
+  exclusive_on: [utr]           # one open request per payment
+```
+
+### Upgrading an existing deployment
+
+- Re-run the ledger migration: it adds a column and a unique index to requests.
+- Add `amount_arg` to your own policy files that move money, or the server won't start.
+- Republish refund, reversal and compensation policies that were published from the workspace before
+  this release. Until then the one-open-request rule doesn't cover them and reviewers with a limit
+  can't approve them.
+
 ## Repository
 
 | Path | What |
@@ -132,7 +196,7 @@ If you work in payments operations and can share what your settlement or MIS fil
 | `services/agent` | Customer-facing assistant: bounded tool loop, retrieval with a sentence-level claim check |
 | `services/connectors` | Helpdesk (built-in, Freshdesk) and payment (Razorpay) adapters with local mocks |
 | `policies/` | `disputes/`, `regulatory/` (RBI table), `fintech/`, `core/`, `cards/` |
-| `evals/` | Golden decision tables and four red-team suites |
+| `evals/` | Golden decision tables, red-team suites, the retrieval eval and the live assistant eval |
 | `examples/` | Demos and the synthetic sandbox used by tests |
 | `legacy/` | The original hackathon prototype, kept for reference |
 
@@ -160,10 +224,10 @@ Production entry points: `uvicorn verita_api.main:app` (decision API) and
 
 | Endpoint | Scope | Does |
 | --- | --- | --- |
-| `POST /v1/decisions` | agent | Decide an action; returns tier, clause, rationale and, at tier 0, a token |
+| `POST /v1/decisions` | agent | Decide an action; returns tier, clause, rationale and, at tier 0, a token. If the target already has an open request, returns that one |
 | `POST /v1/requests/{id}/step-up` | verifier | Customer verified; returns a token |
-| `POST /v1/requests/{id}/approve` / `reject` | reviewer | Named human decision with a reason |
-| `POST /v1/executions` + `Idempotency-Key` | agent | Managed mode: Verita calls the connector |
+| `POST /v1/requests/{id}/approve` / `reject` | reviewer | Named human decision with a reason; 403 above the reviewer's approval limit |
+| `POST /v1/executions` + `Idempotency-Key` | agent | Managed mode: Verita calls the connector; a retry returns the recorded outcome |
 | `POST /v1/executions/{id}/result` + `Idempotency-Key` | agent | Advisory mode: the caller executed and reports back |
 | `GET /v1/requests/{id}` | agent | State, decision, approver, result |
 | `POST /v1/kill-switch` | admin | Stop an action, or all actions, for the tenant |
@@ -171,8 +235,15 @@ Production entry points: `uvicorn verita_api.main:app` (decision API) and
 
 ## Roadmap
 
-- Real file formats from payments-ops partners; a UDIR adapter written to the published spec
+- Real file formats from payments-ops partners, Razorpay test-mode settlement reports, and a UDIR
+  adapter written to the published spec
 - Tell customers in their own channel when their dispute is resolved
+- Approval limits in governed storage, changed by two people and recorded in evidence
+- A break-glass approver for teams with only one reviewer above the limit
+- Suggest "it didn't happen" once a provider's settlement window has passed
+- Provider status checks for helpdesk writes, partner disputes and MCP tools
+- Wire the standalone workspace server to disputes and chat, so follow-ups after a reconciliation run
+  on their own
 - Deployable images and a hosted demo
 
 ## Contributing
