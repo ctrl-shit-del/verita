@@ -391,3 +391,13 @@ def test_the_case_page_says_whose_deadline_it_is_and_flags_a_late_credit(st: Sta
     assert "Deadline of the beneficiary bank" in page and "they owe ₹600 now" in page and "4.4(a)" in page
     listed = client.get(f"{WS}/cases").text
     assert "credit the customer: 2d late" in listed and "<span>₹0</span>compensation we owe so far" in listed
+
+
+def test_a_payment_reversed_in_time_does_not_look_overdue(st: Stack) -> None:
+    """Regression: with no portal complaint at all, it said that the portal's deadline had passed."""
+    cid, client = open_case(st, "UTR1003"), login(st, "rev-maya-dev")  # reversed the day it was paid, due yesterday
+    st.world.disputes.clock = lambda: NOW + timedelta(days=1)
+    st.world.disputes.refresh_all()
+    for url in (f"{WS}/cases", f"{WS}/cases/{cid}"):
+        page = client.get(url).text.lower()
+        assert "settled in time" in page and "portal deadline passed" not in page

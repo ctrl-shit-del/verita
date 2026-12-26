@@ -288,6 +288,7 @@ def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None
 
         case_store = PostgresCaseStore(pg_dsn)
     disputes = DisputeService(tenant_id=tenant, gateway=gateway, sources=sources, role=TenantRole(dispute_role),
+                              institution="ACME",
                               tat=TatTable.load(ROOT / "policies" / "regulatory" / "rbi-dpcp-2026.yaml"),
                               store=case_store, clock=dispute_clock, audit=audit, portal=portal)
     holder[tenant] = disputes

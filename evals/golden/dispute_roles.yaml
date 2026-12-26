@@ -103,6 +103,32 @@ dispute_cases:
     role: originator_bank
     payment: {rail: ppi_off_us, paid: 2026-12-22, settlement: N, settled: 2026-12-23}
     expect: {action: escalate_to_team, rule: RA-11, due: null}
+  # ---- on-us: we (ACME) are both banks, so we answer for the beneficiary bank whatever our role is
+  - name: UPI P2P on-us by the ledger, four days late. Return it and pay the beneficiary
+    role: originator_bank
+    payment: {rail: upi_p2p, paid: 2026-12-20, settlement: N, settled: 2026-12-21,
+              banks: {from: files, originator: ACME, beneficiary: acme}}
+    expect: {action: reverse_payment, rule: RA-1, due: "2026-12-21", reversed: true, we_pay: {beneficiary: 400}}
+  - name: IMPS on-us by the complaint, two days late
+    role: originator_bank
+    payment: {rail: imps, paid: 2026-12-22, settlement: N, settled: 2026-12-23,
+              banks: {from: complaint, originator: ACME, beneficiary: ACME}}
+    expect: {action: reverse_payment, rule: RA-1, due: "2026-12-23", reversed: true, we_pay: {beneficiary: 200}}
+  - name: IMPS on-us at a service that runs as the beneficiary bank. Returned money is ours to credit, not sent back
+    role: beneficiary_bank
+    payment: {rail: imps, paid: 2026-12-24, settlement: R, settled: 2026-12-25,
+              banks: {from: files, originator: ACME, beneficiary: ACME}}
+    expect: {action: reverse_payment, rule: RA-7, reversed: true}
+  - name: UPI P2P with both ends at another bank. Not ours, so dispute it
+    role: originator_bank
+    payment: {rail: upi_p2p, paid: 2026-12-20, settlement: N, settled: 2026-12-21,
+              banks: {from: files, originator: OTHER, beneficiary: OTHER}}
+    expect: {action: raise_partner_dispute, rule: RA-8, against: beneficiary_bank}
+  - name: UPI merchant payment on-us. The row makes the acquirer responsible, not a bank we are
+    role: originator_bank
+    payment: {rail: upi_p2m, paid: 2026-12-18, settlement: N, settled: 2026-12-19,
+              banks: {from: files, originator: ACME, beneficiary: ACME}}
+    expect: {action: raise_partner_dispute, rule: RA-8, against: acquirer}
   # ---- one end outside India: out of scope (para 4.3), whatever our role
   - name: International card payment at the acquirer that would owe compensation if it were domestic
     role: acquirer

@@ -146,7 +146,7 @@ def test_who_must_act_and_who_is_paid(sl: str, rail: str, scenario: str, party: 
     d = TatTable.load(DOC).deadline(Rail(rail), Scenario(scenario), date(2026, 12, 24))
     assert d and (d.obligated_party, d.compensation_payee) == (party, payee)
     assert d.obligated_party_basis.startswith(f"Table 1, Sl. no. {sl}, column III" if named else "our reading, ")
-    assert paid_by in d.compensation_payee_basis
+    assert d.inferred is not named and paid_by in d.compensation_payee_basis
 
 
 @pytest.mark.parametrize("rail", ["card_to_card", "imps", "upi_p2p", "aeps", "apbs", "nach", "ppi_on_us"])
@@ -156,7 +156,7 @@ def test_a_delay_at_the_originators_end_is_paid_to_the_originator(rail: str) -> 
     d = tat.deadline(Rail(rail), Scenario.ORIGINATOR_DELAY, t)
     assert usual and d and d.due == usual.due and "4.4(b)" in d.citation
     assert (d.obligated_party, d.compensation_payee) == ("originator_bank", "originator")
-    assert "4.4(b)" in d.obligated_party_basis and "4.4(b)" in d.compensation_payee_basis
+    assert d.inferred and "4.4(b)" in d.obligated_party_basis and "4.4(b)" in d.compensation_payee_basis
 
 
 def test_an_off_us_wallet_payment_has_the_clock_of_the_rail_it_rode_on() -> None:

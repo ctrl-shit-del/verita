@@ -73,6 +73,11 @@ No API keys, no database: everything runs on local mocks.
 | `originator_bank` | Dispute the beneficiary bank and follow its deadline. When the money is back, credit the customer the same day (para 4.6); missing that day is flagged as a breach. Never pay the beneficiary bank's compensation |
 | `acquirer`, `psp`, `tpap` | Dispute the beneficiary bank |
 
+When both accounts are with you (**on-us**), you hold both banks' duties for that case: Verita returns the money and pays the
+row's payee, whatever `role` says. For this, set `DisputeService(institution=...)` to your own code. The codes come from
+`originator_bank` and `beneficiary_bank`, as columns in a source file or fields of the complaint. If one end is unknown or
+two sources disagree, the case isn't on-us.
+
 The policies check the role again, so a person can't approve a payment that another bank owes. International payments get
 no deadline and go to a person, because the Directions cover only payments inside India (para 4.3).
 
@@ -169,9 +174,9 @@ As of 26 December 2026, on synthetic data:
 
 | Check | Result |
 | --- | --- |
-| `make check` (lint, types, tests, evals) | 995 tests pass with Postgres; live tests skip without keys |
+| `make check` (lint, types, tests, evals) | 1,006 tests pass with Postgres; live tests skip without keys |
 | Red-team suites (gateway, channels, workspace, disputes) | Every attack blocked (80 scenarios) |
-| Golden decision tables, including one per tenant role | All 63 pass |
+| Golden decision tables, including one per tenant role | All 68 pass |
 | Razorpay test mode, one card payment | ₹1 refund created, read back and reconciled: pending while Razorpay was processing it, and a case for a person once it was done, because only part of the payment went back (RC-13). Test payments have no RRN, so it was matched on the payment id |
 
 ## What is real and what is mocked
@@ -193,7 +198,8 @@ its SHA-256). Each row names its Sl. no., its days, who has to act and who is pa
 calendar date of the payment in India (para 4.5). An off-us wallet payment takes the row of the system it rode on (8a).
 
 The times and amounts are RBI's words. **Who acts and who is paid is partly our reading**, so both are data you can change
-without touching code. Have your compliance team confirm:
+without touching code. Rows where Table 1 doesn't name the obligated party are marked `inferred: true`, with the basis next
+to it; the case page and the evidence pack show it too. Have your compliance team confirm:
 
 | Open question | What Verita does | Why it is open |
 | --- | --- | --- |
@@ -276,7 +282,7 @@ Three things are set in code, next to your own services: your role in the paymen
 [above](#how-it-works)), the grievance contact in customers' messages, and the texts themselves
 (`policies/notices/dispute-outcomes.yaml`). Have your compliance team read the texts first. The role has no default, and
 one service has one role: a bank that is the originator in some payments and the beneficiary bank in others needs one
-service for each.
+service for each. Payments with both ends at that bank work in either, once `institution` is set.
 
 Policies say how the gateway reads the amount and which requests can't overlap
 (see `policies/disputes/reverse_payment.yaml`):

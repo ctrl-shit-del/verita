@@ -487,3 +487,51 @@ def test_learning_that_a_payment_was_international_stops_an_approved_reversal(wo
     world.disputes.decide(case.case_id, by="maya@acme", accept=True, reason="settlement R")
     assert world.gateway.get(TENANT, case.request_id).state is RequestState.BLOCKED
     assert world.dispute_ops.reversals == {}
+
+
+# ---- on-us: both banks are us -----------------------------------------------------------------------
+def on_us_case(world: Any, told: tuple[str, str] = ("", ""), files: tuple[str, str] = ("ACME", "ACME")) -> Any:
+    world.disputes.sources.load("l.csv", (
+        "txn_id,utr,customer_id,amount,status,posted_at,rail,originator_bank,beneficiary_bank\n"
+        f"O1,ONUS1,cust_asha,650.00,DEBIT,2026-12-20T10:00:00+05:30,upi_p2p,{files[0]},{files[1]}").encode())
+    settle(world, "ONUS1", "N", "2026-12-21")
+    return world.disputes.intake(Complaint(channel="branch", reference="o", customer_id="cust_asha",
+                                           originator_bank=told[0], beneficiary_bank=told[1]),
+                                 utr="ONUS1", rail=Rail.UPI_P2P)
+
+
+def test_an_on_us_payment_makes_us_both_banks(world: Any) -> None:
+    svc = world.disputes
+    case = on_us_case(world)
+    assert case.on_us and case.our_role == "originator_bank" and case.deadline.ours
+    svc.submit(case.case_id)
+    done = svc.decide(case.case_id, by="maya@acme", accept=True, reason="both accounts are ours")
+    assert [(c["payee"], c["amount_rupees"]) for c in world.dispute_ops.credits.values()] == [("beneficiary", 400)]
+    assert done.reversal_reaches_customer  # so they are told it is in their account
+    pack = build_pack(done, world.gateway, world.evidence)
+    assert pack["case"]["on_us"] and pack["deadline"]["inferred"] is False and pack_pdf(pack)[:5] == b"%PDF-"
+
+
+@pytest.mark.parametrize(("told", "files", "on_us"), [
+    (("acme", " ACME"), ("", ""), True), (("", "ACME"), ("ACME", ""), True),  # each may know one end
+    (("", ""), ("ACME", ""), False), (("", ""), ("", ""), False),  # one end unknown
+    (("ACME", "OTHER"), ("ACME", "ACME"), False), (("ACME", "ACME"), ("ACME", "OTHER"), False),  # they disagree
+    (("", ""), ("OTHER", "OTHER"), False)])
+def test_on_us_needs_both_ends_and_no_contradiction(world: Any, told: Any, files: Any, on_us: bool) -> None:
+    case = on_us_case(world, told, files)
+    assert case.on_us is on_us
+    assert case.recommendation.action is (Action.REVERSE if on_us else Action.RAISE_PARTNER)
+
+
+def test_nothing_is_on_us_until_we_say_who_we_are(world: Any) -> None:
+    world.disputes.institution = ""
+    assert not on_us_case(world).on_us
+
+
+def test_learning_that_the_other_bank_is_not_us_stops_an_approved_reversal(world: Any) -> None:
+    case = world.disputes.submit(on_us_case(world).case_id)
+    world.disputes.sources.load("sw.jsonl", b'{"utr": "ONUS1", "amount": "650.00", "resp_code": "U30", '
+                                b'"ts": "2026-12-20T10:00:00+05:30", "beneficiary_bank": "OTHER"}')
+    world.disputes.decide(case.case_id, by="maya@acme", accept=True, reason="ours")
+    assert world.gateway.get(TENANT, case.request_id).state is RequestState.BLOCKED
+    assert world.dispute_ops.reversals == world.dispute_ops.credits == {}

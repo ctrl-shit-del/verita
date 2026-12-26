@@ -136,9 +136,13 @@ def _owed_by_them(dl: Deadline | None, what: str) -> str:
 class DisputeService:
     def __init__(self, *, tenant_id: str, gateway: Gateway, sources: Sources, tat: TatTable, role: TenantRole,
                  store: CaseStore | None = None, clock: Callable[[], datetime] | None = None,
-                 audit: AuditConfig | None = None, portal: DisputePortal | None = None) -> None:
+                 audit: AuditConfig | None = None, portal: DisputePortal | None = None,
+                 institution: str = "") -> None:
         """`role` is the part this company has in the payments it handles. It has no default: the wrong one would pay
-        what another bank owes, or leave unpaid what we owe."""
+        what another bank owes, or leave unpaid what we owe.
+        `institution` is our own code as the source files write it (columns originator_bank and beneficiary_bank). A
+        payment with that code at both ends is on-us; without it no payment is."""
+        self.institution = _code(institution)
         self.role = TenantRole(role)
         self.portal = portal  # only read from here; writes go through the gateway
         self._portal_cursor = ""
@@ -181,7 +185,8 @@ class DisputeService:
 
     def intake_portal_feed(self, data: bytes, *, channel: str = "udir") -> list[Case]:
         """Complaints exported from a network or bank dispute portal (CSV: complaint_ref, utr, rail, raised_at,
-        remarks). They join the same cases as complaints from the app, WhatsApp or email."""
+        remarks, and optionally originator_bank and beneficiary_bank). They join the same cases as complaints from the
+        app, WhatsApp or email."""
         import csv
         import io
 
@@ -190,7 +195,9 @@ class DisputeService:
             r = {k.strip().lower(): (v or "").strip() for k, v in row.items() if k}
             raised = datetime.fromisoformat(r["raised_at"]) if r.get("raised_at") else self.clock()
             out.append(self.intake(Complaint(channel=channel, reference=r["complaint_ref"], text=r.get("remarks", ""),
-                                             received_at=raised), utr=r["utr"], rail=Rail(r["rail"])))
+                                             received_at=raised, originator_bank=r.get("originator_bank", ""),
+                                             beneficiary_bank=r.get("beneficiary_bank", "")),
+                                   utr=r["utr"], rail=Rail(r["rail"])))
         return out
 
     # ---- reconcile, clock, recommend -------------------------------------------------------
@@ -232,11 +239,28 @@ class DisputeService:
         case.reconciliation, case.our_role = recon, self.role.value
         case.international = case.international or any(
             str(r.raw.get("international", "")).strip().lower() in {"true", "yes", "y", "1"} for r in recon.records)
-        payer = self.role is TenantRole.ORIGINATOR_BANK
+        case.on_us = self._is_on_us(case)
+        payer = self._payers_bank(case)
         back = return_lines(recon.records, payers_bank=payer) if recon.outcome is not Outcome.CREDITED else []
         case.funds = Funds.NOT_BACK if not back else Funds.WITH_US if payer else Funds.SENT_BACK
         days = [d for r in back if (d := self.tat.day_of(r.at)) and (case.txn_date is None or d >= case.txn_date)]
         case.returned_on = min(days, default=None)
+
+    def _is_on_us(self, case: Case) -> bool:
+        """Both ends are with us, by every source file and complaint that names a bank. One that says otherwise is
+        enough to say no: we would be paying what another bank owes."""
+        lines = [r.raw for r in case.reconciliation.records] if case.reconciliation else []
+        ends = [{_code(x) for x in (*(raw.get(end) for raw in lines), *(getattr(c, end) for c in case.complaints))}
+                - {""} for end in ("originator_bank", "beneficiary_bank")]
+        return bool(self.institution) and all(end == {self.institution} for end in ends)
+
+    def _payers_bank(self, case: Case) -> bool:
+        return case.on_us or self.role is TenantRole.ORIGINATOR_BANK
+
+    def _answers_for(self, case: Case, party: str) -> bool:
+        """Whether we are that party for this payment. On-us, we are both banks."""
+        return self.role.answers_for(party) or (case.on_us and (
+            TenantRole.ORIGINATOR_BANK.answers_for(party) or TenantRole.BENEFICIARY_BANK.answers_for(party)))
 
     def _pass_through(self, case: Case, credited_on: date | None) -> None:
         """Para 4.6: the day the money came back is also the day we have to credit the customer. The Directions set no
@@ -265,8 +289,8 @@ class DisputeService:
         whether compensation is owed or how much."""
         now = self.clock()
         rule = self.tat.rule(case.rail, case.scenario, case.rode_on)
-        ours = rule is not None and self.role.answers_for(rule.obligated_party or "")
-        if case.returned_on and not (ours and self.role is TenantRole.ORIGINATOR_BANK):
+        ours = rule is not None and self._answers_for(case, rule.obligated_party or "")
+        if case.returned_on and not (ours and self._payers_bank(case)):
             resolved_on = case.returned_on  # their part ends when the money is back at the payer's bank (R, para 4.6)
         dl = self.tat.deadline(case.rail, case.scenario, case.txn_date, now=now, resolved_on=resolved_on,
                                rode_on=case.rode_on) \
@@ -418,7 +442,7 @@ class DisputeService:
                          "payee": dl.compensation_payee if dl else ""},
             "funds": {"state": case.funds.value},
             "case": {"rail": case.rail.value, "scenario": case.scenario.value, "band": case.amount_band,
-                     "our_role": self.role.value, "international": case.international,
+                     "our_role": self.role.value, "on_us": case.on_us, "international": case.international,
                      "complaints": len(case.complaints)},
             "author": {"kind": "engine" if author == ENGINE else "human"},
         }
@@ -685,6 +709,10 @@ class DisputeService:
             return
         case.log("compensation_held", amount_rupees=dl.compensation_due, request_id=out.decision.request_id)
         self.store.save(case)
+
+
+def _code(institution: Any) -> str:
+    return str(institution or "").strip().upper()
 
 
 def _rail(name: Any) -> Rail | None:

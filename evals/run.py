@@ -54,11 +54,14 @@ def dispute_roles(cases: list[dict[str, Any]]) -> list[tuple[str, str]]:
     for c in cases:
         w = build_world(SimulatedModel(), dispute_clock=lambda: now, dispute_role=c["role"])
         svc, pay = w.disputes, c["payment"]
-        svc.sources.load("l.csv", f"{head},posted_at,rail\nL1,G1,cust_asha,500.00,DEBIT,{pay['paid']},{pay['rail']}"
-                         .encode())
+        banks = {f"{end}_bank": pay.get("banks", {}).get(end, "") for end in ("originator", "beneficiary")}
+        told = banks if pay.get("banks", {}).get("from") == "complaint" else {}
+        ledger = {"posted_at": pay["paid"], "rail": pay["rail"], **({} if told else banks)}
+        svc.sources.load("l.csv", (f"{head},{','.join(ledger)}\nL1,G1,cust_asha,500.00,DEBIT,"
+                                   f"{','.join(map(str, ledger.values()))}").encode())
         svc.sources.load("s.csv", ("utr,rrn,amount,credit_status,settlement_date\n"
                                    f"G1,,500.00,{pay['settlement']},{pay['settled']}").encode())
-        case = svc.intake(Complaint(channel="app", reference="g", customer_id="cust_asha"), utr="G1",
+        case = svc.intake(Complaint(channel="app", reference="g", customer_id="cust_asha", **told), utr="G1",
                           rail=Rail(pay["rail"]), scenario=Scenario(pay["scenario"]) if "scenario" in pay else None,
                           international=pay.get("international", False),
                           rode_on=Rail(pay["rode_on"]) if "rode_on" in pay else None)

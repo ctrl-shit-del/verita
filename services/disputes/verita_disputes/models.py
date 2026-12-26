@@ -141,6 +141,8 @@ class Complaint(BaseModel):
     received_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     text: str = ""
     customer_id: str | None = None
+    originator_bank: str = ""  # the two institutions, if whoever took the complaint knows them
+    beneficiary_bank: str = ""
 
 
 class SourceRecord(BaseModel):
@@ -202,6 +204,7 @@ class Deadline(BaseModel):
     compensation_due: int
     obligated_party: str
     obligated_party_basis: str = ""  # the paragraph or cell it rests on
+    inferred: bool = False  # Table 1 doesn't name the obligated party
     compensation_payee: str = ""
     compensation_payee_basis: str = ""
     ours: bool = False  # whether the obligated party is us; if not, this is the deadline of the party we dispute
@@ -259,6 +262,7 @@ class Case(BaseModel):
     customer_id: str | None = None
     txn_date: date | None = None
     our_role: str = ""  # TenantRole; empty on cases from before it was a setting
+    on_us: bool = False  # both ends are with us, so we hold both banks' duties whatever `our_role` says
     funds: Funds = Funds.NOT_BACK
     returned_on: date | None = None  # R: when the money got back to the payer's bank, if a file says when
     pass_through: PassThrough | None = None  # only when we are the payer's bank and the money came back
@@ -287,7 +291,7 @@ class Case(BaseModel):
     @property
     def reversal_reaches_customer(self) -> bool:
         """Our reversal credits the customer only if we are their bank. Otherwise it goes to their bank first."""
-        return self.our_role in {"", TenantRole.ORIGINATOR_BANK}
+        return self.on_us or self.our_role in {"", TenantRole.ORIGINATOR_BANK}
 
 
 BANDS = [(50_000, "up to 500"), (200_000, "501-2,000"), (1_000_000, "2,001-10,000"), (5_000_000, "10,001-50,000")]

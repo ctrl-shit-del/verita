@@ -10,6 +10,7 @@
 #   tat_days   n in "T + n"
 #   obligated_party      who has to resolve it and pay for delay: beneficiary_bank, originator_bank, acquirer, issuer or
 #                        customer_bank. Table 1 names a party in rows 3(a), 4(a), 5, 6(a) and 7 only
+#   inferred             true when Table 1 doesn't name the obligated party. The basis says what it is inferred from
 #   compensation_payee   who gets the compensation: beneficiary, originator or account_holder (the customer who was
 #                        debited). Para 4.4(a) sends it to the beneficiary when a credit-push transfer isn't credited
 #   *_basis              the paragraph or cell behind each of the two. "our reading" marks an interpretation: have your
@@ -49,6 +50,7 @@ rules:
     compensation_per_day: 100
     expected_action: "pro-active reversal (R), to the credit of the account holder"
     obligated_party: issuer
+    inferred: true
     obligated_party_basis: "our reading, Table 1 names nobody: para 4.6, reversal is effected at the issuer's end"
     compensation_payee: account_holder
     compensation_payee_basis: "Table 1, Sl. no. 1(a), column IV: to the credit of the account holder"
@@ -64,11 +66,13 @@ rules:
     compensation_per_day: 100
     expected_action: "reversal (R) if credit is not effected to the beneficiary account"
     obligated_party: beneficiary_bank
+    inferred: true
     obligated_party_basis: "our reading, Table 1 names nobody: same failure as Sl. no. 3(a) and 4(a), and para 4.6 has the money come from the beneficiary end"
     compensation_payee: beneficiary
     compensation_payee_basis: "para 4.4(a): credit-push, the beneficiary wasn't credited"
     originator_delay: &originator_delay
       obligated_party: originator_bank
+      inferred: true
       compensation_payee: originator
       basis: "para 4.4(b): delay in initiating the transaction at the originator bank's end"
   - id: DPCP-POS
@@ -82,6 +86,7 @@ rules:
     compensation_per_day: 100
     expected_action: auto-reversal
     obligated_party: acquirer
+    inferred: true
     obligated_party_basis: "our reading, Table 1 names nobody: same failure as Sl. no. 5(a), which names the acquirer, and para 4.6 has the money come from the beneficiary end"
     compensation_payee: account_holder
     compensation_payee_basis: "our reading, paras 4.1, 4.8 and 3.1: compensation goes to the customer, here the one who was debited"
@@ -96,6 +101,7 @@ rules:
     compensation_per_day: 100
     expected_action: auto-reversal
     obligated_party: acquirer
+    inferred: true
     obligated_party_basis: "our reading, Table 1 names nobody: same failure as Sl. no. 5(a), which names the acquirer, and para 4.6 has the money come from the beneficiary end"
     compensation_payee: account_holder
     compensation_payee_basis: "our reading, paras 4.1, 4.8 and 3.1: compensation goes to the customer, here the one who was debited"
@@ -142,6 +148,7 @@ rules:
     compensation_per_day: 100
     expected_action: auto-reversal
     obligated_party: acquirer
+    inferred: true
     obligated_party_basis: "our reading, Table 1 names nobody: same failure as Sl. no. 5(a), which names the acquirer, and para 4.6 has the money come from the beneficiary end"
     compensation_payee: account_holder
     compensation_payee_basis: "our reading, paras 4.1, 4.8 and 3.1: compensation goes to the customer, here the one who was debited"
@@ -239,6 +246,7 @@ rules:
     compensation_per_day: 100
     expected_action: "reversal effected in the remitter's account"
     obligated_party: issuer
+    inferred: true
     obligated_party_basis: "our reading, Table 1 names nobody: on-us means one issuer at both ends, and it reverses in the remitter's account"
     compensation_payee: beneficiary
     compensation_payee_basis: "para 4.4(a): credit-push, the beneficiary wasn't credited"
@@ -254,6 +262,7 @@ rules:
     compensation_per_day: 100
     expected_action: "reversal effected in the remitter's account"
     obligated_party: issuer
+    inferred: true
     obligated_party_basis: "our reading, Table 1 names nobody: on-us means one issuer at both ends, and it reverses in the remitter's account"
     compensation_payee: account_holder
     compensation_payee_basis: "our reading, paras 4.1, 4.8 and 3.1: compensation goes to the customer, here the one who was debited"

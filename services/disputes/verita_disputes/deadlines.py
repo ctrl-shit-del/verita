@@ -27,6 +27,7 @@ class TatRule:
     expected_action: str
     citation: str
     source: str  # the Directions and the line in Table 1
+    inferred: bool = False  # Table 1 doesn't name the obligated party; the basis says how we got to it
 
 
 class TatTable:
@@ -49,7 +50,8 @@ class TatTable:
             rule = TatRule(str(r["id"]), Rail(r["rail"]), Scenario(r["scenario"]), int(r["tat_days"]),
                            int(r["compensation_per_day"]), Party(r["obligated_party"]), str(r["obligated_party_basis"]),
                            Payee(r["compensation_payee"]), str(r["compensation_payee_basis"]),
-                           str(r["expected_action"]), str(r["citation"]), str(r["source"]))
+                           str(r["expected_action"]), str(r["citation"]), str(r["source"]),
+                           r.get("inferred", False) is True)
             key = (rule.rail, rule.scenario)
             if key in self.rules:
                 raise ValueError(f"duplicate turnaround rule for {key}")
@@ -59,6 +61,7 @@ class TatTable:
                     rule, id=f"{rule.id}-ORIGINATOR", scenario=Scenario.ORIGINATOR_DELAY,
                     citation=f"{rule.citation}; delay at the originator bank's end, para 4.4(b)",
                     obligated_party=Party(late["obligated_party"]), obligated_party_basis=str(late["basis"]),
+                    inferred=late.get("inferred", False) is True,
                     compensation_payee=Payee(late["compensation_payee"]), compensation_payee_basis=str(late["basis"])))
 
     @classmethod
@@ -101,6 +104,6 @@ class TatTable:
                         days_left=(due - self.today(now)).days, days_late=late,
                         compensation_per_day=rule.compensation_per_day,
                         compensation_due=late * rule.compensation_per_day, obligated_party=rule.obligated_party or "",
-                        obligated_party_basis=rule.obligated_party_basis,
+                        obligated_party_basis=rule.obligated_party_basis, inferred=rule.inferred,
                         compensation_payee=rule.compensation_payee or "",
                         compensation_payee_basis=rule.compensation_payee_basis)
