@@ -11,6 +11,7 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt
 make check                # must pass before you open a pull request
 make up                   # optional: Postgres for the database tests (see README)
+make live-check           # optional: real providers, using the keys in your .env
 ```
 
 ## Ground rules for code
@@ -20,6 +21,9 @@ make up                   # optional: Postgres for the database tests (see READM
   explainable (each rule has an id that appears in the evidence).
 - **Every money action goes through the gateway** with a token, an idempotency key and a fresh check.
 - **Requesters never approve their own requests; policy changes need two people.**
+- **Tests never touch the network.** Use `httpx.MockTransport` or a fake. Anything live goes behind
+  `make live-check` and the pytest marker `live`, and is skipped without its keys.
+- New environment variables go in `.env.example`, without a value; a test checks this.
 - New behaviour comes with tests. New safety-relevant behaviour also gets a red-team scenario in
   `evals/`.
 - Keep the core packages (`packages/gateway`, `services/agent`) domain-neutral; payment-specific
