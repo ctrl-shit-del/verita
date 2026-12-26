@@ -104,6 +104,28 @@ def test_a_tenant_that_trusts_callers_gets_the_section_and_the_flag() -> None:
     assert g.execute("t1", out.decision.request_id, token=out.token, idempotency_key="k").ok and len(conn.calls) == 1
 
 
+@pytest.mark.parametrize(("known", "filled"), [
+    ({"history": facts(fee_reversals_90d=3)["history"]}, ["profile"]),
+    ({"history": {"fee_amount": 100}}, ["profile"]),  # a gap inside a section isn't filled either
+    ({"history": {}}, ["profile"]),
+    ({**facts(fee_reversals_90d=3), "profile": {"standing": "blocked"}}, []),
+    ({}, ["history", "profile"])])
+def test_a_trusted_caller_only_fills_missing_sections_and_each_is_flagged(known: Any, filled: list[str]) -> None:
+    g, ev, _ = make_gateway(context=Provider(known))  # type: ignore[arg-type]
+    trust(g)
+    said = facts(fee_reversals_90d=0, invented=True)
+    out = g.decide(ask(said))
+    body = decision_payload(ev)
+    worked_out = {"reversed_so_far", "reversible_remaining"}  # by the gateway
+    for section in ("history", "profile"):
+        used = {k: v for k, v in body["context"][section].items() if k not in worked_out}
+        assert used == (said if section in filled else known)[section]
+    assert body["caller_facts_used"] == filled and body["caller_facts_ignored"] == []
+    assert body["caller_facts_trusted"] is bool(filled)
+    assert body["context_disagrees"] is bool(known)  # the overruled claims are flagged too
+    assert (out.token is None) is bool(known)
+
+
 def test_trusting_callers_never_fills_in_for_a_provider_that_has_nothing_or_fails() -> None:
     for answer in (None, RuntimeError("x")):
         g, _, _ = make_gateway(context=Provider(answer))  # type: ignore[arg-type]

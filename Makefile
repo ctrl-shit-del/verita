@@ -1,4 +1,4 @@
-PY ?= python3
+PY ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 export PYTHONPATH := packages/gateway:services/ledger:services/api:services/connectors:services/agent:services/channels:services/workspace:services/disputes:examples
 
 .PHONY: check lint type test evals retrieval-eval live-check up down demo demo-disputes agent-demo channel-demo serve serve-channels guard

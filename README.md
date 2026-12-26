@@ -101,7 +101,7 @@ It opens or joins a case for a payment in their own ledger and replies from a te
 - A money action with no verifiable facts escalates. If the facts provider has no answer or fails, the request escalates,
   or is blocked if it was about to run; what the caller says never fills the gap. A tenant can choose to trust its
   callers (`trust_caller_facts`) when it has no provider, or for sections its provider leaves out: off by default,
-  switched by two admins on the Controls page, and every decision made that way is flagged in evidence.
+  switched by two admins on the Controls page, and evidence flags every decision made that way and names the sections.
 - Just before execution the case is reconciled again: a late settlement line showing the credit
   blocks a reversal that a person already approved.
 - One open request per target: while a refund, reversal or compensation for the same payment or case is open or
@@ -139,7 +139,7 @@ As of 26 December 2026, on synthetic data:
 
 | Check | Result |
 | --- | --- |
-| `make check` (lint, types, tests, evals) | 701 tests pass; live tests skip without keys |
+| `make check` (lint, types, tests, evals) | 706 tests pass; live tests skip without keys |
 | Red-team suites (gateway, channels, workspace, disputes) | Every attack blocked |
 | Golden decision tables | All pass |
 | Live assistant, Groq, 36 customer messages | 61% fully correct · **0 wrong actions · 0 false claims** |
@@ -206,6 +206,10 @@ action:
   Controls page (`uvicorn verita_workspace.main:app` has one). Actions without money are unaffected.
 - With a `context_provider`, make sure it returns every section your money policies read. Sections it leaves out are no
   longer taken from the caller unless `trust_caller_facts` is on, and returning `None` always escalates.
+- **`CumulativeFacts` was removed from `verita_connectors.payments`**, with `CumulativeRule`, `REFUNDS` and
+  `FEE_REVERSALS`; importing them now fails. Pass your own facts provider to the gateway unwrapped and put `cumulative:`
+  in the policy's action instead. `PaidBack` moved to `verita_gateway`, and a connector's `refunds_of(target)` became
+  `paid_back(action, target)`.
 - The refund policy (1.2) adds up earlier refunds. Your facts only need `payment_amount`; the gateway works out
   `refunded_so_far` and `refundable_remaining`. If your payment connector can list refunds, give it a
   `paid_back(action, target)` method so refunds made elsewhere count too. The example fee policy (3.3) works the same

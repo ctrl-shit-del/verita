@@ -257,6 +257,7 @@ class _Facts:
     error: str | None = None
     trusted: bool = False  # money, and at least some of `used` is only the caller's word
     ignored: list[str] = field(default_factory=list)  # sections the caller sent that a money action may not use
+    filled: list[str] = field(default_factory=list)  # sections a money action took from the caller, on trust
 
     @property
     def caller_only(self) -> dict[str, Any]:
@@ -398,7 +399,7 @@ class Gateway:
         if derived is not None:  # what the caller's claims are compared with
             derived = {k: v for k, v in used.items() if not trust or k in derived}
         return _Facts(used=used, supplied=said, derived=derived, trusted=trust and (derived is None or bool(extra)),
-                      ignored=[] if trust else extra)
+                      ignored=[] if trust else extra, filled=extra if trust else [])
 
     def _trusts_callers(self, tenant_id: str) -> bool:
         try:
@@ -467,6 +468,7 @@ class Gateway:
             "context_derived": facts.derived,
             "context_disagrees": facts.disagree,
             "caller_facts_trusted": facts.trusted,
+            "caller_facts_used": facts.filled,
             "caller_facts_ignored": facts.ignored,
             "channel": req.channel,
             "subject": req.subject,
@@ -501,7 +503,8 @@ class Gateway:
         self._evidence.append(req.tenant_id, "repeat_refused", holder_id, {
             "action": req.action, "args": req.args, "channel": req.channel, "subject": req.subject,
             "requested_by": req.requested_by, "open_state": holder.state.value,
-            "context_disagrees": facts.disagree, "caller_facts_ignored": facts.ignored})
+            "context_disagrees": facts.disagree, "caller_facts_ignored": facts.ignored,
+            "caller_facts_used": facts.filled})
         waiting_for_code = holder.state is RequestState.AWAITING_STEP_UP
         return DecisionOutcome(repeat=True, state=holder.state, token=None, decision=decision.model_copy(update={
             "request_id": holder_id, "tier": Tier.ESCALATE, "matched_clause": None, "rationale": _REPEAT_RATIONALE,
