@@ -43,6 +43,7 @@ class Bank:
 
 KEYS = {
     "agent-key": ApiKey("acme", "support-bot", frozenset({"agent"})),
+    "intake-key": ApiKey("acme", "chat-assistant", frozenset({"intake"})),
     "otp-key": ApiKey("acme", "otp-service", frozenset({"verifier"})),
     "review-key": ApiKey("acme", "maya@acme", frozenset({"reviewer"})),
     "admin-key": ApiKey("acme", "risk@acme", frozenset({"admin"})),
@@ -58,6 +59,7 @@ def env() -> tuple[TestClient, Bank]:
                  signer=signer, verifier=TokenVerifier(signer.public_key, InMemoryNonceStore()),
                  connectors={"refund_payment": bank}, context_provider=AsAsked())
     app = create_app(Settings(gateway=gw, evidence=evidence, api_keys={hash_key(k): v for k, v in KEYS.items()}))
+    app.state.gateway, app.state.evidence = gw, evidence
     return TestClient(app), bank
 
 
@@ -298,3 +300,67 @@ def test_a_server_set_up_from_the_environment_takes_signed_events(tmp_path: Path
     assert client.post(path, content=body, headers=sig).status_code == 200
     assert client.post(path, content=body, headers=sig).json()["duplicate"]
     assert [r.kind for r in settings.evidence.records("acme")] == ["webhook_received"]
+
+
+# ---- the chat assistant's key ----------------------------------------------------------------
+def _ask(client: TestClient, key: str = "intake-key", **claims: Any) -> Any:
+    return client.post("/v1/decisions", headers=h(key), json={
+        "action": "refund_payment", "args": {"payment_id": "pay_1", "amount": 300}, "context": CTX, **claims})
+
+
+def _evidence(client: TestClient, kind: str) -> list[dict[str, Any]]:
+    ev = client.app.state.evidence  # type: ignore[attr-defined]
+    return [ev.payloads("acme")[r.seq] for r in ev.records("acme") if r.kind == kind]
+
+
+def _allow(client: TestClient) -> None:
+    book = client.app.state.gateway.approvers  # type: ignore[attr-defined]
+    p = book.propose_assistant_money("acme", True, proposer="ravi", note="x")
+    book.publish("acme", p.id, approver="neha", reason="ok")
+
+
+CLAIMS = {"by_assistant": False, "assistant_money": True, "scopes": ["agent"], "principal": "support-bot",
+          "requested_by": "maya@acme"}
+
+
+@pytest.mark.parametrize("claims", [{}, CLAIMS])
+def test_the_assistants_key_cannot_ask_for_money_whatever_the_body_says(env, claims) -> None:  # type: ignore[no-untyped-def]
+    client, bank = env
+    r = _ask(client, **claims)
+    assert r.status_code == 403 and r.json()["error"] == "AssistantRefused" and "token" not in r.json()
+    (seen,) = _evidence(client, "assistant_refused")
+    assert seen["claims_ignored"] == sorted(claims) and seen["requested_by"] == "chat-assistant"
+    assert client.app.state.gateway.list_requests("acme") == [] and bank.calls == 0
+
+
+def test_once_allowed_the_claims_are_still_ignored_and_flagged(env) -> None:  # type: ignore[no-untyped-def]
+    client, bank = env
+    _allow(client)
+    d = _ask(client, **CLAIMS).json()
+    (seen,) = _evidence(client, "decision")
+    assert seen["claims_ignored"] == sorted(CLAIMS) and seen["by_assistant"] and seen["assistant_money_allowed"]
+    rec = client.app.state.gateway.get("acme", d["request_id"])
+    assert rec.by_assistant and rec.request.requested_by == "chat-assistant"
+    done = client.post("/v1/executions", headers=h("intake-key", "k" * 10),
+                       json={"request_id": d["request_id"], "token": d["token"]})
+    assert done.json()["state"] == "executed" and bank.calls == 1
+
+
+def test_the_assistants_key_opens_nothing_else(env) -> None:  # type: ignore[no-untyped-def]
+    client, bank = env
+    d = decide(client, 300)  # the back office's own request; its token leaked
+    run = {"request_id": d["request_id"], "token": d["token"]}
+    calls = [("/v1/executions", run), (f"/v1/executions/{d['request_id']}/result", {"token": d["token"], "ok": True}),
+             (f"/v1/requests/{d['request_id']}/approve", {"reason": "x"}),
+             (f"/v1/requests/{d['request_id']}/step-up", {"method": "sms"}),
+             ("/v1/kill-switch", {"on": True, "reason": "x"})]
+    for path, body in calls:
+        assert client.post(path, headers=h("intake-key", "k" * 10), json=body).status_code == 403, path
+    assert client.get(f"/v1/requests/{d['request_id']}", headers=h("intake-key")).status_code == 403
+    assert bank.calls == 0
+
+
+@pytest.mark.parametrize("other", ["agent", "verifier", "reviewer", "admin"])
+def test_the_intake_scope_stands_alone(other: str) -> None:
+    with pytest.raises(ValueError, match="can't combine"):
+        ApiKey("acme", "chat-assistant", frozenset({"intake", other}))

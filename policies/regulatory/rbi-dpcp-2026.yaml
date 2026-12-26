@@ -1,64 +1,268 @@
 # Turnaround times for failed digital payments, as data.
-# Source: Reserve Bank of India (Digital Payments - Customer Protection) Directions, 2026,
-# RBI/DPSS/2026-27/484, December 24, 2026, Table 1. T is the transaction day; compensation is
-# credited to the customer automatically, without a claim (para 4.8).
-# Check the published Directions before relying on any row; tenants can override per contract.
+# Source: Reserve Bank of India (Digital Payments - Customer Protection) Directions, 2026, RBI/DPSS/2026-27/484,
+# December 24, 2026. The original is in docs/regulatory/RBI-DPSS-2026-27-484.pdf; every row was compared with Table 1 in
+# that file on 26 December 2026 (`verified: true`). Add a row only after doing the same.
+#
+# Per row:
+#   source     the row's Sl. no. in Table 1
+#   t          what T is. Para 4.5: the day of the transaction, as a calendar date. No banking days, no holidays; the
+#              date is the one in `timezone`
+#   tat_days   n in "T + n"
+#   obligated_party      who has to resolve it and pay for delay: beneficiary_bank, originator_bank, acquirer, issuer or
+#                        customer_bank. Table 1 names a party in rows 3(a), 4(a), 5, 6(a) and 7 only
+#   inferred             true when Table 1 doesn't name the obligated party. The basis says what it is inferred from
+#   compensation_payee   who gets the compensation: beneficiary, originator or account_holder (the customer who was
+#                        debited). Para 4.4(a) sends it to the beneficiary when a credit-push transfer isn't credited
+#   *_basis              the paragraph or cell behind each of the two. "our reading" marks an interpretation: have your
+#                        compliance team confirm it, or change it here
+#   originator_delay     the same row when the delay was at the originator bank's end (scenario originator_delay)
+#   inherits   rode_on: Table 1 gives this row no time of its own, the system that carried the payment decides
+# Compensation is credited to the customer's account without waiting for a complaint or a claim (para 4.8).
 id: rbi-dpcp-2026
 title: "RBI (Digital Payments - Customer Protection) Directions, 2026"
 reference: "RBI/DPSS/2026-27/484"
 issued: "2026-12-24"
-day_basis: calendar
+document: docs/regulatory/RBI-DPSS-2026-27-484.pdf
+document_sha256: 43cee8c9ba6d2bfb4a0f523b3b304214f473d59314d7500286ee0189f8c0505e
 timezone: "Asia/Kolkata"
-# What a customer whose complaint is rejected must be told about going further. From RBI's FAQ on the Reserve Bank -
-# Integrated Ombudsman Scheme, 2026 (in force from 1 July 2026),
-# https://www.rbi.org.in/commonman/english/scripts/FAQs.aspx?Id=3407: first the bank itself; the Ombudsman if there is
-# no reply within 30 days (or the longer time RBI, NPCI or card network rules allow) or the customer isn't satisfied
-# (Q17); within 90 days of that time running out or of the bank's last message, whichever is later (Q17); free of
-# charge (Q21). Read on 26 December 2026; compare with the Scheme itself before relying on it.
+# What a customer whose complaint is rejected must be told about going further. The name of the Scheme is the one in paras
+# 4.9 and 5.4(c), and so is the time: "if the grievance remains unresolved up to one month" (para 5.4(c)).
+# The Directions don't say the rest. It is from RBI's FAQ on the Scheme (in force from 1 July 2026),
+# https://www.rbi.org.in/commonman/english/scripts/FAQs.aspx?Id=3407, read on 26 December 2026: the bank first, and also
+# when the customer isn't satisfied with its answer (Q17); within 90 days (Q17); free of charge (Q21). Compare those with
+# the Scheme itself before relying on them.
 escalation:
   text: >-
-    If you don't agree, write to our grievance officer at {grievance_contact}. If you aren't satisfied with the answer,
-    or get none within 30 days (or the longer time that payment rules allow), you can complain to the RBI Ombudsman free
-    of charge at https://cms.rbi.org.in, within 90 days of our last message or of that time running out, whichever is
-    later.
+    If you don't agree, write to our grievance officer at {grievance_contact}. If your complaint isn't resolved within one
+    month, or you aren't satisfied with the answer, you can complain free of charge under the Reserve Bank – Integrated
+    Ombudsman Scheme, 2026, at https://cms.rbi.org.in, within 90 days of that month ending or of our last message,
+    whichever is later.
 rules:
-  - id: DPCP-UPI-P2P
-    rail: upi_p2p
-    scenario: beneficiary_not_credited
-    tat_days: 1
-    compensation_per_day: 100
-    obligated_party: beneficiary bank
-    expected_action: auto-reversal
-    citation: "Table 1, UPI: beneficiary account not credited"
-  - id: DPCP-UPI-P2M
-    rail: upi_p2m
-    scenario: merchant_not_confirmed
-    tat_days: 5
-    compensation_per_day: 100
-    obligated_party: acquirer / payee PSP
-    expected_action: auto-reversal
-    citation: "Table 1, UPI: merchant payment without confirmation"
-  - id: DPCP-IMPS
-    rail: imps
-    scenario: beneficiary_not_credited
-    tat_days: 1
-    compensation_per_day: 100
-    obligated_party: beneficiary bank
-    expected_action: auto-reversal
-    citation: "Table 1, IMPS: beneficiary account not credited"
+  # ---- 1 ATMs, including micro-ATMs
   - id: DPCP-ATM
     rail: atm
     scenario: cash_not_dispensed
+    source: "RBI/DPSS/2026-27/484, Table 1, Sl. no. 1(a)"
+    verified: true
+    citation: "Table 1, Sl. no. 1(a), ATM: account debited but cash not dispensed"
+    t: calendar_date
     tat_days: 5
     compensation_per_day: 100
-    obligated_party: issuer bank
-    expected_action: reversal
-    citation: "Table 1, ATM: account debited but cash not dispensed"
+    expected_action: "pro-active reversal (R), to the credit of the account holder"
+    obligated_party: issuer
+    inferred: true
+    obligated_party_basis: "our reading, Table 1 names nobody: para 4.6, reversal is effected at the issuer's end"
+    compensation_payee: account_holder
+    compensation_payee_basis: "Table 1, Sl. no. 1(a), column IV: to the credit of the account holder"
+  # ---- 2 Cards
+  - id: DPCP-CARD-TO-CARD
+    rail: card_to_card
+    scenario: beneficiary_not_credited
+    source: "RBI/DPSS/2026-27/484, Table 1, Sl. no. 2(a)"
+    verified: true
+    citation: "Table 1, Sl. no. 2(a), card to card transfer: beneficiary card account not credited"
+    t: calendar_date
+    tat_days: 1
+    compensation_per_day: 100
+    expected_action: "reversal (R) if credit is not effected to the beneficiary account"
+    obligated_party: beneficiary_bank
+    inferred: true
+    obligated_party_basis: "our reading, Table 1 names nobody: same failure as Sl. no. 3(a) and 4(a), and para 4.6 has the money come from the beneficiary end"
+    compensation_payee: beneficiary
+    compensation_payee_basis: "para 4.4(a): credit-push, the beneficiary wasn't credited"
+    originator_delay: &originator_delay
+      obligated_party: originator_bank
+      inferred: true
+      compensation_payee: originator
+      basis: "para 4.4(b): delay in initiating the transaction at the originator bank's end"
   - id: DPCP-POS
     rail: card_pos
     scenario: merchant_not_confirmed
+    source: "RBI/DPSS/2026-27/484, Table 1, Sl. no. 2(b)"
+    verified: true
+    citation: "Table 1, Sl. no. 2(b), card present (PoS), including cash at PoS: no confirmation at the merchant"
+    t: calendar_date
     tat_days: 5
     compensation_per_day: 100
-    obligated_party: issuer / acquirer
     expected_action: auto-reversal
-    citation: "Table 1, card present (PoS): no confirmation to merchant"
+    obligated_party: acquirer
+    inferred: true
+    obligated_party_basis: "our reading, Table 1 names nobody: same failure as Sl. no. 5(a), which names the acquirer, and para 4.6 has the money come from the beneficiary end"
+    compensation_payee: account_holder
+    compensation_payee_basis: "our reading, paras 4.1, 4.8 and 3.1: compensation goes to the customer, here the one who was debited"
+  - id: DPCP-CNP
+    rail: card_not_present
+    scenario: merchant_not_confirmed
+    source: "RBI/DPSS/2026-27/484, Table 1, Sl. no. 2(c)"
+    verified: true
+    citation: "Table 1, Sl. no. 2(c), card not present (e-commerce): no confirmation at the merchant's system"
+    t: calendar_date
+    tat_days: 5
+    compensation_per_day: 100
+    expected_action: auto-reversal
+    obligated_party: acquirer
+    inferred: true
+    obligated_party_basis: "our reading, Table 1 names nobody: same failure as Sl. no. 5(a), which names the acquirer, and para 4.6 has the money come from the beneficiary end"
+    compensation_payee: account_holder
+    compensation_payee_basis: "our reading, paras 4.1, 4.8 and 3.1: compensation goes to the customer, here the one who was debited"
+  # ---- 3 IMPS
+  - id: DPCP-IMPS
+    rail: imps
+    scenario: beneficiary_not_credited
+    source: "RBI/DPSS/2026-27/484, Table 1, Sl. no. 3(a)"
+    verified: true
+    citation: "Table 1, Sl. no. 3(a), IMPS: beneficiary account not credited"
+    t: calendar_date
+    tat_days: 1
+    compensation_per_day: 100
+    expected_action: "auto-reversal (R) by the beneficiary bank"
+    obligated_party: beneficiary_bank
+    obligated_party_basis: "Table 1, Sl. no. 3(a), column III"
+    compensation_payee: beneficiary
+    compensation_payee_basis: "para 4.4(a): credit-push, the beneficiary wasn't credited"
+    originator_delay: *originator_delay
+  # ---- 4 UPI
+  - id: DPCP-UPI-P2P
+    rail: upi_p2p
+    scenario: beneficiary_not_credited
+    source: "RBI/DPSS/2026-27/484, Table 1, Sl. no. 4(a)"
+    verified: true
+    citation: "Table 1, Sl. no. 4(a), UPI transfer of funds: beneficiary account not credited"
+    t: calendar_date
+    tat_days: 1
+    compensation_per_day: 100
+    expected_action: "auto-reversal (R) by the beneficiary bank"
+    obligated_party: beneficiary_bank
+    obligated_party_basis: "Table 1, Sl. no. 4(a), column III"
+    compensation_payee: beneficiary
+    compensation_payee_basis: "para 4.4(a): credit-push, the beneficiary wasn't credited"
+    originator_delay: *originator_delay
+  - id: DPCP-UPI-P2M
+    rail: upi_p2m
+    scenario: merchant_not_confirmed
+    source: "RBI/DPSS/2026-27/484, Table 1, Sl. no. 4(b)"
+    verified: true
+    citation: "Table 1, Sl. no. 4(b), UPI payment to a merchant: no confirmation at the merchant"
+    t: calendar_date
+    tat_days: 5
+    compensation_per_day: 100
+    expected_action: auto-reversal
+    obligated_party: acquirer
+    inferred: true
+    obligated_party_basis: "our reading, Table 1 names nobody: same failure as Sl. no. 5(a), which names the acquirer, and para 4.6 has the money come from the beneficiary end"
+    compensation_payee: account_holder
+    compensation_payee_basis: "our reading, paras 4.1, 4.8 and 3.1: compensation goes to the customer, here the one who was debited"
+  # ---- 5 Aadhaar Enabled Payment System, including Aadhaar Pay
+  - id: DPCP-AEPS-MERCHANT
+    rail: aeps
+    scenario: merchant_not_confirmed
+    source: "RBI/DPSS/2026-27/484, Table 1, Sl. no. 5(a)"
+    verified: true
+    citation: "Table 1, Sl. no. 5(a), AePS: no confirmation at the merchant"
+    t: calendar_date
+    tat_days: 5
+    compensation_per_day: 100
+    expected_action: "acquirer initiates a credit adjustment"
+    obligated_party: acquirer
+    obligated_party_basis: "Table 1, Sl. no. 5(a), column III"
+    compensation_payee: account_holder
+    compensation_payee_basis: "our reading, paras 4.1, 4.8 and 3.1: compensation goes to the customer, here the one who was debited"
+  - id: DPCP-AEPS
+    rail: aeps
+    scenario: beneficiary_not_credited
+    source: "RBI/DPSS/2026-27/484, Table 1, Sl. no. 5(b)"
+    verified: true
+    citation: "Table 1, Sl. no. 5(b), AePS: beneficiary account not credited"
+    t: calendar_date
+    tat_days: 5
+    compensation_per_day: 100
+    expected_action: "acquirer initiates a credit adjustment"
+    obligated_party: acquirer
+    obligated_party_basis: "Table 1, Sl. no. 5(b), column III (one cell for 5(a) and 5(b))"
+    compensation_payee: beneficiary
+    compensation_payee_basis: "para 4.4(a): credit-push, the beneficiary wasn't credited"
+    originator_delay: *originator_delay
+  # ---- 6 Aadhaar Payment Bridge System
+  - id: DPCP-APBS
+    rail: apbs
+    scenario: beneficiary_not_credited
+    source: "RBI/DPSS/2026-27/484, Table 1, Sl. no. 6(a)"
+    verified: true
+    citation: "Table 1, Sl. no. 6(a), APBS: delay in crediting the beneficiary's account"
+    t: calendar_date
+    tat_days: 1
+    compensation_per_day: 100
+    expected_action: "beneficiary bank reverses the transaction"
+    obligated_party: beneficiary_bank
+    obligated_party_basis: "Table 1, Sl. no. 6(a), column III"
+    compensation_payee: beneficiary
+    compensation_payee_basis: "para 4.4(a): credit-push, the beneficiary wasn't credited"
+    originator_delay: *originator_delay
+  # ---- 7 NACH
+  - id: DPCP-NACH
+    rail: nach
+    scenario: beneficiary_not_credited
+    source: "RBI/DPSS/2026-27/484, Table 1, Sl. no. 7(a)"
+    verified: true
+    citation: "Table 1, Sl. no. 7(a), NACH: delay in crediting the beneficiary's account or in reversal"
+    t: calendar_date
+    tat_days: 1
+    compensation_per_day: 100
+    expected_action: "beneficiary bank reverses the uncredited transaction"
+    obligated_party: beneficiary_bank
+    obligated_party_basis: "Table 1, Sl. no. 7(a), column III"
+    compensation_payee: beneficiary
+    compensation_payee_basis: "para 4.4(a): credit-push, the beneficiary wasn't credited"
+    originator_delay: *originator_delay
+  - id: DPCP-NACH-REVOKED
+    rail: nach
+    scenario: debit_after_revocation
+    source: "RBI/DPSS/2026-27/484, Table 1, Sl. no. 7(b)"
+    verified: true
+    citation: "Table 1, Sl. no. 7(b), NACH: account debited although the customer had revoked the mandate"
+    t: calendar_date
+    tat_days: 1
+    compensation_per_day: 100
+    expected_action: "customer's bank is responsible for the debit and completes the resolution"
+    obligated_party: customer_bank
+    obligated_party_basis: "Table 1, Sl. no. 7(b), column III"
+    compensation_payee: account_holder
+    compensation_payee_basis: "our reading, paras 4.1, 4.8 and 3.1: compensation goes to the customer, here the one who was debited"
+  # ---- 8 Prepaid instruments (cards and wallets)
+  - id: DPCP-PPI-OFF-US
+    rail: ppi_off_us
+    inherits: rode_on  # "The TAT and compensation rule of respective system shall apply."
+    source: "RBI/DPSS/2026-27/484, Table 1, Sl. no. 8(a)"
+    verified: true
+    citation: "Table 1, Sl. no. 8(a), PPI off-us: the rule of the system it rode on"
+  - id: DPCP-PPI-ON-US
+    rail: ppi_on_us
+    scenario: beneficiary_not_credited
+    source: "RBI/DPSS/2026-27/484, Table 1, Sl. no. 8(b)"
+    verified: true
+    citation: "Table 1, Sl. no. 8(b), PPI on-us: beneficiary's PPI not credited"
+    t: calendar_date
+    tat_days: 1
+    compensation_per_day: 100
+    expected_action: "reversal effected in the remitter's account"
+    obligated_party: issuer
+    inferred: true
+    obligated_party_basis: "our reading, Table 1 names nobody: on-us means one issuer at both ends, and it reverses in the remitter's account"
+    compensation_payee: beneficiary
+    compensation_payee_basis: "para 4.4(a): credit-push, the beneficiary wasn't credited"
+    originator_delay: *originator_delay
+  - id: DPCP-PPI-ON-US-MERCHANT  # row 8(b) lists two incidents with one time and one amount
+    rail: ppi_on_us
+    scenario: merchant_not_confirmed
+    source: "RBI/DPSS/2026-27/484, Table 1, Sl. no. 8(b)"
+    verified: true
+    citation: "Table 1, Sl. no. 8(b), PPI on-us: PPI debited, no confirmation at the merchant"
+    t: calendar_date
+    tat_days: 1
+    compensation_per_day: 100
+    expected_action: "reversal effected in the remitter's account"
+    obligated_party: issuer
+    inferred: true
+    obligated_party_basis: "our reading, Table 1 names nobody: on-us means one issuer at both ends, and it reverses in the remitter's account"
+    compensation_payee: account_holder
+    compensation_payee_basis: "our reading, paras 4.1, 4.8 and 3.1: compensation goes to the customer, here the one who was debited"

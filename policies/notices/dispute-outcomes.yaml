@@ -3,15 +3,19 @@
 # Before you use these with real customers, have your compliance team read every line, and register the texts where that
 # is required (WhatsApp templates, SMS sender rules). Raise `version` with every change: it is kept with each message.
 #
+# `reversed_to_bank` is used instead of `reversed` when we are not the bank whose account was debited.
 # Filled in: {case} {utr} {amount} {reference} {reason} {days} {escalation}
 #   {reason}      from `reasons` below, by what the files showed
 #   {escalation}  from the regulatory policy file, with your grievance contact
 id: dispute-outcomes
-version: "1.0"
+version: "1.1"
 outcomes:
   reversed: >-
     Case {case}: we've returned {amount} for payment {utr} to your account. Our reference is {reference}.
     You don't need to do anything else.
+  reversed_to_bank: >-
+    Case {case}: we've sent {amount} for payment {utr} back to your bank, which has to credit your account the same day it
+    receives it. Our reference is {reference}. If you can't see the money, please ask your bank.
   rejected: >-
     Case {case}: we've checked payment {utr} ({amount}) and closed your report. {reason} {escalation}
   compensation: >-

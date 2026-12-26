@@ -22,12 +22,39 @@ class Rail(StrEnum):
     IMPS = "imps"
     ATM = "atm"
     CARD_POS = "card_pos"
+    CARD_TO_CARD = "card_to_card"
+    CARD_NOT_PRESENT = "card_not_present"  # e-commerce
+    AEPS = "aeps"  # Aadhaar Enabled Payment System, including Aadhaar Pay
+    APBS = "apbs"  # Aadhaar Payment Bridge System
+    NACH = "nach"
+    PPI_ON_US = "ppi_on_us"  # wallet or prepaid card, both ends with the same issuer
+    PPI_OFF_US = "ppi_off_us"  # rides on another rail (`Case.rode_on`), whose row applies
 
 
 class Scenario(StrEnum):
     BENEFICIARY_NOT_CREDITED = "beneficiary_not_credited"
     MERCHANT_NOT_CONFIRMED = "merchant_not_confirmed"
     CASH_NOT_DISPENSED = "cash_not_dispensed"
+    DEBIT_AFTER_REVOCATION = "debit_after_revocation"  # the customer had revoked the mandate
+    ORIGINATOR_DELAY = "originator_delay"  # the originator bank was late in starting it (para 4.4b)
+
+
+class Party(StrEnum):
+    """Who has to resolve a failed payment and pay for delay."""
+
+    BENEFICIARY_BANK = "beneficiary_bank"
+    ORIGINATOR_BANK = "originator_bank"
+    ACQUIRER = "acquirer"
+    ISSUER = "issuer"
+    CUSTOMER_BANK = "customer_bank"
+
+
+class Payee(StrEnum):
+    """Who gets the compensation."""
+
+    BENEFICIARY = "beneficiary"
+    ORIGINATOR = "originator"
+    ACCOUNT_HOLDER = "account_holder"  # the customer who was debited
 
 
 DEFAULT_SCENARIO = {
@@ -36,7 +63,46 @@ DEFAULT_SCENARIO = {
     Rail.UPI_P2M: Scenario.MERCHANT_NOT_CONFIRMED,
     Rail.CARD_POS: Scenario.MERCHANT_NOT_CONFIRMED,
     Rail.ATM: Scenario.CASH_NOT_DISPENSED,
+    Rail.CARD_TO_CARD: Scenario.BENEFICIARY_NOT_CREDITED,
+    Rail.CARD_NOT_PRESENT: Scenario.MERCHANT_NOT_CONFIRMED,
+    Rail.AEPS: Scenario.BENEFICIARY_NOT_CREDITED,
+    Rail.APBS: Scenario.BENEFICIARY_NOT_CREDITED,
+    Rail.NACH: Scenario.BENEFICIARY_NOT_CREDITED,
+    Rail.PPI_ON_US: Scenario.BENEFICIARY_NOT_CREDITED,
+    Rail.PPI_OFF_US: Scenario.BENEFICIARY_NOT_CREDITED,
 }
+
+
+class TenantRole(StrEnum):
+    """Which part the company running Verita has in a payment. It decides whether we resolve and compensate, or
+    dispute the party that has to."""
+
+    ORIGINATOR_BANK = "originator_bank"  # holds the account that was debited
+    BENEFICIARY_BANK = "beneficiary_bank"
+    ACQUIRER = "acquirer"
+    PSP = "psp"
+    TPAP = "tpap"  # third-party app provider
+
+    def answers_for(self, party: str) -> bool:
+        """Whether this role is that party in Table 1. The bank of the customer who was debited is the issuer of a
+        card or wallet and the "customer's bank" of a mandate (para 4.6 writes "issuer / originator"). Table 1 puts
+        no duty on a PSP or an app provider."""
+        return party in _ANSWERS_FOR.get(self, ())
+
+
+_ANSWERS_FOR: dict[TenantRole, set[str]] = {
+    TenantRole.ORIGINATOR_BANK: {Party.ORIGINATOR_BANK, Party.ISSUER, Party.CUSTOMER_BANK},
+    TenantRole.BENEFICIARY_BANK: {Party.BENEFICIARY_BANK},
+    TenantRole.ACQUIRER: {Party.ACQUIRER},
+}
+
+
+class Funds(StrEnum):
+    """Where the money of an uncredited payment is, as far as the files show."""
+
+    NOT_BACK = "not_back"  # no file shows it coming back
+    WITH_US = "with_us"  # we are the payer's bank and have received it (R, para 4.6)
+    SENT_BACK = "sent_back"  # it went back to the payer's bank, and that isn't us
 
 
 class Outcome(StrEnum):
@@ -75,6 +141,8 @@ class Complaint(BaseModel):
     received_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     text: str = ""
     customer_id: str | None = None
+    originator_bank: str = ""  # the two institutions, if whoever took the complaint knows them
+    beneficiary_bank: str = ""
 
 
 class SourceRecord(BaseModel):
@@ -84,7 +152,7 @@ class SourceRecord(BaseModel):
     utr: str
     rrn: str = ""
     amount_paise: int
-    status: str  # normalised: debited | reversed | success | failed | pending | credited | not_credited
+    status: str  # normalised: debited | reversed | success | failed | pending | credited | not_credited | returned
     at: str = ""
     file: str = ""
     line: int = 0
@@ -127,13 +195,25 @@ class Deadline(BaseModel):
     rule_id: str
     citation: str
     reference: str
+    t: date | None = None  # T: the calendar date of the payment (para 4.5)
+    tat_days: int | None = None
     due: date  # by regulation
-    days_left: int  # to whichever comes first, that or the portal's
+    days_left: int  # to whichever comes first: that, the portal's, or crediting the customer (para 4.6)
     days_late: int
     compensation_per_day: int
     compensation_due: int
     obligated_party: str
+    obligated_party_basis: str = ""  # the paragraph or cell it rests on
+    inferred: bool = False  # Table 1 doesn't name the obligated party
+    compensation_payee: str = ""
+    compensation_payee_basis: str = ""
+    ours: bool = False  # whether the obligated party is us; if not, this is the deadline of the party we dispute
     portal_due: date | None = None  # when a dispute portal wants an answer; never changes what is owed
+
+    @property
+    def regulated(self) -> bool:
+        """False when only a portal's own deadline is known."""
+        return self.tat_days is not None
 
     @property
     def breached(self) -> bool:
@@ -144,11 +224,29 @@ class Deadline(BaseModel):
         return not self.breached and self.days_left <= 0
 
 
+class PassThrough(BaseModel):
+    """Para 4.6: once the money is back with the payer's bank, that bank credits the customer the same day."""
+
+    received_on: date
+    credited_on: date | None = None
+    days_late: int = 0  # until it was credited, or until now
+    citation: str = "RBI/DPSS/2026-27/484, para 4.6"
+
+    @property
+    def due(self) -> date:
+        return self.received_on
+
+    @property
+    def breached(self) -> bool:
+        return self.days_late > 0
+
+
 class Recommendation(BaseModel):
     action: Action
     because: str
     rule: str  # the recommendation rule (RA-x)
     cites: list[str]  # regulation rule id, reconciliation rule, evidence refs
+    against: str = ""  # who a dispute is raised against
 
 
 class Case(BaseModel):
@@ -157,10 +255,17 @@ class Case(BaseModel):
     utr: str
     rrn: str = ""  # the payment's other reference, if a source file ties the two together
     rail: Rail
+    rode_on: Rail | None = None  # for an off-us wallet payment: the system that carried it
     scenario: Scenario
+    international: bool = False  # one end is outside India, so the Directions don't cover it (para 4.3)
     amount_paise: int | None = None
     customer_id: str | None = None
     txn_date: date | None = None
+    our_role: str = ""  # TenantRole; empty on cases from before it was a setting
+    on_us: bool = False  # both ends are with us, so we hold both banks' duties whatever `our_role` says
+    funds: Funds = Funds.NOT_BACK
+    returned_on: date | None = None  # R: when the money got back to the payer's bank, if a file says when
+    pass_through: PassThrough | None = None  # only when we are the payer's bank and the money came back
     status: CaseStatus = CaseStatus.OPEN
     complaints: list[Complaint] = Field(default_factory=list)
     reconciliation: Reconciliation | None = None
@@ -182,6 +287,11 @@ class Case(BaseModel):
     @property
     def amount_band(self) -> str:
         return amount_band(self.amount_paise)
+
+    @property
+    def reversal_reaches_customer(self) -> bool:
+        """Our reversal credits the customer only if we are their bank. Otherwise it goes to their bank first."""
+        return self.on_us or self.our_role in {"", TenantRole.ORIGINATOR_BANK}
 
 
 BANDS = [(50_000, "up to 500"), (200_000, "501-2,000"), (1_000_000, "2,001-10,000"), (5_000_000, "10,001-50,000")]

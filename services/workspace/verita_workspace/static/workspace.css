@@ -111,7 +111,7 @@ ul.sources { margin: 0; padding-left: 1.1rem; } ul.sources li { margin: .3rem 0;
 .outcome { border-radius: 4px; padding: .05rem .45rem; font-size: .8rem; font-weight: 600; background: var(--code); white-space: nowrap; }
 .o-not_credited { background: #e9f0fb; color: #2a5291; } .o-credited, .o-already_reversed { background: var(--ok-bg); color: var(--ok); }
 .o-conflict, .o-not_found { background: var(--bad-bg); color: var(--bad); } .o-pending { background: var(--warn-bg); color: var(--warn); }
-.st { font-weight: 600; font-size: .82rem; } .st-failed, .st-not_credited { color: var(--bad); } .st-success, .st-credited { color: var(--ok); } .st-pending { color: var(--warn); } .st-reversed { color: #2a5291; }
+.st { font-weight: 600; font-size: .82rem; } .st-failed, .st-not_credited { color: var(--bad); } .st-success, .st-credited { color: var(--ok); } .st-pending { color: var(--warn); } .st-reversed, .st-returned { color: #2a5291; }
 .card.clock .big { font-size: 1.6rem; font-weight: 700; margin: .2rem 0; }
 .card.clock.late { border-color: color-mix(in srgb, var(--bad) 40%, var(--line)); } .card.clock.late .big { color: var(--bad); }
 .card.clock.today .big { color: var(--warn); }

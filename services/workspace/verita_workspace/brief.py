@@ -66,6 +66,11 @@ EVENT_LABEL = {
     "trust_caller_facts_published": "Trust in facts sent by callers changed",
     "trust_caller_facts_refused": "Change refused: trust facts sent by callers",
     "trust_caller_facts_withdrawn": "Change withdrawn: trust facts sent by callers",
+    "assistant_money_proposed": "Change proposed: money actions by the assistant",
+    "assistant_money_published": "Money actions by the assistant changed",
+    "assistant_money_refused": "Change refused: money actions by the assistant",
+    "assistant_money_withdrawn": "Change withdrawn: money actions by the assistant",
+    "assistant_refused": "The assistant asked for an action it may not ask for",
     "limits_seeded": "First approval limits set from configuration",
     "limit_proposed": "Approval limit change proposed",
     "limit_published": "Approval limit changed",
@@ -224,6 +229,8 @@ def build_brief(rec: RequestRecord, policy: CompiledPolicy | None, records: list
         warnings.append(f"Decided under {d.policy_id}@{d.policy_version}; {policy.policy.version} is active now.")
     if rec.caller_facts_trusted:
         warnings.append("Decided on facts the caller sent. Nothing verified them.")
+    if rec.by_assistant and (policy is None or policy.needs_amount):
+        warnings.append("The chat assistant asked for this. Your company's settings allow it to.")
     amount = policy.action.rupees(req.args) if policy else req.args.get("amount")
     refs = {rec.result.reference} if rec.result and rec.result.reference else set()
     result = None

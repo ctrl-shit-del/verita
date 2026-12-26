@@ -14,6 +14,7 @@ from conftest import NOW
 from sandbox import TENANT
 from sandbox.stack import Stack, build_stack
 from verita_disputes import CaseStatus, Complaint, NoticeState, NoticeTemplates, Rail, TatTable
+from verita_disputes.chat import describe, reversal_executed
 from verita_gateway import RequestState
 
 ASHA, MAIL = "919876500001", "asha@example.com"
@@ -105,14 +106,34 @@ def test_a_rejection_gives_the_reason_and_how_to_escalate(st: Stack) -> None:
     st.world.disputes.notices.run_once()
     text = heard(st)["whatsapp"][0]
     assert "money reached the receiver" in text and "files agree" not in text  # never the reviewer's own words
-    assert "grievance@acme-lending.example" in text and "https://cms.rbi.org.in" in text and "30 days" in text
+    assert "grievance@acme-lending.example" in text and "https://cms.rbi.org.in" in text
+    assert "under the Reserve Bank – Integrated Ombudsman Scheme, 2026" in text  # noqa: RUF001 (paras 4.9, 5.4(c))
+    assert "within one month" in text and "30 days" not in text  # para 5.4(c)
 
 
 def test_compensation_is_its_own_message(st: Stack) -> None:
-    case = finish(st, "UTR1011", "sms")
-    st.world.disputes.notices.run_once()
+    svc = st.world.disputes  # an ATM withdrawal: we are the issuer, and our customer is the payee
+    svc.sources.load("atm_l.csv", b"txn_id,utr,customer_id,amount,status,posted_at,rail\n"
+                                  b"A1,ATM1,cust_asha,650.00,DEBIT,2026-12-16T10:00:00+05:30,atm")
+    svc.sources.load("atm_s.csv", b"utr,rrn,amount,credit_status,settlement_date\nATM1,,650.00,N,2026-12-17")
+    complain(st, "ATM1", "sms", rail=Rail.ATM)
+    case = finish(st, "ATM1", "sms")
+    svc.notices.run_once()
     assert states(st, case.case_id) == [("reversed", "sent"), ("compensation", "sent")]
     assert "Rs 400" in heard(st)["sms"][1] and "4 day(s) late" in heard(st)["sms"][1]
+
+
+def test_the_beneficiary_bank_does_not_tell_the_payer_that_money_reached_them() -> None:
+    """The reversal goes to the payer's bank and the compensation to the beneficiary: neither is in their account."""
+    st = build_stack(dispute_clock=lambda: NOW, dispute_role="beneficiary_bank")
+    case = finish(st, "UTR1011", "sms")
+    st.world.disputes.notices.run_once()
+    assert len(st.world.dispute_ops.credits) == 1 and states(st, case.case_id) == [("reversed", "sent")]
+    text = heard(st)["sms"][0]
+    assert "back to your bank" in text and "to your account. Our" not in text and "Rs 400" not in text
+    what, then = describe(st.world.disputes, case)
+    assert "sent back to your bank" in what and "compensation" not in then
+    assert not reversal_executed(st.world.disputes, case)
 
 
 def test_a_failed_send_is_tried_again_and_never_blocks_the_outcome(st: Stack) -> None:
@@ -189,7 +210,8 @@ def test_only_the_customer_of_the_case_is_told(st: Stack) -> None:
     assert st.service.address_for("app", "x", "cust_asha") is None
 
 
-def test_a_refund_that_fails_later_is_told_once(st: Stack) -> None:
+def test_a_refund_that_fails_later_is_told_once() -> None:
+    st = build_stack(dispute_clock=lambda: NOW, assistant_money=True)
     rz, svc = st.world.razorpay, st.world.disputes
     rz.payments["pay_A3"]["rrn"] = "635800000088"
     svc.sources.load("ledger_r.csv", b"txn_id,utr,customer_id,amount,status,posted_at,rail\n"

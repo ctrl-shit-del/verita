@@ -29,7 +29,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
 
-from sandbox import TENANT
+from sandbox import TENANT, demo_config
 from sandbox.dispute_scenes import Scenes
 from sandbox.disputes_data import synthetic_cases
 from sandbox.stack import build_stack
@@ -38,8 +38,8 @@ from verita_disputes.udir_mock import MockUdir, build_app
 
 IST = ZoneInfo("Asia/Kolkata")
 udir = MockUdir()
-stack = build_stack(autonomy_samples=40, portal=UdirPortal("http://testserver", udir.org_id,
-                                                          client=TestClient(build_app(udir))))  # type: ignore[arg-type]
+_portal = UdirPortal("http://testserver", udir.org_id, client=TestClient(build_app(udir)))  # type: ignore[arg-type]
+stack = build_stack(autonomy_samples=40, portal=_portal, **demo_config("disputes-demo"))  # one scene refunds from chat
 app = stack.app
 _svc = stack.world.disputes
 

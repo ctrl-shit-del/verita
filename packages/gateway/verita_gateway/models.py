@@ -245,6 +245,7 @@ class RequestRecord(BaseModel):
     result: ExecutionResult | None = None
     updated_at: datetime = Field(default_factory=utcnow)
     caller_facts_trusted: bool = False  # decided on facts nobody verified, because the tenant allows it
+    by_assistant: bool = False  # the chat assistant asked. Set from who is calling, never from what they sent
     # Sections of the facts only the caller knew when it was decided. `request.context` holds all facts used.
     caller_facts: dict[str, Any] = Field(default_factory=dict)
     idempotency_key: str | None = None  # of the execution attempt; a request only ever has one

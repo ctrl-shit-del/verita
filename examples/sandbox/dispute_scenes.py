@@ -28,7 +28,7 @@ LEDGER = "txn_id,utr,customer_id,amount,status,posted_at,rail\n"
 EXAMPLE_BANK = CsvFormat(
     kind=Kind.SETTLEMENT, format_id="example-bank-settlement", version="1", delimiter="|",
     columns=("txn ref", "bank rrn", "txn amt", "result", "settled on"), utr="txn ref", rrn="bank rrn",
-    amount="txn amt", at="settled on", status="result", statuses={"paid": "credited", "rtn": "not_credited"})
+    amount="txn amt", at="settled on", status="result", statuses={"paid": "credited", "rtn": "returned"})
 
 
 def _razorpay_answers(request: httpx.Request) -> httpx.Response:
@@ -79,6 +79,12 @@ class Scenes:
         lines = ", ".join(f"{x.file}#{x.line} {x.status.replace('_', ' ')}" for x in r.records)
         return f"{case.case_id}: {r.outcome.value.replace('_', ' ')} ({r.rule}) from {lines or 'no readable line'}"
 
+    @staticmethod
+    def _next(case: Case) -> str:
+        r = case.recommendation
+        assert r is not None
+        return r.action.value.replace("_", " ") + (f" with the {r.against.replace('_', ' ')}" if r.against else "")
+
     def bank_file(self) -> list[str]:
         self.svc.sources.registry.register(EXAMPLE_BANK)
         self._debit("EXB0002", "250.50", self.yesterday)
@@ -98,8 +104,16 @@ class Scenes:
         self.svc.sources.load(snap.name, snap.data)
         self._debit("635800000003", "500.00", self.yesterday, "upi_p2m")
         case = self._complain("635800000003", "sms", rail=Rail.UPI_P2M)
-        return [f"pulled {len(snap.data.splitlines()) - 1} payments and refunds", self._found(case),
-                *self._told(self._finish(case))]
+        out = [f"pulled {len(snap.data.splitlines()) - 1} payments and refunds", self._found(case),
+               f"we are the payer's bank and the money isn't back: {self._next(case)}"]
+        case = self._finish(case)
+        today = datetime.now(IST).date()
+        self.svc.sources.load("statement_635800000003.csv", (
+            "value_date,description,utr,debit,credit,balance\n"
+            f"{today},UPI return,635800000003,,500.00,900000.00").encode())
+        case = self.svc.refresh(case.case_id)
+        out.append(f"our bank statement shows it came back on {today}: {self._next(case)}")
+        return [*out, *self._told(self._finish(case))]
 
     def udir_complaint(self) -> list[str]:
         self._debit("635900000042", "820.00", str(datetime.now(IST).date()))
@@ -137,17 +151,17 @@ class Scenes:
         return [*out, f"{case.case_id} is open again; the refund request is {state}", *self._told(case)]
 
     def compensation(self) -> list[str]:
-        utr, paid = "635900000077", datetime.now(IST).date() - timedelta(days=5)  # due the next day
-        self._debit(utr, "650.00", str(paid))
+        utr, paid = "635900000077", datetime.now(IST).date() - timedelta(days=9)  # an ATM withdrawal: T + 5
+        self._debit(utr, "650.00", str(paid), "atm")
         self.svc.sources.load("settlement_late.csv", (
-            f"utr,rrn,amount,credit_status,settlement_date\n{utr},{utr},650.00,R,{paid + timedelta(days=1)}").encode())
-        case = self._complain(utr, "sms")
+            f"utr,rrn,amount,credit_status,settlement_date\n{utr},{utr},650.00,N,{paid + timedelta(days=1)}").encode())
+        case = self._complain(utr, "sms", rail=Rail.ATM)
         return self._told(self._finish(case))
 
     def play(self) -> list[tuple[str, list[str]]]:
         return [("A bank's own settlement layout", self.bank_file()),
                 ("Payments pulled from Razorpay (test fixtures)", self.razorpay()),
                 ("The money had arrived after all: rejected", self.rejection()),
-                ("Four days late: reversed, and compensation paid", self.compensation()),
+                ("An ATM paid out nothing, four days late: reversed, and compensation paid", self.compensation()),
                 ("A complaint from the UDIR mock", self.udir_complaint()),
                 ("A refund that fails later", self.refund_fails_later())]

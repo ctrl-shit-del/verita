@@ -23,7 +23,9 @@ from .portals import DisputePortal
 class PaymentOps(Protocol):
     def reverse(self, *, utr: str, amount_paise: int, idempotency_key: str) -> str: ...
 
-    def credit_compensation(self, *, utr: str, amount_rupees: int, idempotency_key: str) -> str: ...
+    def credit_compensation(self, *, utr: str, amount_rupees: int, payee: str, idempotency_key: str) -> str:
+        """`payee` says whose account of this payment is credited: beneficiary, originator or account_holder."""
+        ...
 
     # Raise verita_gateway.NotSent when nothing reached the back office. Any other error counts as "it may have posted".
     # Optional: `find_posting(idempotency_key) -> str | None`, the posting made for that key. With it, the workspace
@@ -51,10 +53,10 @@ class MockPaymentOps:
             self.on_reversal(utr, amount_paise, posting)
         return posting
 
-    def credit_compensation(self, *, utr: str, amount_rupees: int, idempotency_key: str) -> str:
+    def credit_compensation(self, *, utr: str, amount_rupees: int, payee: str, idempotency_key: str) -> str:
         with self._lock:
             if idempotency_key not in self.credits:
-                self.credits[idempotency_key] = {"utr": utr, "amount_rupees": amount_rupees,
+                self.credits[idempotency_key] = {"utr": utr, "amount_rupees": amount_rupees, "payee": payee,
                                                  "posting_id": f"CMP-{next(self._ids):06d}"}
             return str(self.credits[idempotency_key]["posting_id"])
 
@@ -83,6 +85,7 @@ class DisputeConnector:
             utr = "" if action == "reject_dispute" or on_portal else str(args["utr"])
             paise = int(args["amount_paise"]) if action == "reverse_payment" else 0
             rupees = int(args["amount_rupees"]) if action == "pay_compensation" else 0
+            payee = str(args["payee"]) if action == "pay_compensation" else ""
             rail = str(args["rail"]) if action == "raise_partner_dispute" else ""
             case_id = str(args["case_id"]) if action == "reject_dispute" else ""
         except (KeyError, TypeError, ValueError) as exc:
@@ -90,7 +93,8 @@ class DisputeConnector:
         if action == "reverse_payment":
             ref = self.ops.reverse(utr=utr, amount_paise=paise, idempotency_key=idempotency_key)
         elif action == "pay_compensation":
-            ref = self.ops.credit_compensation(utr=utr, amount_rupees=rupees, idempotency_key=idempotency_key)
+            ref = self.ops.credit_compensation(utr=utr, amount_rupees=rupees, payee=payee,
+                                               idempotency_key=idempotency_key)
         elif action == "raise_partner_dispute":
             ref = self.portal.raise_complaint(utr=utr, rail=rail, amount_paise=args.get("amount_paise"),
                                               reason=str(args.get("reason", "")),

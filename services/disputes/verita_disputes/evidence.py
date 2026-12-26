@@ -33,9 +33,12 @@ def build_pack(case: Case, gateway: Gateway, evidence: EvidenceStore) -> dict[st
     rec, dl = case.reconciliation, case.deadline
     pack: dict[str, Any] = {
         "case": {"case_id": case.case_id, "utr": case.utr, "rail": case.rail.value, "scenario": case.scenario.value,
+                 "international": case.international,
                  "amount": (case.amount_paise or 0) / 100, "customer_id": case.customer_id,
                  "transaction_date": str(case.txn_date) if case.txn_date else None, "status": case.status.value,
-                 "resolution": case.resolution},
+                 "resolution": case.resolution, "our_role": case.our_role, "on_us": case.on_us,
+                 "funds": case.funds.value,
+                 "returned_on": str(case.returned_on) if case.returned_on else None},
         "complaints": [c.model_dump(mode="json") for c in case.complaints],
         "portal_complaints": [p.model_dump(mode="json") for p in case.portal_cases],
         "reconciliation": None if rec is None else {
@@ -46,6 +49,8 @@ def build_pack(case: Case, gateway: Gateway, evidence: EvidenceStore) -> dict[st
                       for r in rec.records],
             "unreadable_rows": [q.model_dump() for q in rec.quarantined]},
         "deadline": None if dl is None else {**dl.model_dump(mode="json")},
+        "pass_through": {**case.pass_through.model_dump(mode="json"), "due": str(case.pass_through.due),
+                         "breached": case.pass_through.breached} if case.pass_through else None,
         "recommendation": case.recommendation.model_dump(mode="json") if case.recommendation else None,
         "decisions": [{
             "request_id": r.request.request_id, "action": r.request.action, "state": r.state.value,
@@ -88,6 +93,9 @@ def pack_pdf(pack: dict[str, Any]) -> bytes:
                                ("VALIGN", (0, 0), (-1, -1), "TOP")]))
         return t
 
+    def plain(name: str) -> str:
+        return escape(name.replace("_", " "))
+
     rec = pack["reconciliation"]
     if rec:
         story += [Paragraph(f"Reconciliation: {rec['outcome']} ({rec['rule']})", styles["Heading2"])]
@@ -105,7 +113,22 @@ def pack_pdf(pack: dict[str, Any]) -> bytes:
         story += [Spacer(1, 4 * mm), Paragraph("Turnaround time", styles["Heading2"]),
                   Paragraph(f"{dl['citation']} ({dl['reference']}). Due {dl['due']}; days late {dl['days_late']}; "
                             f"compensation Rs {dl['compensation_due']} at Rs {dl['compensation_per_day']}/day; "
-                            f"obligated party: {dl['obligated_party']}.", styles["BodyText"])]
+                            f"obligated party: {plain(dl['obligated_party'])}"
+                            f"{', inferred' if dl['inferred'] else ''} "
+                            f"({escape(dl['obligated_party_basis'])}); "
+                            f"compensation goes to the {plain(dl['compensation_payee']) or '-'} "
+                            f"({escape(dl['compensation_payee_basis'])}). "
+                            f"Our role: {'both banks (on-us)' if c['on_us'] else plain(c['our_role']) or '-'}, "
+                            f"so this is "
+                            f"{'our own deadline' if dl['ours'] else 'the deadline of that party'}.",
+                            styles["BodyText"])]
+    if pack["pass_through"]:
+        pt = pack["pass_through"]
+        story += [Paragraph(f"The money came back to us on {pt['received_on']} and had to be credited to the customer "
+                            f"the same day ({pt['citation']}). "
+                            + (f"Credited on {pt['credited_on']}. " if pt["credited_on"] else "Not credited yet. ")
+                            + (f"BREACH: {pt['days_late']} day(s) late." if pt["breached"] else "In time."),
+                            styles["BodyText"])]
     if pack["recommendation"]:
         r = pack["recommendation"]
         story += [Spacer(1, 4 * mm), Paragraph(f"Recommendation: {r['action']} ({r['rule']})", styles["Heading2"]),

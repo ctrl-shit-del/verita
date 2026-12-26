@@ -5,9 +5,11 @@ Files are read by the parsers in `parsers.py`, each into a small status vocabula
 - gateway     the payment gateway / PSP report: success | failed | pending
 - switch      the network response log (e.g. NPCI): success | failed | pending
 - settlement  the settlement file, the final word on whether the beneficiary got the money:
-              credited | not_credited (for ATM: cash dispensed or not)
+              credited | not_credited (for ATM: cash dispensed or not) | returned (not credited, and the money
+              went back to the payer's bank on the line's date: R in para 4.6 of the Directions)
 - bank_statement  the institution's account at its bank: debited | credited. Shown as evidence; it can raise a
-              disagreement about the amount but never decides the outcome
+              disagreement about the amount but never decides the outcome. At the payer's bank, a credit for the
+              payment shows that the money came back
 
 Records are matched by UTR, falling back to RRN. Every rule that decides the outcome has an id
 (RC-x) and lists the exact file lines it relied on, so the decision can be shown to an auditor.
@@ -145,6 +147,13 @@ def _refund_lines(records: list[SourceRecord]) -> list[SourceRecord]:
     return list(best.values())
 
 
+def return_lines(records: list[SourceRecord], *, payers_bank: bool) -> list[SourceRecord]:
+    """The lines that show the money of an uncredited payment going back to the payer's bank. A credit on our own bank
+    statement only means that if we are the payer's bank."""
+    return [r for r in records if (r.source == "settlement" and r.status == "returned")
+            or (payers_bank and r.source == "bank_statement" and r.status == "credited")]
+
+
 def reconcile(records: list[SourceRecord], quarantined: list[QuarantinedRow] | None = None) -> Reconciliation:
     unreadable = quarantined or []
     by: dict[str, list[SourceRecord]] = {}
@@ -213,12 +222,13 @@ def reconcile(records: list[SourceRecord], quarantined: list[QuarantinedRow] | N
                           + " and ".join(r.source for r in failed) + " reported a failure.", [st, *failed])
         return result(Outcome.CREDITED, "RC-3", "Settlement confirms the beneficiary was credited.",
                       [debit, st, *[r for r in responses if r.status == "success"]])
-    if st is not None and st.status == "not_credited":
+    if st is not None and st.status in {"not_credited", "returned"}:
         succeeded = [r for r in responses if r.status == "success"]
         if gw is not None and gw.status == "success" and (sw is None or sw.status == "success"):
             return result(Outcome.CONFLICT, "RC-6",
                           "Settlement shows no credit, but the gateway reported success.", [st, *succeeded])
-        return result(Outcome.NOT_CREDITED, "RC-5", "Settlement shows the beneficiary was not credited.",
+        return result(Outcome.NOT_CREDITED, "RC-5", "Settlement shows the beneficiary was not credited"
+                      + (" and the money was returned." if st.status == "returned" else "."),
                       [debit, st, *[r for r in responses if r.status in {"failed", "pending"}]])
     # no settlement line yet
     if responses and all(r.status == "failed" for r in responses):

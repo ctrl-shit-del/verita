@@ -3,6 +3,8 @@
 API keys carry scopes, so the agent that proposes actions can never approve them:
 
     agent     decide, execute, read requests
+    intake    the chat assistant: open or join cases, decide and execute what it asked for itself. No action that
+              handles money, unless the tenant's governed setting `assistant_money` allows it. Never with other scopes
     verifier  confirm step-up verification (the host app's OTP/passkey service)
     reviewer  approve or reject
     admin     kill switch, evidence verification
@@ -23,10 +25,11 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from verita_gateway import (
     ApprovalRefused,
+    AssistantRefused,
     Connector,
     DecisionRequest,
     ExecutionResult,
@@ -41,7 +44,7 @@ from verita_gateway import (
 )
 from verita_gateway.evidence import EvidenceStore
 
-SCOPES = {"agent", "verifier", "reviewer", "admin"}
+SCOPES = {"agent", "intake", "verifier", "reviewer", "admin"}
 
 
 @dataclass(frozen=True)
@@ -49,6 +52,10 @@ class ApiKey:
     tenant_id: str
     principal: str  # who is acting: "support-bot", "otp-service", "maya@lender"
     scopes: frozenset[str]
+
+    def __post_init__(self) -> None:
+        if "intake" in self.scopes and len(self.scopes) > 1:
+            raise ValueError(f"the key of {self.principal} can't combine the 'intake' scope with another one")
 
 
 @dataclass
@@ -65,6 +72,19 @@ def hash_key(raw: str) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+def authenticate(api_keys: dict[str, ApiKey], authorization: str | None, *scopes: str) -> ApiKey:
+    """The key behind an Authorization header, if it has one of these scopes."""
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(401, "missing bearer key")
+    digest = hash_key(authorization.removeprefix("Bearer ").strip())
+    key = next((v for k, v in api_keys.items() if hmac.compare_digest(k, digest)), None)
+    if key is None:
+        raise HTTPException(401, "unknown key")
+    if not key.scopes & set(scopes):
+        raise HTTPException(403, f"key lacks the '{' or '.join(scopes)}' scope")
+    return key
+
+
 class ReportedResult:
     """Advisory mode: the caller already executed; this hands its reported outcome to the gateway."""
 
@@ -76,6 +96,8 @@ class ReportedResult:
 
 
 class DecisionIn(BaseModel):
+    model_config = ConfigDict(extra="allow")  # unknown fields do nothing; evidence names those an assistant sent
+
     action: str
     args: dict[str, Any] = Field(default_factory=dict)
     context: dict[str, Any] = Field(default_factory=dict)
@@ -127,23 +149,20 @@ def create_app(settings: Settings) -> FastAPI:
 
     app = FastAPI(title="Verita decision API", version="0.1.0", lifespan=lifespan)
 
-    def auth(scope: str) -> Any:
+    def auth(*scopes: str) -> Any:
         def dep(authorization: Annotated[str | None, Header()] = None) -> ApiKey:
-            if not authorization or not authorization.startswith("Bearer "):
-                raise HTTPException(401, "missing bearer key")
-            digest = hash_key(authorization.removeprefix("Bearer ").strip())
-            key = next((v for k, v in settings.api_keys.items() if hmac.compare_digest(k, digest)), None)
-            if key is None:
-                raise HTTPException(401, "unknown key")
-            if scope not in key.scopes:
-                raise HTTPException(403, f"key lacks the '{scope}' scope")
-            return key
+            return authenticate(settings.api_keys, authorization, *scopes)
         return Depends(dep)
+
+    def own_request(key: ApiKey, request_id: str) -> None:
+        """An assistant's key only runs what an assistant asked for, even if it got hold of another token."""
+        if "intake" in key.scopes and not gw.get(key.tenant_id, request_id).by_assistant:
+            raise HTTPException(403, "this key can only run its own requests")
 
     @app.exception_handler(GatewayError)
     async def gateway_error(_: Request, exc: GatewayError) -> JSONResponse:
         code = (404 if isinstance(exc, NotFound) else 409 if isinstance(exc, InvalidTransition)
-                else 403 if isinstance(exc, ApprovalRefused) else 400)
+                else 403 if isinstance(exc, ApprovalRefused | AssistantRefused) else 400)
         return JSONResponse({"error": type(exc).__name__, "detail": str(exc)}, status_code=code)
 
     @app.exception_handler(TokenError)
@@ -154,12 +173,16 @@ def create_app(settings: Settings) -> FastAPI:
         return {"token": token, "token_expires_in": settings.token_ttl_seconds if token else None}
 
     @app.post("/v1/decisions")
-    def decide(body: DecisionIn, key: ApiKey = auth("agent")) -> dict[str, Any]:
+    def decide(body: DecisionIn, key: ApiKey = auth("agent", "intake")) -> dict[str, Any]:
         extra = {"request_id": body.request_id} if body.request_id else {}
         req = DecisionRequest(tenant_id=key.tenant_id, action=body.action, args=body.args, context=body.context,
                               trust_floor=body.trust_floor, trust_signals=body.trust_signals,
                               channel=body.channel, subject=body.subject, **extra)
-        out = gw.decide(req)
+        assistant = "intake" in key.scopes  # from the key only
+        if assistant:
+            req.requested_by = key.principal
+        ignored = [name[:60] for name in list(body.model_extra or {})[:20]] if assistant else []
+        out = gw.decide(req, by_assistant=assistant, claims_ignored=ignored)
         d = out.decision
         return {
             "request_id": d.request_id, "decision_id": d.decision_id, "state": out.state.value,
@@ -190,14 +213,16 @@ def create_app(settings: Settings) -> FastAPI:
 
     @app.post("/v1/executions")
     def execute(body: ExecutionIn, idempotency_key: Annotated[str, Header()],
-                key: ApiKey = auth("agent")) -> dict[str, Any]:
+                key: ApiKey = auth("agent", "intake")) -> dict[str, Any]:
+        own_request(key, body.request_id)
         result = gw.execute(key.tenant_id, body.request_id, token=body.token, idempotency_key=idempotency_key)
         state = gw.get(key.tenant_id, body.request_id).state.value
         return {"request_id": body.request_id, "state": state, "result": result.model_dump(mode="json")}
 
     @app.post("/v1/executions/{request_id}/result")
     def report(request_id: str, body: ReportIn, idempotency_key: Annotated[str, Header()],
-               key: ApiKey = auth("agent")) -> dict[str, Any]:
+               key: ApiKey = auth("agent", "intake")) -> dict[str, Any]:
+        own_request(key, request_id)
         reported: Connector = ReportedResult(ExecutionResult(ok=body.ok, reference=body.reference,
                                                              detail=body.detail, error=body.error,
                                                              outcome_unknown=body.outcome_unknown and not body.ok))

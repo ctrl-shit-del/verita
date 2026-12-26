@@ -12,6 +12,7 @@ from .evidence import (
 )
 from .execution import (
     ApprovalRefused,
+    AssistantRefused,
     ChainedContextProvider,
     Connector,
     ContextProvider,
@@ -51,6 +52,7 @@ __all__ = [
     "ApproverError",
     "ApproverProposal",
     "ApproverSettings",
+    "AssistantRefused",
     "ChainedContextProvider",
     "Checkpoint",
     "Clause",

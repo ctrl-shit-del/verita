@@ -25,6 +25,9 @@ Part of [Verita](https://github.com/ctrl-shit-del/verita); usable on its own in 
 - **Verified facts.** `context_provider.fresh_context(request)` reads the facts from your system, when a request is
   decided and again right before it runs. Without them an action with money at stake escalates; the caller's `context`
   is not enough unless two people turn on `trust_caller_facts`.
+- **An assistant that can't move money.** `gw.decide(request, by_assistant=True)` raises `AssistantRefused` for any action
+  that handles money, until two people turn on `assistant_money`. Set `by_assistant` from who is calling, never from what
+  they sent. Being allowed to ask never changes the tier.
 - **Cumulative amounts.** `cumulative` in a policy's action adds up what already went back on one target.
 - **Evidence.** Per-tenant hash chain; payloads stored beside it so personal data can be
   erased without breaking verification; signed checkpoints catch a rewritten history.

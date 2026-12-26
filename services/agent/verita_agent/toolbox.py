@@ -3,6 +3,7 @@
 What the model can and cannot do:
 - It reads only the current customer's records; it cannot name another customer.
 - It proposes actions; the gateway decides. It never sees decision tokens.
+- It can't ask for an action that handles money unless the tenant's governed setting allows it. The gateway enforces it.
 - Policy facts come from the customer directory, not from the model's arguments.
 - Ticket requester, customer value and repeat-contact counts come from systems of record.
 - Unknown tools, unknown arguments and missing arguments are rejected.
@@ -18,7 +19,7 @@ from typing import Any, Protocol
 
 from verita_connectors.helpdesk import HelpdeskConnector, TicketBrief
 from verita_connectors.helpdesk import Priority as TicketPriority
-from verita_gateway import Connector, DecisionRequest, Gateway, RequestState, Tier
+from verita_gateway import AssistantRefused, Connector, DecisionRequest, Gateway, RequestState, Tier
 from verita_gateway.models import new_id
 
 from .directory import CustomerDirectory
@@ -161,7 +162,8 @@ class Toolbox:
         lines, names = [], []
         for name in sorted(self.allowed_actions):
             try:
-                policy = self.gateway.policy(session.tenant_id, name)
+                allowed = self.gateway.assistant_may(session.tenant_id, name)
+                policy = self.gateway.policy(session.tenant_id, name) if allowed else None
             except Exception:  # unreadable governance state: don't advertise actions that would only escalate
                 policy = None
             if policy is not None:
@@ -251,7 +253,13 @@ class Toolbox:
         req = DecisionRequest(tenant_id=session.tenant_id, action=action, args=args, context=context,
                               trust_floor=trust_floor, trust_signals=signals, channel=session.channel,
                               subject=session.customer_id)
-        out = self.gateway.decide(req)
+        try:
+            out = self.gateway.decide(req, by_assistant=True)
+        except AssistantRefused:
+            session.tried.append(f"{description} -> only the team can do this")
+            ticket = self._tool_create_ticket(session, events, subject="A request only the team can handle",
+                                              summary=description, requests=[description])
+            return {"status": "passed_to_team", "ticket_id": ticket["ticket_id"]}  # so the request isn't lost
         d = out.decision
         message = d.customer_message
         state = out.state.value
@@ -338,9 +346,12 @@ class Toolbox:
 
     def _governed(self, session: Session, action: str, args: dict[str, Any],
                   context: dict[str, Any]) -> dict[str, Any]:
-        out = self.gateway.decide(DecisionRequest(tenant_id=session.tenant_id, action=action, args=args,
-                                                  context=context, channel=session.channel,
-                                                  subject=session.customer_id))
+        try:
+            out = self.gateway.decide(DecisionRequest(tenant_id=session.tenant_id, action=action, args=args,
+                                                      context=context, channel=session.channel,
+                                                      subject=session.customer_id), by_assistant=True)
+        except AssistantRefused:  # no readable policy for it
+            return {"ok": False, "reference": None}
         if not out.token:
             return {"ok": False, "reference": None}
         res = self.gateway.execute(session.tenant_id, out.decision.request_id, token=out.token,

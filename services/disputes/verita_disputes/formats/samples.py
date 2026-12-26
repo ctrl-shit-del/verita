@@ -23,8 +23,8 @@ GATEWAY = CsvFormat(
 SETTLEMENT = CsvFormat(
     kind=Kind.SETTLEMENT, format_id="sample-settlement", version="1",
     columns=("utr", "rrn", "amount", "credit_status", "settlement_date"), at="settlement_date",
-    status="credit_status", statuses={"c": "credited", "credited": "credited", "y": "credited", "r": "not_credited",
-                                      "returned": "not_credited", "n": "not_credited"})
+    status="credit_status", statuses={"c": "credited", "credited": "credited", "y": "credited", "r": "returned",
+                                      "returned": "returned", "n": "not_credited"})
 
 SWITCH_SUCCESS = {"00"}
 SWITCH_PENDING = {"RB", "BT", "91", "U68"}  # timeouts and deemed-approved responses: outcome not final

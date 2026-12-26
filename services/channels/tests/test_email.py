@@ -18,7 +18,7 @@ ASHA = "asha@example.com"
 
 @pytest.fixture
 def st() -> Stack:
-    return build_stack()
+    return build_stack(assistant_money=True)
 
 
 def test_answers_in_the_same_thread(st: Stack) -> None:
@@ -108,11 +108,11 @@ def test_threads_and_seen_ids_survive_a_restart() -> None:
     migrate_ledger(admin)
     migrate_channels(admin)
     tenant = f"t_{uuid.uuid4().hex[:8]}"
-    st = build_stack(tenant=tenant, pg_dsn=app_dsn)
+    st = build_stack(tenant=tenant, pg_dsn=app_dsn, assistant_money=True)
     st.email(ASHA, "I was charged twice for my EMI, refund the duplicate 1500", subject="Double debit",
              message_id="<p1@example.com>")
     before = len(st.mail.to(ASHA))
-    restarted = build_stack(tenant=tenant, pg_dsn=app_dsn, reuse=st)
+    restarted = build_stack(tenant=tenant, pg_dsn=app_dsn, reuse=st, assistant_money=True)
     restarted.email(ASHA, "I was charged twice for my EMI, refund the duplicate 1500", message_id="<p1@example.com>")
     assert len(restarted.mail.to(ASHA)) == before  # the retry after restart was recognised
     restarted.email(ASHA, restarted.sms.last_code("919876500001"), message_id="<p2@example.com>")

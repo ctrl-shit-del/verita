@@ -2,6 +2,7 @@
   "tenants": {"acme": "policies/fintech"},
   "keys": [
     {"key": "dev-agent-key", "tenant": "acme", "principal": "support-bot", "scopes": ["agent"]},
+    {"key": "dev-intake-key", "tenant": "acme", "principal": "chat-assistant", "scopes": ["intake"]},
     {"key": "dev-otp-key", "tenant": "acme", "principal": "otp-service", "scopes": ["verifier"]},
     {"key": "dev-review-key", "tenant": "acme", "principal": "maya@acme", "scopes": ["reviewer"]},
     {"key": "dev-admin-key", "tenant": "acme", "principal": "risk@acme", "scopes": ["admin"]}

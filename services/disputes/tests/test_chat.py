@@ -112,12 +112,12 @@ def test_another_customers_reference_looks_like_one_that_does_not_exist(st: Stac
 
 
 # ---- the reference number --------------------------------------------------------------------------------
-@pytest.mark.parametrize("rail", list(Rail))
+@pytest.mark.parametrize("rail", list(REFERENCE_FORMATS))
 def test_reference_format_per_rail(rail: Rail) -> None:
     ok = REFERENCE_FORMATS[rail].fullmatch
     assert ok("412345678901")
     assert not any(ok(bad) for bad in ("41234567890", "4123456789012", "AXIS12345678", "UTR1001", ""))
-    assert bool(ok("7" * 23)) is (rail is Rail.CARD_POS)
+    assert bool(ok("7" * 23)) is rail.value.startswith("card_")
 
 
 def test_bad_references_open_nothing_and_explain(st: Stack) -> None:

@@ -42,7 +42,7 @@ STATUSES: dict[Kind, frozenset[str]] = {
     Kind.LEDGER: frozenset({"debited", "reversed"}),
     Kind.GATEWAY: frozenset({"success", "failed", "pending", *REFUND_STATUSES}),
     Kind.SWITCH: frozenset({"success", "failed", "pending"}),
-    Kind.SETTLEMENT: frozenset({"credited", "not_credited", "refunded"}),
+    Kind.SETTLEMENT: frozenset({"credited", "not_credited", "returned", "refunded"}),
     Kind.BANK_STATEMENT: frozenset({"debited", "credited"}),
 }
 

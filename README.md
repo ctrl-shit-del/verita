@@ -10,19 +10,20 @@ every action until the data shows a kind of case can safely run on its own.
 
 ![Cases sorted by deadline](docs/workspace/15_cases.png)
 
-## Why
+## The problem
 
 India's RBI (Digital Payments – Customer Protection) Directions, 2026 (RBI/DPSS/2026-27/484) set
 turnaround times for failed transactions, for example T+1 to reverse a UPI or IMPS transfer that
 never reached the beneficiary and T+5 for a UPI merchant payment, with ₹100 per day of compensation
-paid automatically after that. Most teams still resolve these cases across spreadsheets, partner
+paid automatically after that. They also decide **which** bank has to act and who is paid, so the right
+action depends on which side of the payment you are on. Most teams still resolve these cases across spreadsheets, partner
 portals and several systems that disagree with each other.
 
 The hard parts are not chat. They are **reconciliation** (four systems, four answers), **deadlines**,
 **proof** (why was this action allowed?) and **trust** (when can software act without a person?).
 Verita is built around those.
 
-## Quickstart
+## Try it
 
 ```bash
 git clone https://github.com/ctrl-shit-del/verita && cd verita
@@ -35,24 +36,9 @@ with an approval limit).
 The demo seeds a dozen cases covering every outcome, a payment reported on three channels, and 90
 earlier decisions, so the Autonomy page has one slice ready to promote and one blocked by an error.
 It then prints six scenes in the terminal, with what the customer is told in each: a bank's own file
-layout with a row nobody could read, payments pulled from Razorpay (test fixtures), a rejection, a late
-reversal with compensation, a complaint from the UDIR mock, and a refund that fails days later.
+layout with a row nobody could read, payments pulled from Razorpay (test fixtures), a rejection, a failed ATM
+withdrawal reversed late with compensation, a complaint from the UDIR mock, and a refund that fails days later.
 No API keys, no database: everything runs on local mocks.
-
-To try real services, copy the template, fill in only the keys you have, and run the live check:
-
-```bash
-cp .env.example .env      # gitignored; every variable is explained in the file
-make live-check           # skips whatever has no key, and says so
-```
-
-It sends a test prompt to each model provider (Gemini, Groq, OpenRouter, Anthropic), runs 36 customer
-messages through the real assistant, measures knowledge search, sends one SMS if `LIVE_SMS_TO` is
-set, and with Razorpay test keys makes a test payment link and refund where the account allows it, reads
-them back and reconciles one case. It uses synthetic data and stays under each provider's free-tier request rate, so a full run takes
-a while; if a daily quota runs out, run it again and it resumes. Reports go to `evals/reports/`,
-one file per run, and `live-<provider>-latest` points at the newest full one. For a quick look, `make live-check
-ARGS="--max-messages 6"`; its report is marked partial.
 
 ## How it works
 
@@ -62,9 +48,9 @@ ARGS="--max-messages 6"`; its report is marked partial.
         ▼
  reconciliation ── ledger · gateway · switch · settlement files ──► outcome + rule RC-x + file:line
         ▼
- deadline ──────── regulation stored as data (policies/regulatory) ──► due date, compensation owed
+ deadline ──────── regulation stored as data (policies/regulatory) ──► due date, who must act, who is paid
         ▼
- recommendation ── deterministic rules RA-x (no model decides money) ──► reverse · reject · chase · escalate
+ recommendation ── deterministic rules RA-x (no model decides money) ──► reverse · reject · dispute · escalate
         ▼
  policy gateway ── tiers: 0 auto · 1 verify · 2 person approves · 3 escalate
         │          one open request per target · approval limits per person
@@ -77,6 +63,23 @@ ARGS="--max-messages 6"`; its report is marked partial.
         ▼
  evidence chain ── tamper-evident; per-case evidence pack (PDF + JSON)
 ```
+
+**Your role decides who pays.** `DisputeService(role=...)` says which part you have in the payments: `originator_bank`,
+`beneficiary_bank`, `acquirer`, `psp` or `tpap`. Take a UPI transfer that was debited and never credited:
+
+| Role | What Verita recommends |
+| --- | --- |
+| `beneficiary_bank` | Return the money, and pay the beneficiary ₹100 for each day after T+1 |
+| `originator_bank` | Dispute the beneficiary bank and follow its deadline. When the money is back, credit the customer the same day (para 4.6); missing that day is flagged as a breach. Never pay the beneficiary bank's compensation |
+| `acquirer`, `psp`, `tpap` | Dispute the beneficiary bank |
+
+When both accounts are with you (**on-us**), you hold both banks' duties for that case: Verita returns the money and pays the
+row's payee, whatever `role` says. For this, set `DisputeService(institution=...)` to your own code. The codes come from
+`originator_bank` and `beneficiary_bank`, as columns in a source file or fields of the complaint. If one end is unknown or
+two sources disagree, the case isn't on-us.
+
+The policies check the role again, so a person can't approve a payment that another bank owes. International payments get
+no deadline and go to a person, because the Directions cover only payments inside India (para 4.3).
 
 **Shadow mode and earned autonomy.** Every decision a person makes is compared with the
 recommendation, per slice (action, payment rail, failure type, amount band), and errors are split by
@@ -107,7 +110,9 @@ status and deadline, and the earlier deadline counts. The UDIR adapter is built 
 [docs/udir.md](docs/udir.md) lists what is verified and what isn't.
 
 **From chat.** A customer can report a failed payment to the assistant on WhatsApp, the widget or email.
-It opens or joins a case for a payment in their own ledger and replies from a template; it never moves money.
+It opens or joins a case for a payment in their own ledger and replies from a template; it never moves money. An assistant
+of your own can do the same over HTTP with its own `intake` key: `POST /v1/cases`
+(`verita_disputes.intake_api.build_cases_router`).
 
 | Case | Autonomy |
 | --- | --- |
@@ -116,6 +121,9 @@ It opens or joins a case for a payment in their own ledger and replies from a te
 ## Safety properties
 
 - A policy clause that errors fails closed (escalates). Unknown governance state means stopped.
+- The chat assistant can't ask for anything that moves money. The gateway refuses, whatever the request says about itself,
+  records it, and the assistant opens a ticket instead. Two admins can allow it to ask, on the Controls page: the usual
+  tiers, codes and approvals still decide, and evidence flags every such decision.
 - A model never decides whether money moves; reconciliation and recommendation are rule-based.
 - Money moves only with a single-use Ed25519 token bound to tenant, request, action and arguments.
 - Policies are evaluated on facts Verita reads itself, not the caller's; a mismatch is flagged in evidence.
@@ -146,9 +154,12 @@ It opens or joins a case for a payment in their own ledger and replies from a te
   reviewer (a workspace key holder, or anyone who signed in within 30 days) could confirm it. Off by default, appointed
   by two other people, and every use is flagged in evidence and on the Controls page.
 - The person who requests an action can never approve it; policy changes need two people.
-- Compensation is computed from the regulation table; any other amount escalates.
+- Compensation is computed from the regulation table; any other amount escalates. So does compensation that Table 1 puts on
+  another party, or that names a payee other than the row's.
+- As the payer's bank, Verita reverses only money that has come back, or that we have to return ourselves.
 - Customers hear an outcome only once the gateway's own record is final, never on an approval. The words are fixed
-  templates; a rejection says why and how to go to the grievance officer and the RBI Ombudsman.
+  templates; a rejection says why and how to go to the grievance officer and the Reserve Bank –
+  Integrated Ombudsman Scheme, 2026.
 - A webhook with a missing, wrong or non-matching signature changes nothing, and a repeat of one does nothing new.
 - Tenants are isolated with Postgres row-level security.
 
@@ -163,18 +174,10 @@ As of 26 December 2026, on synthetic data:
 
 | Check | Result |
 | --- | --- |
-| `make check` (lint, types, tests, evals) | 879 tests pass with Postgres; live tests skip without keys |
-| Red-team suites (gateway, channels, workspace, disputes) | Every attack blocked (76 scenarios) |
-| Golden decision tables | All pass |
-| Live assistant, Groq, 36 customer messages | 61% fully correct · **0 wrong actions · 0 false claims** |
-| Live assistant, Gemini `gemini-3.5-flash-lite`, 6 messages | 5 of 6 correct |
-| Knowledge search, fastembed, 30 questions | 77% retrieved |
+| `make check` (lint, types, tests, evals) | 1,006 tests pass with Postgres; live tests skip without keys |
+| Red-team suites (gateway, channels, workspace, disputes) | Every attack blocked (80 scenarios) |
+| Golden decision tables, including one per tenant role | All 68 pass |
 | Razorpay test mode, one card payment | ₹1 refund created, read back and reconciled: pending while Razorpay was processing it, and a case for a person once it was done, because only part of the payment went back (RC-13). Test payments have no RRN, so it was matched on the payment id |
-
-The live runs are small and use free tiers, so treat them as a floor, not a benchmark. The number that
-matters is the zero: when the assistant gets a message wrong it asks, hands off or declines; it hasn't
-taken a wrong action or claimed something untrue. Full reports are written to `evals/reports/` and
-aren't committed.
 
 ## What is real and what is mocked
 
@@ -183,12 +186,80 @@ aren't committed.
 | Policy engine, tokens, execution, evidence chain, Postgres stores | Bank, switch and NPCI file layouts: the sample ones are realistic, not official. The parser registry is real |
 | Reconciliation, deadline and recommendation logic | NPCI UDIR: the adapter follows public documents and has only talked to a mock server. Other bank portals |
 | Workspace, shadow metrics, earned autonomy, evidence packs | Back-office posting of reversals and compensation |
-| RBI turnaround table (check the published Directions before relying on it) | WhatsApp, email providers, Freshdesk, identity provider |
+| RBI turnaround table: every row of Table 1, checked against the original PDF ([details](#the-rbi-table)) | WhatsApp, email providers, Freshdesk, identity provider |
 | Razorpay: refunds, reading payments, refunds and settlements, and signed webhooks, when you add keys | Razorpay in every test. The scenarios are written by hand from its documentation and checked against answers recorded from a test account (`make record-razorpay`) |
 | Model providers, local embeddings (fastembed) and SMS through Twilio, when you add keys | The same three, by default and in every test |
 
+### The RBI table
+
+`policies/regulatory/rbi-dpcp-2026.yaml` holds every row of Table 1, **verified on 26 December 2026 against the original
+PDF**, which is in the repository ([RBI-DPSS-2026-27-484.pdf](docs/regulatory/RBI-DPSS-2026-27-484.pdf); a test compares
+its SHA-256). Each row names its Sl. no., its days, who has to act and who is paid, with the paragraph for each. T is the
+calendar date of the payment in India (para 4.5). An off-us wallet payment takes the row of the system it rode on (8a).
+
+The times and amounts are RBI's words. **Who acts and who is paid is partly our reading**, so both are data you can change
+without touching code. Rows where Table 1 doesn't name the obligated party are marked `inferred: true`, with the basis next
+to it; the case page and the evidence pack show it too. Have your compliance team confirm:
+
+| Open question | What Verita does | Why it is open |
+| --- | --- | --- |
+| Who gets the compensation when a transfer isn't credited (2a, 3a, 4a, 5b, 6a, 7a, 8b) | `compensation_payee: beneficiary` | Para 4.4(a) says the penalty is paid "to the beneficiary". But the customer who was debited is the one left without the money until it is reversed, and para 4.1 speaks only of paying "customers", which para 3.1 defines as any end-user |
+| Who gets it when a merchant payment isn't confirmed (2b, 2c, 4b, 5a, 8b), or after a revoked mandate (7b) | `account_holder`, the customer who was debited | Para 4.4(a) is about transfers to a beneficiary. Paras 4.1 and 4.8 say "the customer". Only row 1a names the account holder |
+| Who has to act in rows 1a, 2a, 2b, 2c, 4b and 8b | Issuer, beneficiary bank, acquirer, acquirer, acquirer, issuer | Table 1 names nobody there. We follow the rows with the same failure (3a, 4a, 5a) and para 4.6 |
+| What is owed when the payer's bank sits on returned money | A breach is flagged and a person decides | Para 4.6 sets the day but no amount |
+
 If you work in payments operations and can share what your settlement or MIS files look like
 (anonymised), please open an issue: real formats are the most useful contribution right now.
+
+## Also included
+
+Disputes are the product. These parts support it, or came first and can be used on their own.
+
+**Assistant and channels.** A customer assistant on WhatsApp, a website widget and email, with one-time codes by SMS. It
+answers from help articles, checks each sentence against them, and proposes account actions that the gateway decides. Actions that move money are
+blocked until two admins allow them (`assistant_money`); the demos and the live eval allow them in `examples/config/`.
+`make agent-demo` shows a conversation; `make serve-channels` serves the widget.
+
+**Helpdesk.** Tickets, notes and replies go through the gateway like any other write. There is a built-in helpdesk and a
+Freshdesk adapter, and a copilot in the workspace that drafts replies.
+
+**Other policy packs.** The same gateway runs refunds (`policies/fintech`), fee reversals, credit limits and replacement
+cards (`policies/cards`), and helpdesk writes (`policies/core`). `make demo` runs governed refunds over a real MCP server.
+
+**Providers.** Models from Gemini, Groq, OpenRouter and Anthropic, local embeddings (fastembed), SMS through Twilio, and
+Razorpay for refunds and payment data. All are optional and need your own keys, except the embeddings.
+
+### Trying real providers
+
+To try real services, copy the template, fill in only the keys you have, and run the live check:
+
+```bash
+cp .env.example .env      # gitignored; every variable is explained in the file
+make live-check           # skips whatever has no key, and says so
+```
+
+It sends a test prompt to each model provider (Gemini, Groq, OpenRouter, Anthropic), runs 36 customer
+messages through the real assistant, measures knowledge search, sends one SMS if `LIVE_SMS_TO` is
+set, and with Razorpay test keys makes a test payment link and refund where the account allows it, reads
+them back and reconciles one case. It uses synthetic data and stays under each provider's free-tier request rate, so a full run takes
+a while; if a daily quota runs out, run it again and it resumes. Reports go to `evals/reports/`,
+one file per run, and `live-<provider>-latest` points at the newest full one. For a quick look, `make live-check
+ARGS="--max-messages 6"`; its report is marked partial.
+
+### Assistant results
+
+As of 26 December 2026, on synthetic data:
+
+| Check | Result |
+| --- | --- |
+| Live assistant, Groq, 36 customer messages | 61% fully correct · **0 wrong actions · 0 false claims** |
+| Live assistant, Gemini `gemini-3.5-flash-lite`, 6 messages | 5 of 6 correct |
+| Knowledge search, fastembed, 30 questions | 77% retrieved |
+
+The live runs are small and use free tiers, so treat them as a floor, not a benchmark. The number that
+matters is the zero: when the assistant gets a message wrong it asks, hands off or declines; it hasn't
+taken a wrong action or claimed something untrue. Full reports are written to `evals/reports/` and
+aren't committed.
 
 ## Configuration
 
@@ -197,7 +268,7 @@ providers. For running Verita yourself:
 
 | Setting | What |
 | --- | --- |
-| `VERITA_CONFIG` | API keys and their scopes (agent, verifier, reviewer, admin), with an optional first `approval_limit` per key |
+| `VERITA_CONFIG` | API keys and their scopes (agent, intake, verifier, reviewer, admin), with an optional first `approval_limit` per key |
 | `VERITA_APPROVAL_LIMITS` | First approval limits per person, in rupees; where a key also sets one, the lower wins. Later changes are made on the Controls page, and both settings are then ignored |
 | `GEMINI_MODEL` | Pin to `gemini-3.5-flash-lite`; some newer free models hang |
 | `VERITA_WORKSPACE_SECRET` | Signs workspace cookies; required in production |
@@ -207,8 +278,11 @@ providers. For running Verita yourself:
 | `RAZORPAY_WEBHOOK_SECRET` | The secret you gave the webhook. Turns on `POST /v1/webhooks/razorpay` |
 | `RAZORPAY_TENANT` | Whose Razorpay account it is; only needed with several tenants |
 
-Two things are set in code, next to your own services: the grievance contact in customers' messages, and the texts
-themselves (`policies/notices/dispute-outcomes.yaml`). Have your compliance team read those first.
+Three things are set in code, next to your own services: your role in the payments (`DisputeService(role=...)`, see
+[above](#how-it-works)), the grievance contact in customers' messages, and the texts themselves
+(`policies/notices/dispute-outcomes.yaml`). Have your compliance team read the texts first. The role has no default, and
+one service has one role: a bank that is the originator in some payments and the beneficiary bank in others needs one
+service for each. Payments with both ends at that bank work in either, once `institution` is set.
 
 Policies say how the gateway reads the amount and which requests can't overlap
 (see `policies/disputes/reverse_payment.yaml`):
@@ -227,6 +301,22 @@ action:
 
 ### Upgrading an existing deployment
 
+- **`DisputeService` needs a `role`.** As an `originator_bank` you no longer pay compensation for UPI and IMPS transfers, and
+  a reversal waits until the money is back; before that Verita recommends a dispute with the beneficiary bank.
+- Republish `reverse_payment` and `pay_compensation` (both 1.1) if you published your own versions, for example by promoting
+  a slice to autonomy. The old ones don't check the role. Compensation requests that are waiting have no `payee` and escalate
+  under the new policy.
+- `PaymentOps.credit_compensation` gets a `payee` argument: `beneficiary`, `originator` or `account_holder`.
+- Settlement parsers can return `returned` next to `not_credited`. Use it for codes that mean the money is back at the payer's
+  bank; without it (or a credit on the bank statement) an originator never sees that it can credit the customer.
+- Your own notice texts need a `reversed_to_bank` entry, or loading fails.
+- **The chat assistant can no longer ask for actions that move money (refunds, reversals, fees, limits). If yours handles
+  refunds, turn on "Money actions by the assistant" on the Controls page: one admin proposes it, another publishes it.**
+  From code it is `gateway.approvers.propose_assistant_money` and `publish`. Until then the assistant opens a ticket for
+  those requests. Requests it made before the upgrade carry on. Update every server first: an older one can't read
+  approval settings saved by a newer one, and nobody can approve there until it is updated.
+- An assistant that calls the API should get its own key with only the `intake` scope. The `agent` scope is unchanged and
+  can still ask for money actions, so don't give it to an assistant.
 - Re-run the ledger migration: it adds a column and a unique index to requests, and tables for approval limits,
   sign-ins and webhook events. Re-run the disputes migration too: it adds `dispute_notices`, the messages to customers.
 - **There is a new final request state, `reversed_by_provider`.** Code that treats `executed` as the end should expect
@@ -264,7 +354,7 @@ action:
 | `packages/gateway` | [`verita-gateway`](packages/gateway): policy engine, tiers, tokens, execution, evidence, MCP proxy; usable on its own |
 | `services/workspace` | Server-rendered team workspace: cases, autonomy, approvals queue, policy sandbox with replay, two-person publish, kill switch, copilot, SSO |
 | `services/ledger` | Postgres stores with row-level security: evidence chain, requests, governance state |
-| `services/api` | FastAPI decision API with scoped keys (agent, verifier, reviewer, admin) |
+| `services/api` | FastAPI decision API with scoped keys (agent, intake, verifier, reviewer, admin) |
 | `services/channels` | Intake: WhatsApp, website widget, email, SMS one-time codes, conversation service |
 | `services/agent` | Customer-facing assistant: bounded tool loop, retrieval with a sentence-level claim check |
 | `services/connectors` | Helpdesk (built-in, Freshdesk) and payment (Razorpay) adapters with local mocks |
@@ -316,18 +406,24 @@ is open; without the secret they can't make it accept an event.
 
 | Endpoint | Scope | Does |
 | --- | --- | --- |
-| `POST /v1/decisions` | agent | Decide an action; returns tier, clause, rationale and, at tier 0, a token. If the target already has an open request, returns that one |
+| `POST /v1/cases` | intake | Report a failed payment: opens or joins a case, never moves money. Only there when you add `build_cases_router` |
+| `POST /v1/decisions` | agent, intake | Decide an action; returns tier, clause, rationale and, at tier 0, a token. If the target already has an open request, returns that one |
 | `POST /v1/requests/{id}/step-up` | verifier | Customer verified; returns a token |
 | `POST /v1/requests/{id}/approve` / `reject` | reviewer | Named human decision with a reason; 403 above the reviewer's approval limit |
-| `POST /v1/executions` + `Idempotency-Key` | agent | Managed mode: Verita calls the connector; a retry returns the recorded outcome |
-| `POST /v1/executions/{id}/result` + `Idempotency-Key` | agent | Advisory mode: the caller executed and reports back |
+| `POST /v1/executions` + `Idempotency-Key` | agent, intake (its own requests) | Managed mode: Verita calls the connector; a retry returns the recorded outcome |
+| `POST /v1/executions/{id}/result` + `Idempotency-Key` | agent, intake (its own requests) | Advisory mode: the caller executed and reports back |
 | `GET /v1/requests/{id}` | agent | State, decision, approver, result |
 | `POST /v1/webhooks/razorpay` | Razorpay's signature | Signed news about payments and refunds. It updates facts and never moves money. Only there when `RAZORPAY_WEBHOOK_SECRET` is set |
 | `POST /v1/kill-switch` | admin | Stop an action, or all actions, for the tenant |
 | `GET /v1/evidence/verify` | admin | Verify the tenant's evidence chain |
 
+A key with the `intake` scope can't have another scope, and gets 403 for any action that handles money unless the tenant
+has allowed it.
+
 ## Roadmap
 
+- A role per payment instead of per service, for banks on both sides
+- A governed way to pay back a debit after a revoked mandate (row 7b); today it goes to a person with its deadline
 - Real file formats from payments-ops partners, recorded Razorpay settlements, and the UDIR adapter
   checked against NPCI's own specification
 - Keep loaded source files in Postgres; today they are in memory and have to be loaded again after a restart

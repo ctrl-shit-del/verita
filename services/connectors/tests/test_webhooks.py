@@ -23,7 +23,7 @@ REFUND = "refund_payment"
 
 @pytest.fixture
 def st() -> Stack:
-    return build_stack()
+    return build_stack(assistant_money=True)
 
 
 def refund(st: Stack, amount: float = 400, payment: str = "pay_A3") -> str:

@@ -12,14 +12,14 @@ from __future__ import annotations
 import sys
 import time
 
-from sandbox import TENANT
+from sandbox import TENANT, demo_config
 from sandbox.stack import build_stack
 
 ASHA = "919876500001"
 
 
 def main() -> int:
-    st = build_stack()
+    st = build_stack(**demo_config("channel-demo"))
     shown = 0
 
     def say(text: str | None = None, button: str | None = None, label: str | None = None) -> None:

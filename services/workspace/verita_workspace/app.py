@@ -593,7 +593,8 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
         stats = {"open": len(open_),
                  "due_today": sum(1 for c in open_ if c.deadline and c.deadline.days_left == 0),
                  "late": sum(1 for c in open_ if c.deadline and c.deadline.days_late > 0),
-                 "accruing": sum(c.deadline.compensation_due for c in open_ if c.deadline),
+                 "accruing": sum(c.deadline.compensation_due for c in open_ if c.deadline and c.deadline.ours),
+                 "pass_through": sum(1 for c in everything if c.pass_through and c.pass_through.breached),
                  "waiting": sum(1 for c in open_ if c.status.value == "awaiting_decision")}
         return render(request, "cases.html", user, rows=rows, stats=stats, show=show,
                       unreadable=svc.sources.quarantined, portal=svc.portal is not None)
@@ -861,6 +862,19 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
             if on not in {"0", "1"}:
                 raise ValueError("Say whether to turn it on or off.")
             gw.approvers.propose_trust_caller_facts(user.tenant_id, on == "1", proposer=user.principal, note=note)
+        except ValueError as exc:
+            return controls_page(request, user, 400, error=str(exc))
+        raise _Redirect("/controls?done=limit_proposed")
+
+    @app.post("/controls/assistant-money")
+    def propose_assistant_money(request: Request, session: Session = None, csrf: Annotated[str, Form()] = "",
+                                on: Annotated[str, Form()] = "", note: Annotated[str, Form()] = "") -> Response:
+        user = current(session, admin=True)
+        check_csrf(user, csrf)
+        try:
+            if on not in {"0", "1"}:
+                raise ValueError("Say whether to turn it on or off.")
+            gw.approvers.propose_assistant_money(user.tenant_id, on == "1", proposer=user.principal, note=note)
         except ValueError as exc:
             return controls_page(request, user, 400, error=str(exc))
         raise _Redirect("/controls?done=limit_proposed")

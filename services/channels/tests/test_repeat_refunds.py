@@ -61,7 +61,7 @@ def refunds(s: Stack) -> int:
 
 @pytest.mark.parametrize(("first", "again"), PAIRS)
 def test_asked_again_while_the_first_outcome_is_unknown(first: str, again: str) -> None:
-    s = build_stack()
+    s = build_stack(assistant_money=True)
     lose_the_answer(s, first)
     [open_request] = s.world.gateway.list_requests(TENANT, {RequestState.NEEDS_RECONCILIATION})
     told = CHANNELS[again](s, SMALL)
@@ -73,7 +73,7 @@ def test_asked_again_while_the_first_outcome_is_unknown(first: str, again: str) 
 
 @pytest.mark.parametrize(("first", "again"), PAIRS)
 def test_asked_again_while_the_first_waits_for_a_code(first: str, again: str) -> None:
-    s = build_stack()
+    s = build_stack(assistant_money=True)
     CHANNELS[first](s, LARGE)
     CHANNELS[again](s, LARGE)
     held = s.world.gateway.list_requests(TENANT, {RequestState.AWAITING_STEP_UP})
@@ -85,7 +85,7 @@ def test_asked_again_while_the_first_waits_for_a_code(first: str, again: str) ->
 @pytest.mark.parametrize(("first", "again"), PAIRS)
 def test_asked_again_after_the_first_was_paid(first: str, again: str) -> None:
     """The target is free by then, but nothing is left to refund, so it goes to the team."""
-    s = build_stack()
+    s = build_stack(assistant_money=True)
     CHANNELS[first](s, SMALL)
     assert refunds(s) == 1
     assert "to our team" in CHANNELS[again](s, SMALL)
@@ -94,7 +94,7 @@ def test_asked_again_after_the_first_was_paid(first: str, again: str) -> None:
 
 @pytest.mark.parametrize(("first", "again"), PAIRS)
 def test_a_second_part_of_the_same_payment_needs_a_person(first: str, again: str) -> None:
-    s = build_stack()
+    s = build_stack(assistant_money=True)
     CHANNELS[first](s, "please refund 200 of the late fee")
     told = CHANNELS[again](s, "please refund 200 of the late fee")
     assert refunds(s) == 1 and "initiated" not in told
@@ -104,7 +104,7 @@ def test_a_second_part_of_the_same_payment_needs_a_person(first: str, again: str
 
 @pytest.mark.parametrize("first", CHANNELS)
 def test_asked_again_through_the_api(first: str) -> None:
-    s = build_stack()
+    s = build_stack(assistant_money=True)
     lose_the_answer(s, first)
     [held] = s.world.gateway.list_requests(TENANT, {RequestState.NEEDS_RECONCILIATION})
 

@@ -46,7 +46,7 @@ class Interrupted(RazorpayError):
 
 
 _PAYMENT = ("id", "entity", "amount", "currency", "status", "method", "order_id", "amount_refunded", "refund_status",
-            "captured", "created_at", "error_code", "error_reason")
+            "captured", "international", "created_at", "error_code", "error_reason")
 _REFUND = ("id", "entity", "amount", "currency", "payment_id", "status", "speed_requested", "speed_processed",
            "created_at")
 _RECON = ("entity_id", "type", "debit", "credit", "amount", "currency", "fee", "tax", "on_hold", "settled",

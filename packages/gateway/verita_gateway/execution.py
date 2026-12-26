@@ -85,6 +85,10 @@ class ApprovalRefused(GatewayError):
     """The approver's limit doesn't cover this request."""
 
 
+class AssistantRefused(GatewayError):
+    """The chat assistant asked for an action that handles money, and the tenant hasn't allowed that."""
+
+
 class Connector(Protocol):
     """May also offer `check(action, args, idempotency_key) -> ProviderCheck | None`: a read that says whether that
     attempt happened, or None if there is nothing to ask. Closing a reconciliation uses it.
@@ -438,11 +442,37 @@ class Gateway:
         except Exception:
             return False
 
-    def decide(self, req: DecisionRequest) -> DecisionOutcome:
+    def assistant_may(self, tenant_id: str, action: str) -> bool:
+        """Whether the chat assistant may ask for this action. Not for one that handles money, or whose policy can't be
+        read, unless the tenant's governed setting `assistant_money` allows it."""
+        try:
+            compiled = self._compiled(tenant_id, action)
+        except Exception:
+            compiled = None
+        return (compiled is not None and not compiled.needs_amount) or self._assistant_money(tenant_id)
+
+    def _assistant_money(self, tenant_id: str) -> bool:
+        try:
+            return self.approvers.settings(tenant_id).assistant_money
+        except Exception:
+            return False
+
+    def decide(self, req: DecisionRequest, *, by_assistant: bool = False,
+               claims_ignored: Collection[str] = ()) -> DecisionOutcome:
+        """`by_assistant`: the chat assistant is asking. Whoever calls this sets it from the key or component that is
+        asking, never from what was sent. `claims_ignored` names what the sender said that nothing here uses."""
+        claims = sorted(claims_ignored)
         try:
             compiled = self._compiled(req.tenant_id, req.action)
         except Exception:
             compiled = None
+        on_setting = by_assistant and (compiled is None or compiled.needs_amount)
+        if on_setting and not self._assistant_money(req.tenant_id):
+            self._evidence.append(req.tenant_id, "assistant_refused", req.request_id, {
+                "action": req.action, "args": req.args, "channel": req.channel, "subject": req.subject,
+                "requested_by": req.requested_by, "claims_ignored": claims})
+            raise AssistantRefused("the assistant may not ask for this action")
+        asked = {"by_assistant": by_assistant, "assistant_money_allowed": on_setting, "claims_ignored": claims}
         facts = self._facts(req, compiled)
         ahash = args_hash(req.args)
 
@@ -483,14 +513,15 @@ class Gateway:
 
         state = _STATE_FOR_TIER[decision.tier]
         record = RequestRecord(request=req.model_copy(update={"context": facts.used}), decision=decision, state=state,
-                               caller_facts=facts.caller_only, caller_facts_trusted=facts.trusted)
+                               caller_facts=facts.caller_only, caller_facts_trusted=facts.trusted,
+                               by_assistant=by_assistant)
         target = compiled.action.exclusive_key(req.args) if compiled is not None else None
         if state in HOLDING_STATES:
             record.exclusive_key = target
         elif target and (held := self._held(req, target)) is not None:
-            return self._repeat(req, decision, held, facts)
+            return self._repeat(req, decision, held, facts, asked)
         if (holder := self._create(record)) is not None:
-            return self._repeat(req, decision, holder, facts)
+            return self._repeat(req, decision, holder, facts, asked)
         self._evidence.append(req.tenant_id, "decision", req.request_id, {
             "decision": decision.model_dump(mode="json"),
             "args": req.args,
@@ -504,6 +535,7 @@ class Gateway:
             "channel": req.channel,
             "subject": req.subject,
             "trust_signals": req.trust_signals,
+            **asked,
         })
         token = self._issue(decision) if state is RequestState.AUTHORIZED else None
         return DecisionOutcome(decision=decision, state=state, token=token)
@@ -529,13 +561,13 @@ class Gateway:
         raise GatewayError("the target is busy; try again")
 
     def _repeat(self, req: DecisionRequest, decision: Decision, holder: RequestRecord,
-                facts: _Facts) -> DecisionOutcome:
+                facts: _Facts, asked: dict[str, Any]) -> DecisionOutcome:
         holder_id = holder.request.request_id
         self._evidence.append(req.tenant_id, "repeat_refused", holder_id, {
             "action": req.action, "args": req.args, "channel": req.channel, "subject": req.subject,
             "requested_by": req.requested_by, "open_state": holder.state.value,
             "context_disagrees": facts.disagree, "caller_facts_ignored": facts.ignored,
-            "caller_facts_used": facts.filled})
+            "caller_facts_used": facts.filled, **asked})
         waiting_for_code = holder.state is RequestState.AWAITING_STEP_UP
         return DecisionOutcome(repeat=True, state=holder.state, token=None, decision=decision.model_copy(update={
             "request_id": holder_id, "tier": Tier.ESCALATE, "matched_clause": None, "rationale": _REPEAT_RATIONALE,
@@ -739,6 +771,8 @@ class Gateway:
         req, compiled = rec.request, self._compiled(rec.request.tenant_id, rec.decision.action)
         if compiled is None and rec.decision.risk_class in MONEY_CLASSES:
             return _unavailable("no active policy")
+        if rec.by_assistant and not self.assistant_may(req.tenant_id, rec.decision.action):
+            return ExecutionResult(ok=False, error="assistant_money_off")  # turned off since it was decided
         # `request.context` holds the facts it was decided on: only without a provider are they all the caller's.
         said = req.context if self._context is None else rec.caller_facts
         facts = self._facts(req, compiled, said)

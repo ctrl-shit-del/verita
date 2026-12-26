@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -163,12 +163,12 @@ def test_costly_error_after_promotion_leads_to_a_two_person_withdrawal(running: 
     page = ravi.get(f"{WS}/autonomy").text
     assert 'class="flash err" role="alert"' in page and "1 costly error(s) found after promotion" in page
     assert "still running automatically" in page and "After autonomy" in page and "Before autonomy" in page
-    assert running.world.gateway.policy(TENANT, "reverse_payment").policy.version == "1.1"  # nothing published itself
+    assert running.world.gateway.policy(TENANT, "reverse_payment").policy.version == "1.2"  # nothing published itself
     url = re.search(r'href="(/workspace/proposals/pp_[^"]+)"', page).group(1)  # type: ignore[union-attr]
     proposal = running.workspace.state.proposals.get(TENANT, url.split("/")[-1])
     assert proposal.proposer == "maya@acme" and proposal.replay.total > 0 and "automatically" in proposal.note
     publish(ravi, url)
-    assert running.world.gateway.policy(TENANT, "reverse_payment").policy.version == "1.2"
+    assert running.world.gateway.policy(TENANT, "reverse_payment").policy.version == "1.3"
     page = ravi.get(f"{WS}/autonomy").text
     assert 'role="alert"' not in page and "Propose autonomy<" not in page  # the slice has to earn it again
     again = synthetic_cases(running.world.disputes.sources, 1, base=date(2026, 12, 24), start=7200)[0]
@@ -378,3 +378,26 @@ def test_messages_to_the_customer_show_on_the_case() -> None:
     assert "sent again shortly" in maya.post(f"{WS}/cases/{cid}/send-again", data=data).text
     assert svc.notices.run_once() >= 1 and "sent " in maya.get(f"{WS}/cases/{cid}").text
     assert "can&#39;t be sent again" in maya.post(f"{WS}/cases/{cid}/send-again", data=data).text
+
+
+def test_the_case_page_says_whose_deadline_it_is_and_flags_a_late_credit(st: Stack) -> None:
+    late, theirs = open_case(st, "UTR1001"), open_case(st, "UTR1011")
+    st.world.disputes.clock = lambda: NOW + timedelta(days=2)
+    st.world.disputes.refresh_all()
+    client = login(st, "rev-maya-dev")
+    page = client.get(f"{WS}/cases/{late}").text
+    assert "Breach: 2 days late" in page and "para 4.6" in page and "we are the originator bank" in page
+    page = client.get(f"{WS}/cases/{theirs}").text
+    assert "Deadline of the beneficiary bank" in page and "they owe ₹600 now" in page and "4.4(a)" in page
+    listed = client.get(f"{WS}/cases").text
+    assert "credit the customer: 2d late" in listed and "<span>₹0</span>compensation we owe so far" in listed
+
+
+def test_a_payment_reversed_in_time_does_not_look_overdue(st: Stack) -> None:
+    """Regression: with no portal complaint at all, it said that the portal's deadline had passed."""
+    cid, client = open_case(st, "UTR1003"), login(st, "rev-maya-dev")  # reversed the day it was paid, due yesterday
+    st.world.disputes.clock = lambda: NOW + timedelta(days=1)
+    st.world.disputes.refresh_all()
+    for url in (f"{WS}/cases", f"{WS}/cases/{cid}"):
+        page = client.get(url).text.lower()
+        assert "settled in time" in page and "portal deadline passed" not in page

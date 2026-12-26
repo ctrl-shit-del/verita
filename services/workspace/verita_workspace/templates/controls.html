@@ -30,7 +30,7 @@
 <div class="head"><h1>Approval limits</h1></div>
 <p class="muted">The most each person may approve, in the workspace and through the API. Anyone not listed has no limit. One admin proposes a change and another publishes it; nobody can publish a change that raises their own limit.</p>
 {% macro cap(v) %}{% if v is none %}no limit{% else %}₹{{ v | fmt }}{% endif %}{% endmacro %}
-{% macro change(p) %}{% if p.kind == 'break_glass' %}Break-glass approver: {{ p.previous_person or 'off' }} → {{ p.person or 'off' }}{% elif p.kind == 'trust_caller_facts' %}Trust facts sent by callers: {{ 'off → on' if p.enabled else 'on → off' }}{% else %}{{ p.person }}: {{ cap(p.previous) }} → {{ cap(p.limit) }}{% endif %}{% endmacro %}
+{% macro change(p) %}{% if p.kind == 'break_glass' %}Break-glass approver: {{ p.previous_person or 'off' }} → {{ p.person or 'off' }}{% elif p.kind == 'trust_caller_facts' %}Trust facts sent by callers: {{ 'off → on' if p.enabled else 'on → off' }}{% elif p.kind == 'assistant_money' %}Money actions by the assistant: {{ 'off → on' if p.enabled else 'on → off' }}{% else %}{{ p.person }}: {{ cap(p.previous) }} → {{ cap(p.limit) }}{% endif %}{% endmacro %}
 <div class="grid">
   <div>
     <div class="card">
@@ -111,6 +111,23 @@
     <h2>Propose turning it {{ 'off' if approvers.trust_caller_facts else 'on' }}</h2>
     <label for="cfnote">Why</label>
     <input id="cfnote" name="note" required>
+    <button class="primary">Propose</button>
+  </form>
+</div>
+
+<div class="head"><h1>Money actions by the assistant</h1></div>
+<p class="muted">The chat assistant can report problems and open tickets and cases. It can't ask for an action that moves money unless this is on. Turning it on only lets it ask: policies, verification and approvals decide exactly as they do for anyone else, and every decision made this way is flagged. Turning it off also stops requests that are still waiting. Changes take two admins.</p>
+<div class="grid">
+  <div class="card">
+    <h2>{{ 'Allowed' if approvers.assistant_money else 'Blocked' }}</h2>
+    {% if approvers.assistant_money %}<p class="note warn">The assistant can ask for money actions.</p>{% else %}<p class="muted">The assistant can't ask for money actions.</p>{% endif %}
+  </div>
+  <form method="post" action="{{ base }}/controls/assistant-money" class="card decide">
+    <input type="hidden" name="csrf" value="{{ user.csrf }}">
+    <input type="hidden" name="on" value="{{ 0 if approvers.assistant_money else 1 }}">
+    <h2>Propose turning it {{ 'off' if approvers.assistant_money else 'on' }}</h2>
+    <label for="amnote">Why</label>
+    <input id="amnote" name="note" required>
     <button class="primary">Propose</button>
   </form>
 </div>

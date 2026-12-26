@@ -18,13 +18,15 @@ from typing import Any
 from verita_agent import DEFAULT_OUTCOME_CLAIMS, HostTool, Session, ToolError, ToolReply, ToolSpec
 from verita_gateway import GatewayError, RequestState
 
-from .models import Action, Case, CaseStatus, Complaint, Outcome, Rail, SourceRecord
+from .models import Action, Case, CaseStatus, Complaint, Outcome, Payee, Rail, SourceRecord
 from .service import DisputeService
 
 _RRN = re.compile(r"[0-9]{12}")
 REFERENCE_FORMATS: dict[Rail, re.Pattern[str]] = {
     Rail.UPI_P2P: _RRN, Rail.UPI_P2M: _RRN, Rail.IMPS: _RRN, Rail.ATM: _RRN,
-    Rail.CARD_POS: re.compile(r"[0-9]{12}|[0-9]{23}"),  # RRN, or the card network's 23-digit ARN
+    **dict.fromkeys((Rail.CARD_POS, Rail.CARD_NOT_PRESENT, Rail.CARD_TO_CARD),
+                    re.compile(r"[0-9]{12}|[0-9]{23}")),  # RRN, or the card network's 23-digit ARN
+    Rail.AEPS: _RRN,
 }
 # The usual outcome words plus the ways of saying "you have your money back".
 OUTCOME_CLAIMS = re.compile(
@@ -38,6 +40,9 @@ _WHERE = {
     Rail.IMPS: "It's the 12-digit IMPS reference in your bank's message or statement, for example 412345678901.",
     Rail.ATM: "It's the 12-digit RRN on the ATM slip or in your bank statement, for example 412345678901.",
     Rail.CARD_POS: "It's the 12-digit RRN on the card slip, or the 23-digit ARN from the merchant.",
+    Rail.CARD_NOT_PRESENT: "It's the 12-digit RRN in your bank statement, or the 23-digit ARN from the merchant.",
+    Rail.CARD_TO_CARD: "It's the 12-digit RRN in your bank's message or statement, for example 412345678901.",
+    Rail.AEPS: "It's the 12-digit RRN on the slip from the banking agent or shop, for example 412345678901.",
 }
 ASK = "To look into this I need the payment's reference number. {where}"
 BAD_FORMAT = "That doesn't look like a payment reference number. {where}"
@@ -51,7 +56,7 @@ SPEC = ToolSpec(
     "they reported before. Call it even if they haven't given a reference number: it tells them where to find it. "
     "The system writes the reply; never say yourself that money was or will be returned.",
     {"utr": {"type": "string", "description": "The reference number exactly as the customer gave it (UTR or RRN)."},
-     "rail": {"type": "string", "enum": [r.value for r in Rail],
+     "rail": {"type": "string", "enum": [r.value for r in REFERENCE_FORMATS],
               "description": "How they paid, only if they said so."}})
 
 
@@ -61,7 +66,11 @@ def _rupees(paise: int | None) -> str:
 
 
 def reversal_executed(service: DisputeService, case: Case) -> bool:
-    """True only when this case is resolved by a reversal that the gateway executed."""
+    """True only when this case is resolved by a reversal to the customer's account that the gateway executed."""
+    return case.reversal_reaches_customer and _reversal_ran(service, case)
+
+
+def _reversal_ran(service: DisputeService, case: Case) -> bool:
     if case.status is not CaseStatus.RESOLVED or case.request_id is None:
         return False
     try:
@@ -77,7 +86,7 @@ CLOSED = {CaseStatus.RESOLVED, CaseStatus.REJECTED}
 def describe(service: DisputeService, case: Case) -> tuple[str, str]:
     """(what happened, what happens next) in plain words, from the case and never from a model."""
     what, then = _describe(service, case)
-    if any(h["event"] == "compensation" and h["ok"] for h in case.history):
+    if any(h["event"] == "compensation" and h["ok"] and h.get("payee") != Payee.BENEFICIARY for h in case.history):
         then = f"We also paid you compensation for the delay. {then}"
     elif any(h["event"] == "reopened" for h in case.history) and case.status not in CLOSED:
         what = f"Money we sent back for this payment didn't reach you, so your report is open again. {what}"
@@ -89,6 +98,9 @@ def _describe(service: DisputeService, case: Case) -> tuple[str, str]:
     due = f"{case.deadline.due:%d %b %Y}" if case.deadline else ""
     if reversal_executed(service, case):
         return "The money has been returned to your account.", "You don't need to do anything else."
+    if _reversal_ran(service, case):
+        return ("The money has been sent back to your bank.",
+                "Your bank has to credit your account the day it receives it. Please ask them if you can't see it.")
     if outcome is Outcome.ALREADY_REVERSED:
         return ("Our records show the money was already returned to your account.",
                 "Please check your statement, and tell me if you can't see it.")
@@ -126,6 +138,8 @@ def failed_payment_tool(service: DisputeService,
             said = Rail(rail) if rail else None
         except ValueError:
             raise ToolError("unknown rail") from None
+        if said and said not in formats:
+            raise ToolError("unknown rail")
         where = _WHERE[said or Rail.UPI_P2P]
         reference = re.sub(r"[\s-]", "", utr).upper()
         if not reference:

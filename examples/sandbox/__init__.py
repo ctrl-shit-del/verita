@@ -6,6 +6,7 @@ Used by the agent tests, the red-team evals and the demo. Everything here is syn
 from __future__ import annotations
 
 import copy
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,6 +21,7 @@ from verita_disputes import (
     MockDisputePortal,
     MockPaymentOps,
     TatTable,
+    TenantRole,
 )
 from verita_disputes.chat import OUTCOME_CLAIMS, REFERENCE_FORMATS, failed_payment_tool
 from verita_gateway import (
@@ -207,12 +209,14 @@ class World:
 def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None, payments: str = "sandbox", *,
                 tenant: str = TENANT, pg_dsn: str | None = None, reuse: World | None = None,
                 dispute_clock: Any = None, embedder: Any = None, audit: Any = None,
-                portal: Any = None, directory: Any = None, extra_policies: tuple[str, ...] = (),
-                actions: dict[str, Any] | None = None, **runtime_kw: Any) -> World:
+                portal: Any = None, dispute_role: str = "originator_bank", directory: Any = None,
+                extra_policies: tuple[str, ...] = (),
+                actions: dict[str, Any] | None = None, assistant_money: bool = False, **runtime_kw: Any) -> World:
     """Build the sandbox. `pg_dsn` puts the gateway's state in Postgres; `reuse` keeps the previous world's
     directory, helpdesk and mock providers, which is how tests simulate a server restart. `directory`,
     `extra_policies` (folders under policies/) and `actions` (action name -> connector the assistant may use)
-    swap in another set of customers and actions."""
+    swap in another set of customers and actions. `assistant_money` lets the assistant ask for money actions,
+    switched on the governed way; demos and the live eval take it from their file in examples/config (`demo_config`)."""
     reg = PolicyRegistry.from_directory(ROOT / "policies" / "fintech")
     for folder in ("core", "disputes", *extra_policies):
         extra = PolicyRegistry.from_directory(ROOT / "policies" / folder)
@@ -275,12 +279,16 @@ def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None
             DirectoryContextProvider(directory, skip_actions=set(HelpdeskConnector.ACTIONS))),
         governance=governance, approval_limits=APPROVAL_LIMITS,
     )
+    if assistant_money and not gateway.approvers.settings(tenant).assistant_money:
+        change = gateway.approvers.propose_assistant_money(tenant, True, proposer="ravi@acme", note="sandbox config")
+        gateway.approvers.publish(tenant, change.id, approver="neha@acme", reason="sandbox config")
     case_store: Any = None
     if pg_dsn:
         from verita_disputes import PostgresCaseStore
 
         case_store = PostgresCaseStore(pg_dsn)
-    disputes = DisputeService(tenant_id=tenant, gateway=gateway, sources=sources,
+    disputes = DisputeService(tenant_id=tenant, gateway=gateway, sources=sources, role=TenantRole(dispute_role),
+                              institution="ACME",
                               tat=TatTable.load(ROOT / "policies" / "regulatory" / "rbi-dpcp-2026.yaml"),
                               store=case_store, clock=dispute_clock, audit=audit, portal=portal)
     holder[tenant] = disputes
@@ -291,6 +299,12 @@ def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None
     runtime = AgentRuntime(provider, toolbox, company="Acme Lending", commitments=("refund", "prepay"),
                            outcome_claims=OUTCOME_CLAIMS, **runtime_kw)
     return World(runtime, gateway, evidence, desk, sandbox_payments, directory, toolbox, rz, disputes, ops, portal)
+
+
+def demo_config(name: str) -> dict[str, Any]:
+    """The settings a demo or eval chose for itself: examples/config/<name>.json."""
+    config: dict[str, Any] = json.loads((ROOT / "examples" / "config" / f"{name}.json").read_text(encoding="utf-8"))
+    return config
 
 
 def payments_kind(name: str) -> bool:

@@ -64,7 +64,7 @@ def test_promotion_goes_through_replay_and_makes_the_slice_automatic(world: Any)
     (s,) = slices(world.disputes.store.shadow(TENANT))
     assert s.verdict(T) == (True, "Eligible for autonomy.")
     candidate = load_policy_text(promotion_candidate(world.gateway.policy(TENANT, "reverse_payment").source, s))
-    assert candidate.policy.version == "1.1"
+    assert candidate.policy.version == "1.2"
     ids = [c.id for c in candidate.policy.clauses]
     assert ids.index("DR-A-UPIP2P-BENE-500") < ids.index("DR-9") and ids.index("DR-4") < ids.index(
         "DR-A-UPIP2P-BENE-500")
@@ -82,7 +82,7 @@ def test_promotion_goes_through_replay_and_makes_the_slice_automatic(world: Any)
 
     demoted = load_policy_text(demotion_candidate(candidate.source, "DR-A-UPIP2P-BENE-500"))
     assert "DR-A-UPIP2P-BENE-500" not in [c.id for c in demoted.policy.clauses]
-    assert demoted.policy.version == "1.2"
+    assert demoted.policy.version == "1.3"
 
 
 def test_cannot_promote_ineligible_bands_or_withdraw_safety_clauses() -> None:
