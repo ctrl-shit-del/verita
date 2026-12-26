@@ -36,6 +36,8 @@ from verita_ledger import (
 ADMIN = os.environ.get("VERITA_TEST_ADMIN_DSN", "postgresql://verita@/verita?host=/tmp&port=5433")
 APP = os.environ.get("VERITA_TEST_APP_DSN", "postgresql://verita_app:verita_app@/verita?host=/tmp&port=5433")
 
+NO_REFUNDS = {"refunds_30d": 0, "payment_amount": 20000, "refunded_so_far": 0, "refundable_remaining": 20000}
+
 
 def _reachable() -> bool:
     try:
@@ -143,7 +145,7 @@ def test_gateway_on_postgres_end_to_end() -> None:
         signer=signer, verifier=TokenVerifier(signer.public_key, PostgresNonceStore(APP)),
         connectors={"refund_payment": conn},
     )
-    ctx = {"profile": {"standing": "good"}, "history": {"refunds_30d": 0, "payment_amount": 20000}}
+    ctx = {"profile": {"standing": "good"}, "history": dict(NO_REFUNDS)}
     out = gw.decide(DecisionRequest(tenant_id=t, action="refund_payment",
                                     args={"payment_id": "pay_1", "amount": 15000}, context=ctx))
     rid = out.decision.request_id
@@ -176,7 +178,7 @@ def test_a_dead_attempt_is_settled_after_a_restart(called: bool) -> None:
     gw = server(timedelta(minutes=10))
     out = gw.decide(DecisionRequest(
         tenant_id=t, action="refund_payment", args={"payment_id": "pay_1", "amount": 100},
-        context={"profile": {"standing": "good"}, "history": {"refunds_30d": 0, "payment_amount": 20000}}))
+        context={"profile": {"standing": "good"}, "history": dict(NO_REFUNDS)}))
     rid = out.decision.request_id
     marks = {"connector_called_at": gw.get(t, rid).updated_at} if called else {}
     PostgresRequestStore(APP).transition(t, rid, {RequestState.AUTHORIZED}, RequestState.EXECUTING,
@@ -203,7 +205,7 @@ def refund_gateway(t: str, conn: Any = None) -> Gateway:
 
 def refund_request(t: str, payment: str = "pay_1", **kw: Any) -> DecisionRequest:
     return DecisionRequest(tenant_id=t, action="refund_payment", args={"payment_id": payment, "amount": 100}, context={
-        "profile": {"standing": "good"}, "history": {"refunds_30d": 0, "payment_amount": 20000}}, **kw)
+        "profile": {"standing": "good"}, "history": dict(NO_REFUNDS)}, **kw)
 
 
 def test_concurrent_decides_for_one_target_give_one_actionable_request() -> None:
@@ -327,3 +329,23 @@ def test_break_glass_and_sign_ins_are_shared_between_servers_and_isolated() -> N
     with psycopg.connect(APP) as conn:
         conn.execute("SELECT set_config('verita.tenant_id', %s, true)", (other,))
         assert conn.execute("SELECT 1 FROM reviewers_seen WHERE tenant_id = %s", (t,)).fetchone() is None
+
+
+def test_requests_for_a_target_are_all_found_and_only_for_this_tenant() -> None:
+    from verita_gateway import RequestState
+
+    t, other = tenant(), tenant()
+    store = PostgresRequestStore(APP)
+    for name, target in ((t, "pay_1"), (t, " PAY_1 "), (t, "pay_10"), (other, "pay_1")):
+        out = refund_gateway(name).decide(refund_request(name, target))
+        store.transition(name, out.decision.request_id, {out.state}, RequestState.EXECUTED)
+    waiting = refund_gateway(t).decide(refund_request(t, "pay_1"))
+    key = store.get(t, waiting.decision.request_id).exclusive_key or ""
+    assert store.holder(other, key) is None
+    held = store.holder(t, key)
+    assert held is not None and held.request.request_id == waiting.decision.request_id
+    states = {RequestState.EXECUTED}
+    found = store.for_target(t, "refund_payment", "payment_id", "Pay_1", states)
+    assert sorted(r.request.args["payment_id"] for r in found) == [" PAY_1 ", "pay_1"]
+    assert store.for_target(t, "refund_payment", "payment_id", "pay_1", {RequestState.EXECUTING}) == []
+    assert store.for_target(t, "other_action", "payment_id", "pay_1", states) == []

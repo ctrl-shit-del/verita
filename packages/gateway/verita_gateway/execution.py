@@ -22,7 +22,7 @@ from __future__ import annotations
 import contextlib
 import math
 import threading
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Protocol
@@ -121,6 +121,9 @@ class RequestStore(Protocol):
         """Insert a new request, atomically. If an open request holds the same exclusive key, insert nothing and
         return that one. Raises InvalidTransition if the request id was used before."""
 
+    def holder(self, tenant_id: str, exclusive_key: str) -> RequestRecord | None:
+        """The open request that holds this target."""
+
     def get(self, tenant_id: str, request_id: str) -> RequestRecord: ...
 
     def transition(self, tenant_id: str, request_id: str, allowed: set[RequestState],
@@ -129,6 +132,11 @@ class RequestStore(Protocol):
     def get_idempotent(self, tenant_id: str, key: str) -> tuple[str, ExecutionResult] | None: ...
 
     def put_idempotent(self, tenant_id: str, key: str, request_id: str, result: ExecutionResult) -> None: ...
+
+    def for_target(self, tenant_id: str, action: str, arg: str, value: str,
+                   states: Collection[RequestState]) -> list[RequestRecord]:
+        """Every request for this action whose argument has this value (ignoring case and surrounding spaces), however
+        many there are: callers add them up."""
 
     def list(self, tenant_id: str, states: set[RequestState] | None = None, limit: int = 200) -> list[RequestRecord]:
         ...
@@ -149,10 +157,18 @@ class InMemoryRequestStore:
         with self._lock:
             if (tenant_id, record.request.request_id) in self._records:
                 raise InvalidTransition(f"request id {record.request.request_id} was already used")
-            holder = next((r for (t, _), r in self._records.items() if key and t == tenant_id
-                           and r.exclusive_key == key and r.state in HOLDING_STATES), None)
+            holder = self._holder(tenant_id, key) if key else None
             if holder is None:
                 self._records[(tenant_id, record.request.request_id)] = record
+            return holder.model_copy(deep=True) if holder else None
+
+    def _holder(self, tenant_id: str, key: str) -> RequestRecord | None:
+        return next((r for (t, _), r in self._records.items() if t == tenant_id
+                     and r.exclusive_key == key and r.state in HOLDING_STATES), None)
+
+    def holder(self, tenant_id: str, exclusive_key: str) -> RequestRecord | None:
+        with self._lock:
+            holder = self._holder(tenant_id, exclusive_key)
             return holder.model_copy(deep=True) if holder else None
 
     def get(self, tenant_id: str, request_id: str) -> RequestRecord:
@@ -179,6 +195,14 @@ class InMemoryRequestStore:
     def put_idempotent(self, tenant_id: str, key: str, request_id: str, result: ExecutionResult) -> None:
         with self._lock:
             self._idem.setdefault((tenant_id, key), (request_id, result))
+
+    def for_target(self, tenant_id: str, action: str, arg: str, value: str,
+                   states: Collection[RequestState]) -> list[RequestRecord]:
+        with self._lock:
+            rows = [r for (t, _), r in self._records.items()
+                    if t == tenant_id and r.request.action == action and r.state in states]
+        return [r.model_copy(deep=True) for r in rows
+                if str(r.request.args.get(arg)).strip().casefold() == value.strip().casefold()]
 
     def list(self, tenant_id: str, states: set[RequestState] | None = None, limit: int = 200) -> list[RequestRecord]:
         rows = [r for (t, _), r in self._records.items() if t == tenant_id and (states is None or r.state in states)]
@@ -390,8 +414,11 @@ class Gateway:
         state = _STATE_FOR_TIER[decision.tier]
         record = RequestRecord(request=req.model_copy(update={"context": facts.used}), decision=decision, state=state,
                                caller_facts=facts.caller_only)
-        if compiled is not None and state in HOLDING_STATES:
-            record.exclusive_key = compiled.action.exclusive_key(req.args)
+        target = compiled.action.exclusive_key(req.args) if compiled is not None else None
+        if state in HOLDING_STATES:
+            record.exclusive_key = target
+        elif target and (held := self._held(req, target)) is not None:
+            return self._repeat(req, decision, held)
         if (holder := self._create(record)) is not None:
             return self._repeat(req, decision, holder)
         self._evidence.append(req.tenant_id, "decision", req.request_id, {
@@ -407,6 +434,15 @@ class Gateway:
         })
         token = self._issue(decision) if state is RequestState.AUTHORIZED else None
         return DecisionOutcome(decision=decision, state=state, token=token)
+
+    def _held(self, req: DecisionRequest, target: str) -> RequestRecord | None:
+        """The same person's open request for this target. An escalated request holds nothing itself, but its sender
+        should hear about the open one, which may be the very reason it escalates."""
+        holder = self._store.holder(req.tenant_id, target)
+        if holder is None or holder.request.subject != req.subject:
+            return None
+        holder = self._settle_if_stalled(holder)
+        return holder if holder.state in HOLDING_STATES else None
 
     def _create(self, record: RequestRecord) -> RequestRecord | None:
         """Store a new request, or return the open one that already holds its target."""

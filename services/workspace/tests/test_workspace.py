@@ -138,7 +138,7 @@ def test_forms_without_the_csrf_token_are_refused(st: Stack) -> None:
 
 # ---- policy sandbox --------------------------------------------------------------------
 def loosened() -> str:
-    return REFUND_POLICY.replace('version: "1.1"', 'version: "1.2"').replace(
+    return REFUND_POLICY.replace('version: "1.2"', 'version: "1.3"').replace(
         'when: "args.amount <= 10000"', 'when: "args.amount <= 25000"')
 
 
@@ -159,7 +159,7 @@ def test_replay_shows_which_past_decisions_would_loosen(st: Stack) -> None:
     assert r.status_code == 200
     assert re.search(r"<span>2</span>past decisions replayed", r.text)
     assert re.search(r"<span>1</span>looser", r.text) and rid in r.text
-    assert st.world.gateway.policy(TENANT, "refund_payment").policy.version == "1.1"  # replay changes nothing
+    assert st.world.gateway.policy(TENANT, "refund_payment").policy.version == "1.2"  # replay changes nothing
 
 
 def test_two_person_publish(st: Stack) -> None:
@@ -173,12 +173,12 @@ def test_two_person_publish(st: Stack) -> None:
 
     own = ravi.post(f"{WS}/proposals/{pid}/publish", data={"csrf": csrf(r.text), "reason": "ship"})
     assert own.status_code == 400 and "someone else" in own.text
-    assert st.world.gateway.policy(TENANT, "refund_payment").policy.version == "1.1"
+    assert st.world.gateway.policy(TENANT, "refund_payment").policy.version == "1.2"
 
     npage = neha.get(f"{WS}/proposals/{pid}").text
     done = neha.post(f"{WS}/proposals/{pid}/publish", data={"csrf": csrf(npage), "reason": "replay reviewed"})
     assert done.status_code == 200 and "Published" in done.text
-    assert st.world.gateway.policy(TENANT, "refund_payment").policy.version == "1.2"
+    assert st.world.gateway.policy(TENANT, "refund_payment").policy.version == "1.3"
     pub = [st.world.evidence.payloads(TENANT)[r.seq] for r in st.world.evidence.records(TENANT)
            if r.kind == "policy_published"]
     assert pub[0]["proposer"] == "ravi@acme" and pub[0]["approver"] == "neha@acme" and "looser" in pub[0]["replay"]
@@ -293,12 +293,12 @@ def test_published_policy_kill_switch_and_proposals_survive_restart_and_reach_ot
     npage = neha.get(f"{WS}/proposals/{pid}")  # proposal written on node A, read on node B
     assert npage.status_code == 200
     neha.post(f"{WS}/proposals/{pid}/publish", data={"csrf": csrf(npage.text), "reason": "ok"})
-    assert node_a.world.gateway.policy(tenant, "refund_payment").policy.version == "1.2"  # published on B
+    assert node_a.world.gateway.policy(tenant, "refund_payment").policy.version == "1.3"  # published on B
     node_b.world.gateway.kill(tenant, "refund_payment", by="neha@acme", reason="incident")
     assert node_a.world.gateway.killed(tenant) == {"refund_payment"}
 
     restarted = build_stack(tenant=tenant, pg_dsn=app_dsn, reuse=node_a)
-    assert restarted.world.gateway.policy(tenant, "refund_payment").policy.version == "1.2"
+    assert restarted.world.gateway.policy(tenant, "refund_payment").policy.version == "1.3"
     assert restarted.world.gateway.killed(tenant) == {"refund_payment"}
     assert "published" in login(restarted, "rev-maya-dev").get(f"{WS}/policies").text
 

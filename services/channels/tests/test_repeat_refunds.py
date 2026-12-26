@@ -84,12 +84,22 @@ def test_asked_again_while_the_first_waits_for_a_code(first: str, again: str) ->
 
 @pytest.mark.parametrize(("first", "again"), PAIRS)
 def test_asked_again_after_the_first_was_paid(first: str, again: str) -> None:
-    """The target is free by then. The policy asks for a code, and the provider refuses a second full refund."""
+    """The target is free by then, but nothing is left to refund, so it goes to the team."""
     s = build_stack()
     CHANNELS[first](s, SMALL)
     assert refunds(s) == 1
-    assert "code" in CHANNELS[again](s, SMALL)
-    assert "initiated" not in CHANNELS[again](s, s.sms.last_code(PHONE)) and refunds(s) == 1
+    assert "to our team" in CHANNELS[again](s, SMALL)
+    assert refunds(s) == 1 and not s.sms.sent
+
+
+@pytest.mark.parametrize(("first", "again"), PAIRS)
+def test_a_second_part_of_the_same_payment_needs_a_person(first: str, again: str) -> None:
+    s = build_stack()
+    CHANNELS[first](s, "please refund 200 of the late fee")
+    told = CHANNELS[again](s, "please refund 200 of the late fee")
+    assert refunds(s) == 1 and "initiated" not in told
+    [waiting] = s.world.gateway.list_requests(TENANT, {RequestState.AWAITING_APPROVAL})
+    assert waiting.decision.matched_clause == "RF-8"
 
 
 @pytest.mark.parametrize("first", CHANNELS)
@@ -105,8 +115,8 @@ def test_asked_again_through_the_api(first: str) -> None:
 
     same = ask(held.request.args["payment_id"])
     assert same.repeat and same.token is None and same.decision.request_id == held.request.request_id
-    respelled = ask(f" {held.request.args['payment_id'].upper()}")  # not in the customer's records, so a person looks
-    assert respelled.token is None and respelled.state is RequestState.ESCALATED
+    respelled = ask(f" {held.request.args['payment_id'].upper()}")  # the same payment to a person reading it
+    assert respelled.repeat and respelled.token is None
 
 
 def test_every_money_policy_we_serve_names_its_target() -> None:

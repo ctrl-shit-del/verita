@@ -20,7 +20,8 @@ from verita_gateway import (
 )
 
 ROOT = Path(__file__).resolve().parents[3]
-CTX = {"profile": {"standing": "good"}, "history": {"refunds_30d": 0, "payment_amount": 20000}}
+CTX = {"profile": {"standing": "good"}, "history": {"refunds_30d": 0, "payment_amount": 20000,
+                                                        "refunded_so_far": 0, "refundable_remaining": 20000}}
 
 
 class Bank:

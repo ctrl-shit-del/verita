@@ -21,6 +21,7 @@ from .execution import (
     InvalidTransition,
     NotFound,
     NotSent,
+    RequestStore,
 )
 from .governance import GovernanceStore, InMemoryGovernanceStore, PublishedPolicy
 from .models import (
@@ -76,6 +77,7 @@ __all__ = [
     "PublishedPolicy",
     "RequestRecord",
     "RequestState",
+    "RequestStore",
     "RiskClass",
     "Sweeper",
     "Tier",

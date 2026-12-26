@@ -42,6 +42,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS requests_one_open_per_target ON requests (tena
     WHERE exclusive_key IS NOT NULL
       AND state IN ('awaiting_step_up', 'awaiting_approval', 'authorized', 'executing', 'needs_reconciliation');
 
+-- Adding up what was already paid back on one target reads every request for that action.
+CREATE INDEX IF NOT EXISTS requests_by_action ON requests (tenant_id, (record->'request'->>'action'), state);
+
 CREATE TABLE IF NOT EXISTS idempotency (
     tenant_id   text NOT NULL,
     key         text NOT NULL,

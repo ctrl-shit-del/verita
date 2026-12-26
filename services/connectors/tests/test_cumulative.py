@@ -1,0 +1,228 @@
+"""Refunds on one payment are added up: a second one needs a person, and the total never passes what was captured."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, ClassVar
+
+import pytest
+from fastapi.testclient import TestClient
+
+from verita_connectors.payments import (
+    REFUNDS,
+    CumulativeFacts,
+    PaidBack,
+    RazorpayError,
+    RazorpayRefundConnector,
+)
+from verita_connectors.payments.razorpay_mock import MockRazorpay, build_app
+from verita_gateway import (
+    DecisionOutcome,
+    DecisionRequest,
+    ExecutionResult,
+    Gateway,
+    InMemoryEvidenceStore,
+    InMemoryNonceStore,
+    InMemoryRequestStore,
+    PolicyRegistry,
+    RequestState,
+    Tier,
+    TokenSigner,
+    TokenVerifier,
+)
+
+POLICIES = Path(__file__).resolve().parents[3] / "policies"
+ORIGINAL = 400
+
+
+class Customer:
+    """The tenant's own records. Knows what was captured, not what was refunded."""
+
+    def fresh_context(self, request: DecisionRequest) -> dict[str, Any]:
+        return {"profile": {"standing": "good"},
+                "history": {"refunds_30d": 0, "payment_amount": ORIGINAL, "refunded_so_far": 0}}
+
+
+class Provider:
+    def __init__(self) -> None:
+        self.record: list[PaidBack] = []
+        self.calls = 0
+        self.lose_answer = self.down = False
+
+    def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult:
+        self.calls += 1
+        if self.lose_answer:
+            raise TimeoutError
+        return ExecutionResult(ok=True, reference=f"rf_{self.calls}")
+
+    def refunds_of(self, target: str) -> list[PaidBack]:
+        if self.down:
+            raise ConnectionError
+        return list(self.record)
+
+
+class World:
+    action, target, rule, pack = "refund_payment", "payment_id", REFUNDS, "fintech"
+    extra: ClassVar[dict[str, Any]] = {}
+
+    def __init__(self) -> None:
+        self.provider, self.store, signer = Provider(), InMemoryRequestStore(), TokenSigner()
+        self.facts = CumulativeFacts(Customer(), self.store, {self.action: self.rule},
+                                     {self.action: self.provider.refunds_of})
+        self.gw = Gateway(registries={"t": PolicyRegistry.from_directory(POLICIES / self.pack)}, store=self.store,
+                          evidence=InMemoryEvidenceStore(), signer=signer, connectors={self.action: self.provider},
+                          verifier=TokenVerifier(signer.public_key, InMemoryNonceStore()), context_provider=self.facts)
+
+    def ask(self, amount: float, target: str = "pay_1") -> DecisionOutcome:
+        return self.gw.decide(DecisionRequest(tenant_id="t", action=self.action,
+                                              args={self.target: target, "amount": amount, **self.extra}))
+
+    def run(self, out: DecisionOutcome) -> ExecutionResult:
+        rid = out.decision.request_id
+        token = out.token or self.gw.approve("t", rid, approver="maya", reason="ok")
+        return self.gw.execute("t", rid, token=token, idempotency_key=rid)
+
+    def so_far(self, target: str = "pay_1") -> tuple[float, float]:
+        ctx = self.facts.fresh_context(DecisionRequest(tenant_id="t", action=self.action,
+                                                       args={self.target: target, "amount": 1}))
+        assert ctx is not None
+        return ctx["history"][self.rule.so_far], ctx["history"][self.rule.remaining]
+
+
+@pytest.fixture
+def w() -> World:
+    return World()
+
+
+def test_200_then_200_of_400_needs_approval(w: World) -> None:
+    first = w.ask(200)
+    assert first.decision.tier is Tier.AUTO and w.run(first).ok
+    second = w.ask(200)
+    assert second.state is RequestState.AWAITING_APPROVAL and second.decision.matched_clause == "RF-8"
+    assert w.run(second).ok and w.so_far() == (400, 0)
+    assert w.ask(0.01).decision.tier is Tier.ESCALATE  # nothing is left
+
+
+def test_200_then_300_of_400_escalates(w: World) -> None:
+    w.run(w.ask(200))
+    out = w.ask(300)
+    assert out.decision.tier is Tier.ESCALATE and out.decision.matched_clause == "RF-7" and out.token is None
+
+
+def test_a_tiny_second_refund_still_needs_a_person_and_other_payments_do_not(w: World) -> None:
+    w.run(w.ask(1))
+    assert w.ask(0.5).decision.tier is Tier.APPROVAL
+    assert w.ask(1, "pay_2").decision.tier is Tier.AUTO
+
+
+def test_an_earlier_refund_with_an_unknown_outcome_counts_until_closed(w: World) -> None:
+    w.provider.lose_answer = True
+    first = w.ask(200)
+    w.run(first)
+    rid = first.decision.request_id
+    assert w.gw.get("t", rid).state is RequestState.NEEDS_RECONCILIATION and w.so_far() == (200, 200)
+    # Requests from before exclusive_on hold no target, so only the sum stands in the way.
+    w.store.transition("t", rid, {RequestState.NEEDS_RECONCILIATION}, RequestState.NEEDS_RECONCILIATION,
+                       exclusive_key=None)
+    assert w.ask(300).decision.matched_clause == "RF-7"
+    second = w.ask(200)
+    assert second.decision.tier is Tier.APPROVAL
+    w.gw.reject("t", second.decision.request_id, approver="maya", reason="wait")
+    w.gw.reconcile("t", rid, happened=False, reviewer="maya", reason="not in the statement")
+    assert w.so_far() == (0, 400) and w.ask(200).decision.tier is Tier.AUTO
+
+
+def test_an_unknown_refund_is_counted_once_when_the_provider_shows_it(w: World) -> None:
+    w.run(w.ask(100))
+    w.provider.lose_answer = True
+    second = w.ask(100)
+    w.run(second)
+    assert w.so_far() == (200, 200)  # the provider's record is behind and shows neither
+    w.provider.record = [PaidBack(100, second.decision.request_id)]
+    assert w.so_far() == (200, 200)  # it shows the unknown one but not yet the first
+    w.provider.record.append(PaidBack(100, "first"))
+    assert w.so_far() == (200, 200)
+
+
+def test_the_higher_of_our_record_and_the_providers_wins(w: World) -> None:
+    w.provider.record = [PaidBack(150)]  # refunded in the provider's dashboard
+    assert w.so_far() == (150, 250) and w.ask(100).decision.tier is Tier.APPROVAL
+    w.provider.record = []
+    w.gw.reject("t", w.gw.list_requests("t")[0].request.request_id, approver="maya", reason="x")
+    w.run(w.ask(200))
+    w.provider.record = [PaidBack(150)]
+    assert w.so_far() == (200, 200)
+
+
+def test_what_is_left_is_checked_again_right_before_the_money_moves(w: World) -> None:
+    w.run(w.ask(100))
+    approved = w.ask(300)
+    token = w.gw.approve("t", approved.decision.request_id, approver="maya", reason="ok")
+    w.provider.record = [PaidBack(250)]  # someone refunds 150 more in the dashboard after the approval
+    rid = approved.decision.request_id
+    result = w.gw.execute("t", rid, token=token, idempotency_key=rid)
+    assert result.error == "state_changed" and w.provider.calls == 1
+    assert w.gw.get("t", rid).state is RequestState.BLOCKED
+
+
+def test_an_automatic_refund_stops_if_one_appears_in_between(w: World) -> None:
+    out = w.ask(100)
+    w.provider.record = [PaidBack(1)]
+    assert w.run(out).error == "state_changed" and w.provider.calls == 0
+
+
+def test_an_unreadable_provider_record_fails_closed(w: World) -> None:
+    out = w.ask(100)
+    w.provider.down = True
+    assert not w.run(out).ok and w.provider.calls == 0
+    assert w.gw.get("t", out.decision.request_id).state is RequestState.BLOCKED
+    assert w.ask(100, "pay_2").decision.tier is Tier.ESCALATE
+
+
+def test_the_callers_figures_are_never_used(w: World) -> None:
+    w.run(w.ask(200))
+    out = w.gw.decide(DecisionRequest(
+        tenant_id="t", action="refund_payment", args={"payment_id": "pay_1", "amount": 300},
+        context={"history": {"refunds_30d": 0, "payment_amount": 9e9, "refunded_so_far": 0,
+                             "refundable_remaining": 9e9}}))
+    assert out.decision.tier is Tier.ESCALATE
+
+
+def test_every_earlier_refund_is_counted_however_many(w: World) -> None:
+    w.run(w.ask(1))
+    done = w.gw.list_requests("t")[0]
+    for i in range(300):
+        w.store.put(done.model_copy(update={"request": done.request.model_copy(update={"request_id": f"r{i}"})}))
+    assert w.so_far() == (301, 99)
+
+
+def test_small_amounts_add_up_exactly(w: World) -> None:
+    w.provider.record = [PaidBack(0.1)] * 3
+    assert w.so_far() == (0.3, 399.7)
+
+
+def razorpay() -> tuple[MockRazorpay, RazorpayRefundConnector]:
+    rz = MockRazorpay()
+    rz.add_payment("pay_1", ORIGINAL)
+    return rz, RazorpayRefundConnector(rz.key_id, rz.key_secret, base_url="http://testserver",
+                                       client=TestClient(build_app(rz)), sleep=lambda _s: None)
+
+
+def test_razorpay_lists_refunds_without_the_failed_ones() -> None:
+    rz, conn = razorpay()
+    for amount, key in ((100, "req_aaaaaaaaaa"), (50, "req_bbbbbbbbbb")):
+        ref = conn.execute("refund_payment", {"payment_id": "pay_1", "amount": amount}, key).reference
+    rz.settle(str(ref), "failed")
+    assert conn.refunds_of("pay_1") == [PaidBack(100, "req_aaaaaaaaaa")]
+    assert conn.refunds_of("not a payment") == []
+
+
+def test_an_incomplete_razorpay_answer_is_an_error() -> None:
+    rz, conn = razorpay()
+    for i in range(100):
+        conn.execute("refund_payment", {"payment_id": "pay_1", "amount": 1}, f"req_{i:010d}")
+    with pytest.raises(RazorpayError, match="too many"):
+        conn.refunds_of("pay_1")
+    rz.key_secret = "rotated"
+    with pytest.raises(RazorpayError, match="401"):
+        conn.refunds_of("pay_1")

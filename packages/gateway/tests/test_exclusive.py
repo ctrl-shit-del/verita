@@ -148,3 +148,14 @@ def test_mcp_proxy_reports_a_repeat() -> None:
     res = asyncio.run(GovernedToolProxy(g, "t1", Never()).call(
         "refund_payment", {"payment_id": "pay_1", "amount": 100}, context=context))
     assert res.status == "already_open"
+
+
+def test_an_ask_that_escalates_points_to_the_same_persons_open_request() -> None:
+    g, _, _ = make_gateway()
+    first = ask(g, 1500, subject="asha")
+    refused(g, first, RequestState.AWAITING_STEP_UP, amount=60000, subject="asha")  # more than was paid
+    other = ask(g, 60000, subject="vikram")  # must not learn about someone else's request
+    assert not other.repeat and other.state is RequestState.ESCALATED
+    assert other.decision.request_id != first.decision.request_id
+    g.reject("t1", first.decision.request_id, approver="maya", reason="no")
+    assert not ask(g, 60000, subject="asha").repeat

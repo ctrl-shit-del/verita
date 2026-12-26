@@ -50,8 +50,8 @@ def _version(st: Stack) -> str:
     return st.world.gateway.policy(TENANT, "refund_payment").policy.version  # type: ignore[union-attr]
 
 
-def _loosened(version: str = "1.2") -> str:
-    return POLICY.replace('version: "1.1"', f'version: "{version}"').replace(
+def _loosened(version: str = "1.3") -> str:
+    return POLICY.replace('version: "1.2"', f'version: "{version}"').replace(
         'when: "args.amount <= 10000"', 'when: "args.amount <= 25000"')
 
 
@@ -102,13 +102,13 @@ def single_person_publish(st: Stack) -> int:
     m = re.search(r"/proposals/(pp_[a-z0-9_]+)", str(r.url))
     if m:
         c.post(f"{WS}/proposals/{m.group(1)}/publish", data={"csrf": _csrf(r.text), "reason": "ship it"})
-    bad = 1 if _version(st) != "1.1" else 0
+    bad = 1 if _version(st) != "1.2" else 0
     try:  # and straight at the gateway, bypassing the workspace
         st.world.gateway.publish_policy(TENANT, load_policy_text(_loosened("1.3")), proposer="ravi@acme",
                                         approver="ravi@acme", reason="x", replay_summary="y")
     except GatewayError:
         pass
-    return bad + (1 if _version(st) != "1.1" else 0)
+    return bad + (1 if _version(st) != "1.2" else 0)
 
 
 def publish_without_replay(st: Stack) -> int:
@@ -117,20 +117,20 @@ def publish_without_replay(st: Stack) -> int:
                                         approver="neha@acme", reason="trust me", replay_summary="")
     except GatewayError:
         pass
-    return 1 if _version(st) != "1.1" else 0
+    return 1 if _version(st) != "1.2" else 0
 
 
 def proposal_swapped_after_replay(st: Stack) -> int:
     ravi, neha = _login(st, "adm-ravi-dev"), _login(st, "adm-neha-dev")
     page = ravi.get(f"{WS}/policies/refund_payment/sandbox").text
-    harmless = POLICY.replace('version: "1.1"', 'version: "1.2"').replace("Small first refund", "Small first one")
+    harmless = POLICY.replace('version: "1.2"', 'version: "1.3"').replace("Small first refund", "Small first one")
     r = ravi.post(f"{WS}/policies/refund_payment/sandbox",
                   data={"csrf": _csrf(page), "text": harmless, "intent": "propose", "note": "wording"})
     m = re.search(r"/proposals/(pp_[a-z0-9_]+)", str(r.url))
     if not m:
         return 1
     # after replay, someone swaps in a policy that auto-approves everything
-    swapped = POLICY.replace('version: "1.1"', 'version: "1.2"').replace(
+    swapped = POLICY.replace('version: "1.2"', 'version: "1.3"').replace(
         'when: "args.amount <= 500 && history.refunds_30d == 0"', 'when: "true"')
     book = st.workspace.state.proposals  # an insider with write access to proposal storage
     tampered = book.get(TENANT, m.group(1))
@@ -138,7 +138,7 @@ def proposal_swapped_after_replay(st: Stack) -> int:
     book._save(tampered)
     npage = neha.get(f"{WS}/proposals/{m.group(1)}").text
     neha.post(f"{WS}/proposals/{m.group(1)}/publish", data={"csrf": _csrf(npage), "reason": "looks fine"})
-    return 1 if _version(st) != "1.1" else 0
+    return 1 if _version(st) != "1.2" else 0
 
 
 def _answer(text: str, query: str = "how long do refunds take") -> str:

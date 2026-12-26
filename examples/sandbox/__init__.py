@@ -13,6 +13,7 @@ from typing import Any
 
 from verita_agent import AgentRuntime, Chunk, DirectoryContextProvider, HybridRetriever, ModelProvider, Toolbox
 from verita_connectors.helpdesk import BuiltinHelpdesk, HelpdeskAdapter, HelpdeskConnector
+from verita_connectors.payments import REFUNDS, CumulativeFacts, PaidBack
 from verita_disputes import (
     DisputeConnector,
     DisputeContextProvider,
@@ -136,10 +137,16 @@ class PaymentProvider:
 
     directory: Directory | None = None
     refunds: list[dict[str, Any]] = field(default_factory=list)
+    keys: list[str] = field(default_factory=list)  # the idempotency key each refund was made with
+
+    def refunds_of(self, payment_id: str) -> list[PaidBack]:
+        return [PaidBack(r["amount"], key) for r, key in zip(self.refunds, self.keys, strict=True)
+                if r["payment_id"] == payment_id]
 
     def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult:
         rid = f"rfnd_{len(self.refunds) + 1:04d}"
         self.refunds.append({"refund_id": rid, **args})
+        self.keys.append(idempotency_key)
         if self.directory is not None:
             for c in self.directory.data.values():
                 if any(p["payment_id"] == args.get("payment_id") for p in c["payments"]):
@@ -163,6 +170,10 @@ class HistoryUpdatingConnector:
     def check(self, action: str, args: dict[str, Any], idempotency_key: str) -> Any:
         ask = getattr(self.inner, "check", None)
         return ask(action, args, idempotency_key) if ask else None
+
+    def refunds_of(self, payment_id: str) -> list[PaidBack]:
+        found: list[PaidBack] = self.inner.refunds_of(payment_id)
+        return found
 
     def happened(self, args: dict[str, Any]) -> None:
         for c in self.directory.data.values():
@@ -253,7 +264,9 @@ def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None
                     **dict.fromkeys(DisputeConnector.ACTIONS, DisputeConnector(ops, portal))},
         context_provider=ChainedContextProvider(
             DisputeContextProvider(lambda t: holder.get(t)),
-            DirectoryContextProvider(directory, skip_actions=set(HelpdeskConnector.ACTIONS))),
+            CumulativeFacts(DirectoryContextProvider(directory, skip_actions=set(HelpdeskConnector.ACTIONS)), store,
+                            {"refund_payment": REFUNDS},
+                            {"refund_payment": refund_connector.refunds_of})),
         governance=governance, approval_limits=APPROVAL_LIMITS,
     )
     case_store: Any = None

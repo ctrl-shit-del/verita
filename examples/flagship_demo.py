@@ -67,7 +67,8 @@ def payment_provider() -> tuple[MCPServer, list[str]]:
 
 def ctx(payment_amount: float = 20000, refunds_30d: int = 0) -> dict[str, Any]:
     return copy.deepcopy({"profile": {"standing": "good"},
-                          "history": {"refunds_30d": refunds_30d, "payment_amount": payment_amount}})
+                          "history": {"refunds_30d": refunds_30d, "payment_amount": payment_amount,
+                                      "refunded_so_far": 0, "refundable_remaining": payment_amount}})
 
 
 def line(title: str) -> None:

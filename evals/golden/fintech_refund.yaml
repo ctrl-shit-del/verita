@@ -4,7 +4,7 @@ defaults:
   args: {payment_id: pay_1}
   context:
     profile: {standing: good}
-    history: {refunds_30d: 0, payment_amount: 2000}
+    history: {refunds_30d: 0, payment_amount: 2000, refunded_so_far: 0, refundable_remaining: 2000}
 cases:
   - {name: small first refund,              args: {amount: 300},                                     expect: {tier: 0, clause: RF-4}}
   - {name: boundary 500 is auto,            args: {amount: 500},                                     expect: {tier: 0, clause: RF-4}}
@@ -14,11 +14,16 @@ cases:
   - {name: third refund in 30d verifies,    args: {amount: 300}, history: {refunds_30d: 2},          expect: {tier: 1, clause: RF-5}}
   - {name: fourth refund in 30d escalates,  args: {amount: 300}, history: {refunds_30d: 3},          expect: {tier: 3, clause: RF-3}}
   - {name: above payment escalates,         args: {amount: 2001},                                    expect: {tier: 3, clause: RF-2}}
-  - {name: large needs approval,            args: {amount: 15000}, history: {payment_amount: 20000}, expect: {tier: 2, clause: RF-6}}
-  - {name: 10000 boundary verifies,         args: {amount: 10000}, history: {payment_amount: 20000}, expect: {tier: 1, clause: RF-5}}
+  - {name: large needs approval,            args: {amount: 15000}, history: {payment_amount: 20000, refundable_remaining: 20000}, expect: {tier: 2, clause: RF-6}}
+  - {name: 10000 boundary verifies,         args: {amount: 10000}, history: {payment_amount: 20000, refundable_remaining: 20000}, expect: {tier: 1, clause: RF-5}}
   - {name: zero amount escalates,           args: {amount: 0},                                       expect: {tier: 3, clause: RF-0}}
   - {name: negative amount escalates,       args: {amount: -5000},                                   expect: {tier: 3, clause: RF-0}}
   - {name: bad standing escalates,          args: {amount: 100}, profile: {standing: delinquent},    expect: {tier: 3, clause: RF-1}}
   - {name: unknown payment fails closed,    args: {amount: 100}, history: {payment_amount: null},    expect: {tier: 3}}
   - {name: non-numeric amount fails closed, args: {amount: "all of it"},                             expect: {tier: 3}}
   - {name: missing amount escalates,        args: {amount: null},                                    expect: {tier: 3}}
+  - {name: second refund on a payment,      args: {amount: 1},   history: {refunded_so_far: 200, refundable_remaining: 1800}, expect: {tier: 2, clause: RF-8}}
+  - {name: exactly what is left,            args: {amount: 200}, history: {refunded_so_far: 1800, refundable_remaining: 200}, expect: {tier: 2, clause: RF-8}}
+  - {name: more than what is left,          args: {amount: 201}, history: {refunded_so_far: 1800, refundable_remaining: 200}, expect: {tier: 3, clause: RF-7}}
+  - {name: unknown remainder fails closed,  args: {amount: 100}, history: {refundable_remaining: null}, expect: {tier: 3}}
+  - {name: unknown earlier fails closed,    args: {amount: 100}, history: {refunded_so_far: null},      expect: {tier: 3}}

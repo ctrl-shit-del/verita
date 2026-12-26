@@ -7,7 +7,7 @@ so row-level security limits it to that tenant's rows even if a query forgets a 
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime
@@ -122,11 +122,8 @@ class PostgresRequestStore(_Base):
                     return None
                 if conn.execute("SELECT 1 FROM requests WHERE tenant_id = %s AND request_id = %s", (t, rid)).fetchone():
                     raise InvalidTransition(f"request id {rid} was already used")
-                row = conn.execute(
-                    "SELECT record FROM requests WHERE tenant_id = %s AND exclusive_key = %s AND state = ANY(%s)",
-                    (t, key, [s.value for s in HOLDING_STATES])).fetchone()
-            if row is not None:
-                return RequestRecord.model_validate(row[0])
+            if key and (holder := self.holder(t, key)) is not None:
+                return holder
         raise GatewayError("the target is busy; try again")  # it kept closing and reopening between the two queries
 
     def get(self, tenant_id: str, request_id: str) -> RequestRecord:
@@ -157,6 +154,22 @@ class PostgresRequestStore(_Base):
                 (to.value, Jsonb(new.model_dump(mode="json")), tenant_id, request_id),
             )
             return new
+
+    def holder(self, tenant_id: str, exclusive_key: str) -> RequestRecord | None:
+        with self._tx(tenant_id) as conn:
+            row = conn.execute(
+                "SELECT record FROM requests WHERE tenant_id = %s AND exclusive_key = %s AND state = ANY(%s)",
+                (tenant_id, exclusive_key, [s.value for s in HOLDING_STATES])).fetchone()
+        return RequestRecord.model_validate(row[0]) if row else None
+
+    def for_target(self, tenant_id: str, action: str, arg: str, value: str,
+                   states: Collection[RequestState]) -> list[RequestRecord]:
+        with self._tx(tenant_id) as conn:
+            rows = conn.execute(
+                "SELECT record FROM requests WHERE tenant_id = %s AND record->'request'->>'action' = %s "
+                "AND state = ANY(%s) AND lower(btrim(record->'request'->'args'->>%s, E' \\t\\r\\n')) = lower(%s)",
+                (tenant_id, action, [s.value for s in states], arg, value.strip())).fetchall()
+        return [RequestRecord.model_validate(r[0]) for r in rows]
 
     def list(self, tenant_id: str, states: set[RequestState] | None = None, limit: int = 200) -> list[RequestRecord]:
         with self._tx(tenant_id) as conn:

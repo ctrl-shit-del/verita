@@ -85,7 +85,7 @@ def test_cli_replay(tmp_path: Path, capsys) -> None:  # type: ignore[no-untyped-
     (tmp_path / "p.jsonl").write_text("\n".join(json.dumps({"seq": k, "payload": v})
                                                 for k, v in ev.payloads("t1").items()))
     doc = yaml.safe_load((POLICIES / "fintech" / "refund_payment.yaml").read_text())
-    doc["clauses"][4]["when"] = "args.amount <= 2500 && history.refunds_30d == 0"
+    next(c for c in doc["clauses"] if c["id"] == "RF-4")["when"] = "args.amount <= 2500 && history.refunds_30d == 0"
     (tmp_path / "cand.yaml").write_text(yaml.safe_dump(doc))
     assert main(["replay", str(tmp_path / "ev.jsonl"), "--payloads", str(tmp_path / "p.jsonl"),
                  "--policy", str(tmp_path / "cand.yaml")]) == 0
