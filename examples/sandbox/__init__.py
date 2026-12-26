@@ -173,17 +173,21 @@ class World:
 
 def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None, payments: str = "sandbox", *,
                 tenant: str = TENANT, pg_dsn: str | None = None, reuse: World | None = None,
-                dispute_clock: Any = None, embedder: Any = None, **runtime_kw: Any) -> World:
+                dispute_clock: Any = None, embedder: Any = None,
+                directory: Any = None, extra_policies: tuple[str, ...] = (),
+                actions: dict[str, Any] | None = None, **runtime_kw: Any) -> World:
     """Build the sandbox. `pg_dsn` puts the gateway's state in Postgres; `reuse` keeps the previous world's
-    directory, helpdesk and mock providers, which is how tests simulate a server restart."""
+    directory, helpdesk and mock providers, which is how tests simulate a server restart. `directory`,
+    `extra_policies` (folders under policies/) and `actions` (action name -> connector the assistant may use)
+    swap in another set of customers and actions."""
     reg = PolicyRegistry.from_directory(ROOT / "policies" / "fintech")
-    for folder in ("core", "disputes"):
+    for folder in ("core", "disputes", *extra_policies):
         extra = PolicyRegistry.from_directory(ROOT / "policies" / folder)
         for action in extra.actions():
             compiled = extra.get(action.name)
             assert compiled is not None
             reg.add(compiled)
-    directory = reuse.directory if reuse else Directory()
+    directory = reuse.directory if reuse else (directory or Directory())
     desk = reuse.helpdesk if reuse else (helpdesk or BuiltinHelpdesk())
     hconn = HelpdeskConnector(desk)
     sandbox_payments = reuse.payments if reuse else PaymentProvider(directory)
@@ -204,6 +208,7 @@ def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None
         refund_connector = HistoryUpdatingConnector(RazorpayRefundConnector(
             rz.key_id, rz.key_secret, base_url="http://testserver", client=TestClient(build_rz(rz)),
             sleep=lambda _s: None), directory)
+    offered = actions if actions is not None else {"refund_payment": refund_connector}
     signer = TokenSigner()
     store: Any
     evidence: Any
@@ -230,7 +235,7 @@ def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None
     gateway = Gateway(
         registries={tenant: reg}, store=store, evidence=evidence, signer=signer,
         verifier=TokenVerifier(signer.public_key, nonces),
-        connectors={"refund_payment": refund_connector, **dict.fromkeys(HelpdeskConnector.ACTIONS, hconn),
+        connectors={"refund_payment": refund_connector, **offered, **dict.fromkeys(HelpdeskConnector.ACTIONS, hconn),
                     **dict.fromkeys(DisputeConnector.ACTIONS, DisputeConnector(ops, portal))},
         context_provider=ChainedContextProvider(
             DisputeContextProvider(lambda t: holder.get(t)),
@@ -247,8 +252,8 @@ def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None
                               store=case_store, clock=dispute_clock)
     holder[tenant] = disputes
     toolbox = Toolbox(gateway=gateway, directory=directory, helpdesk=hconn,
-                      knowledge=HybridRetriever.build(ARTICLES, embedder), allowed_actions={"refund_payment"},
-                      connectors={"refund_payment": refund_connector})
+                      knowledge=HybridRetriever.build(ARTICLES, embedder), allowed_actions=set(offered),
+                      connectors=offered)
     runtime = AgentRuntime(provider, toolbox, company="Acme Lending", commitments=("refund", "prepay"), **runtime_kw)
     return World(runtime, gateway, evidence, desk, sandbox_payments, directory, toolbox, rz, disputes, ops, portal)
 

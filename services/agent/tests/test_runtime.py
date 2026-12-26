@@ -195,3 +195,13 @@ def test_model_claiming_an_outcome_without_any_action_is_not_relayed() -> None:
 def test_plain_answers_still_pass_through() -> None:
     w = build_world(ScriptedProvider([say("Happy to help. Which payment is this about?")]))
     assert w.runtime.handle(session(), "hi").text == "Happy to help. Which payment is this about?"
+
+
+def test_the_model_is_told_which_actions_exist_and_their_arguments() -> None:
+    w = build_world(ScriptedProvider([]))
+    spec = next(t for t in w.toolbox.specs_for(session()) if t.name == "propose_action")
+    assert spec.parameters["action"]["enum"] == ["refund_payment"]
+    assert "refund_payment(payment_id, amount): Refund all or part" in spec.description
+    assert "tier" not in spec.description  # what the policy would decide stays internal
+    w.toolbox.allowed_actions = set()
+    assert "propose_action" not in {t.name for t in w.toolbox.specs_for(session())}

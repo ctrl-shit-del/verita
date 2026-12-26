@@ -127,6 +127,24 @@ class Toolbox:
     def specs(self) -> tuple[ToolSpec, ...]:
         return TOOLS
 
+    def specs_for(self, session: Session) -> tuple[ToolSpec, ...]:
+        """The tools with the actions this tenant allows spelled out, from its active policies."""
+        lines, names = [], []
+        for name in sorted(self.allowed_actions):
+            try:
+                policy = self.gateway.policy(session.tenant_id, name)
+            except Exception:  # unreadable governance state: don't advertise actions that would only escalate
+                policy = None
+            if policy is not None:
+                names.append(name)
+                lines.append(f"- {name}({', '.join(policy.action.required_args)}): {policy.action.description}")
+        base = TOOL_BY_NAME["propose_action"]
+        if not names:
+            return tuple(t for t in self.specs if t is not base)
+        action = ToolSpec(base.name, f"{base.description}\nAvailable actions and their args:\n" + "\n".join(lines),
+                          {**base.parameters, "action": {"type": "string", "enum": names}}, base.required)
+        return tuple(action if t is base else t for t in self.specs)
+
     def run(self, call: ToolCall, session: Session, events: TurnEvents) -> tuple[dict[str, Any], bool]:
         try:
             self._validate(call)

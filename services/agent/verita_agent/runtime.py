@@ -91,6 +91,7 @@ class AgentRuntime:
         exhausted = False
         provider_error: str | None = None
 
+        tools = self.toolbox.specs_for(session)
         while True:
             if steps >= self.max_steps or self.clock() - start > self.time_budget_s or \
                     usage.input_tokens + usage.output_tokens > self.token_budget:
@@ -99,7 +100,7 @@ class AgentRuntime:
             steps += 1
             try:
                 with time_limit(self.time_budget_s - (self.clock() - start)):
-                    turn = self.provider.complete(self.system, session.messages, self.toolbox.specs)
+                    turn = self.provider.complete(self.system, session.messages, tools)
             except ProviderError as exc:  # the model is down: a person takes over, the customer isn't left hanging
                 provider_error = str(exc)
                 exhausted = True
