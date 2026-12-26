@@ -15,15 +15,17 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from .models import BANDS
-from .store import ShadowRecord
+from .store import AuditRecord, ShadowRecord
 
 BAND_RANGES = {label: (lo, hi) for (lo, (hi, label)) in
                zip([0] + [b[0] for b in BANDS[:-1]], BANDS, strict=True)}
 PROMOTABLE = {"reverse_payment": "DR-9", "reject_dispute": "DJ-9"}
+EARNED_PREFIXES = ("DR-A-", "DJ-A-")
 COSTLY = {"reverse_payment": "would_have_paid_wrongly", "reject_dispute": "would_have_rejected_wrongly"}
 
 
@@ -73,7 +75,7 @@ class SliceStats:
         return True, "Eligible for autonomy."
 
 
-def slices(records: list[ShadowRecord]) -> list[SliceStats]:
+def slices(records: Sequence[ShadowRecord]) -> list[SliceStats]:
     by: dict[tuple[str, str, str, str], SliceStats] = {}
     for r in records:
         k = (r.recommended, r.rail, r.scenario, r.band)
@@ -85,6 +87,18 @@ def slices(records: list[ShadowRecord]) -> list[SliceStats]:
         else:
             s.errors[r.error or "other"] += 1
     return sorted(by.values(), key=lambda s: (s.action, s.rail, s.band))
+
+
+def still_counts(shadow: Sequence[ShadowRecord], audits: Sequence[AuditRecord]) -> list[ShadowRecord]:
+    """Shadow decisions that count towards promotion. A costly error found after promotion restarts the
+    slice: decisions from before it have been proven too optimistic, so it has to earn autonomy again."""
+    restart: dict[tuple[str, str, str, str], datetime] = {}
+    for a in audits:
+        if a.error == COSTLY.get(a.recommended, "-"):
+            k = (a.recommended, a.rail, a.scenario, a.band)
+            restart[k] = max(datetime.fromisoformat(a.at), restart.get(k, datetime.min.replace(tzinfo=UTC)))
+    return [r for r in shadow if (since := restart.get((r.recommended, r.rail, r.scenario, r.band))) is None
+            or datetime.fromisoformat(r.at) > since]
 
 
 def clause_id(s: SliceStats) -> str:
@@ -125,7 +139,7 @@ def promotion_candidate(policy_text: str, s: SliceStats, *, now: datetime | None
 def demotion_candidate(policy_text: str, clause: str) -> str:
     """Remove an earned-autonomy clause (back to shadow mode for that slice)."""
     pattern = re.compile(rf"  - id: {re.escape(clause)}\n(?:    .*\n)+?(?=  - id: )")
-    if not clause.startswith(("DR-A-", "DJ-A-")) or not pattern.search(policy_text):
+    if not clause.startswith(EARNED_PREFIXES) or not pattern.search(policy_text):
         raise ValueError("only earned-autonomy clauses can be withdrawn this way")
     text = pattern.sub("", policy_text, count=1)
     return re.sub(r'^version: "([^"]+)"', lambda m: f'version: "{_bump(m.group(1))}"', text, count=1, flags=re.M)

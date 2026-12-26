@@ -197,3 +197,13 @@ class ProposalBook:
         self.evidence.append(tenant_id, "policy_withdrawn", "-", {"proposal_id": proposal_id, "by": by,
                                                                    "reason": reason})
         return p
+
+    def propose_once(self, tenant_id: str, action: str, text: str, *, proposer: str, note: str,
+                     segment_by: list[str] | None = None) -> Proposal:
+        """`propose`, unless the same change is already open against the active policy."""
+        current = self.gateway.policy(tenant_id, action)
+        base = current.policy.version if current else None
+        for p in self.for_tenant(tenant_id):
+            if p.status == "open" and p.action == action and p.text_hash == _hash(text) and p.base_version == base:
+                return p
+        return self.propose(tenant_id, action, text, proposer=proposer, note=note, segment_by=segment_by)

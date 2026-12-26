@@ -173,7 +173,7 @@ class World:
 
 def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None, payments: str = "sandbox", *,
                 tenant: str = TENANT, pg_dsn: str | None = None, reuse: World | None = None,
-                dispute_clock: Any = None, embedder: Any = None,
+                dispute_clock: Any = None, embedder: Any = None, audit: Any = None,
                 directory: Any = None, extra_policies: tuple[str, ...] = (),
                 actions: dict[str, Any] | None = None, **runtime_kw: Any) -> World:
     """Build the sandbox. `pg_dsn` puts the gateway's state in Postgres; `reuse` keeps the previous world's
@@ -249,7 +249,7 @@ def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None
         case_store = PostgresCaseStore(pg_dsn)
     disputes = DisputeService(tenant_id=tenant, gateway=gateway, sources=sources,
                               tat=TatTable.load(ROOT / "policies" / "regulatory" / "rbi-dpcp-2026.yaml"),
-                              store=case_store, clock=dispute_clock)
+                              store=case_store, clock=dispute_clock, audit=audit)
     holder[tenant] = disputes
     toolbox = Toolbox(gateway=gateway, directory=directory, helpdesk=hconn,
                       knowledge=HybridRetriever.build(ARTICLES, embedder), allowed_actions=set(offered),

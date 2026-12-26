@@ -15,6 +15,7 @@ from typing import Any
 
 from verita_gateway import DecisionRequest, Gateway, GatewayError, RequestState
 
+from .audit import AuditConfig, AutonomyAudit
 from .deadlines import TatTable
 from .models import (
     DEFAULT_SCENARIO,
@@ -71,11 +72,13 @@ def recommend(case: Case) -> Recommendation:
 class DisputeService:
     def __init__(self, *, tenant_id: str, gateway: Gateway, sources: Sources, tat: TatTable,
                  store: CaseStore | None = None, clock: Callable[[], datetime] | None = None,
-                 notify: Callable[[Case, str], None] | None = None) -> None:
+                 notify: Callable[[Case, str], None] | None = None,
+                 audit: AuditConfig | None = None) -> None:
         self.tenant_id, self.gateway, self.sources, self.tat = tenant_id, gateway, sources, tat
         self.store = store or InMemoryCaseStore()
         self.clock = clock or (lambda: datetime.now(UTC))
         self.notify = notify  # tell the customer (channel outbox); optional
+        self.audit = AutonomyAudit(self, audit)
         self._lock = threading.Lock()
 
     # ---- intake -----------------------------------------------------------------------
@@ -212,6 +215,8 @@ class DisputeService:
         case.log("submitted", action=action.value, request_id=out.decision.request_id, tier=int(out.decision.tier),
                  clause=out.decision.matched_clause, by=author)
         if out.token:
+            self.audit.consider(case, request_id=out.decision.request_id, action=action.value,
+                                clause=out.decision.matched_clause)
             return self._execute(case, out.decision.request_id, out.token, by=author)
         case.status = (CaseStatus.AWAITING_DECISION if out.state is RequestState.AWAITING_APPROVAL
                        else CaseStatus.ESCALATED)

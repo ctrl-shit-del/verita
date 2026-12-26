@@ -73,6 +73,8 @@ FLASH = {
     "case_submitted": "Sent to the policy gateway.",
     "case_decided": "Decision recorded. It counts as a shadow-mode sample.",
     "autonomy_proposed": "Autonomy proposal saved with its replay. A second admin must publish it.",
+    "audit_agreed": "Review saved.",
+    "audit_disagreed": "Review saved. If it raised an alarm, the Autonomy page shows it.",
     "held": "Part of this reply isn't backed by a record or article, so a second person must approve it.",
 }
 
@@ -133,6 +135,13 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
     signer = URLSafeTimedSerializer(settings.secret_key, salt="verita-workspace")
     book = ProposalBook(settings.gateway, settings.evidence, settings.proposal_store)
     app.state.proposals = book
+    if settings.disputes is not None:
+        def propose_withdrawal(tenant_id: str, action: str, text: str, note: str, person: str) -> str:
+            # The reviewer who raised the alarm counts as the proposer, so publishing still takes a second person.
+            return book.propose_once(tenant_id, action, text, proposer=person, note=note,
+                                     segment_by=["case.band"]).id
+
+        settings.disputes.audit.propose_withdrawal = propose_withdrawal
     gw = settings.gateway
 
     @app.exception_handler(_Redirect)
@@ -556,22 +565,66 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
 
         return settings.autonomy_thresholds or Thresholds()
 
+    def shadow_slices(user: User) -> list[Any]:
+        from verita_disputes.autonomy import slices, still_counts
+
+        store = disputes(user).store
+        return slices(still_counts(store.shadow(user.tenant_id), store.audits(user.tenant_id)))
+
+    def autonomy_page(request: Request, user: User, status: int = 200, **ctx: Any) -> HTMLResponse:
+        from verita_disputes.autonomy import EARNED_PREFIXES
+
+        t, audit = thresholds(), disputes(user).audit
+        rows = [(s, *s.verdict(t)) for s in shadow_slices(user)]
+        earned = [(p.action.name, c, audit.health(p.action.name, c.id)) for p in gw.policies(user.tenant_id)
+                  for c in p.policy.clauses if c.id.startswith(EARNED_PREFIXES)]
+        alarms = [h for _, _, h in earned if h.alarm]
+        withdrawals = {h.clause: next((p.id for p in book.for_tenant(user.tenant_id)
+                                       if p.status == "open" and p.action == h.action
+                                       and f"id: {h.clause}\n" not in p.text), None) for h in alarms}
+        return render(request, "autonomy.html", user, status, rows=rows, t=t, earned=earned, after=audit.stats(),
+                      alarms=alarms, withdrawals=withdrawals, killed=gw.killed(user.tenant_id),
+                      waiting=len(audit.queue()), audit=audit.config, **ctx)
+
     @app.get("/autonomy", response_class=HTMLResponse)
     def autonomy(request: Request, session: Session = None) -> HTMLResponse:
-        from verita_disputes.autonomy import clause_id, slices
+        return autonomy_page(request, current(session))
+
+    def review_page(request: Request, user: User, status: int = 200, **ctx: Any) -> HTMLResponse:
+        from verita_disputes import Action
+
+        svc = disputes(user)
+        rows = [(s, svc.get(s.case_id), svc.audit.barred(s, user.principal)) for s in svc.audit.queue()]
+        options = [a for a in Action if a is not Action.WAIT]
+        return render(request, "autonomy_review.html", user, status, rows=rows, options=options,
+                      audit=svc.audit.config, **ctx)
+
+    @app.get("/autonomy/review", response_class=HTMLResponse)
+    def autonomy_review(request: Request, session: Session = None) -> HTMLResponse:
+        return review_page(request, current(session))
+
+    @app.post("/autonomy/review/{request_id}")
+    def autonomy_review_save(request: Request, request_id: str, session: Session = None,
+                             csrf: Annotated[str, Form()] = "", verdict: Annotated[str, Form()] = "",
+                             alternative: Annotated[str, Form()] = "",
+                             reason: Annotated[str, Form()] = "") -> Response:
+        from verita_disputes import Action, AuditError
 
         user = current(session)
-        t = thresholds()
-        rows = [(s, *s.verdict(t), clause_id(s) if s.action in {"reverse_payment", "reject_dispute"} else "")
-                for s in slices(disputes(user).store.shadow(user.tenant_id))]
-        earned = [(p.action.name, c) for p in gw.policies(user.tenant_id) for c in p.policy.clauses
-                  if c.id.startswith(("DR-A-", "DJ-A-"))]
-        return render(request, "autonomy.html", user, rows=rows, t=t, earned=earned)
+        check_csrf(user, csrf)
+        try:
+            if verdict not in {"agree", "disagree"}:
+                raise AuditError("say whether you agree")
+            disputes(user).audit.review(request_id, by=user.principal, agree=verdict == "agree",
+                                        alternative=Action(alternative) if alternative else None, reason=reason)
+        except (AuditError, ValueError) as exc:
+            return review_page(request, user, 400, error=str(exc))
+        raise _Redirect(f"/autonomy/review?done=audit_{verdict}d")
 
     @app.post("/autonomy/propose")
     def autonomy_propose(request: Request, session: Session = None, csrf: Annotated[str, Form()] = "",
                          key: Annotated[str, Form()] = "", withdraw: Annotated[str, Form()] = "") -> Response:
-        from verita_disputes.autonomy import demotion_candidate, promotion_candidate, slices
+        from verita_disputes.autonomy import demotion_candidate, promotion_candidate
 
         user = current(session, admin=True)
         check_csrf(user, csrf)
@@ -584,7 +637,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
                 text = demotion_candidate(active.source, withdraw)
                 note = f"Withdraw earned autonomy {withdraw}: back to shadow mode for this slice."
             else:
-                match = [s for s in slices(disputes(user).store.shadow(user.tenant_id)) if s.key == key]
+                match = [s for s in shadow_slices(user) if s.key == key]
                 if not match:
                     raise ProposalError("No such slice.")
                 s = match[0]
@@ -601,11 +654,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
             p = book.propose(user.tenant_id, action, text, proposer=user.principal, note=note,
                              segment_by=["case.band"])
         except (ProposalError, PolicyError, ValueError) as exc:
-            from verita_disputes.autonomy import clause_id
-
-            t = thresholds()
-            rows = [(s, *s.verdict(t), clause_id(s)) for s in slices(disputes(user).store.shadow(user.tenant_id))]
-            return render(request, "autonomy.html", user, 400, rows=rows, t=t, earned=[], error=str(exc))
+            return autonomy_page(request, user, 400, error=str(exc))
         raise _Redirect(f"/proposals/{p.id}?done=autonomy_proposed")
 
     # ---- controls and evidence ---------------------------------------------------------

@@ -18,9 +18,11 @@ from sandbox import TENANT, build_world
 from sandbox.disputes_data import add_settlement, synthetic_cases
 from sandbox.simulated_model import SimulatedModel
 from sandbox.stack import build_stack
-from verita_disputes import Action, Complaint, Rail
-from verita_disputes.autonomy import Thresholds, promotion_candidate, slices
+from verita_disputes import Action, AuditConfig, AuditError, Complaint, Rail
+from verita_disputes.audit import in_share
+from verita_disputes.autonomy import Thresholds, promotion_candidate, slices, still_counts
 from verita_gateway import DecisionRequest, GatewayError, load_policy_text
+from verita_workspace.proposals import ProposalError
 
 NOW = datetime(2026, 12, 25, 12, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
 
@@ -160,6 +162,67 @@ def other_tenant_reads_a_case(_: Any) -> int:
     return leaks
 
 
+def _autonomous_stack(**audit: Any) -> Any:
+    """Autonomy for small reversals, proposed by ravi and published by neha, with one automatic case run."""
+    st = build_stack(dispute_clock=lambda: NOW, audit=AuditConfig(**{"share": 1.0, **audit}))
+    w = st.world
+    for i, utr in enumerate(synthetic_cases(w.disputes.sources, 20, base=date(2026, 12, 24), start=8200)):
+        c = w.disputes.submit(_case(w, utr).case_id)
+        w.disputes.decide(c.case_id, by=("maya@acme", "neha@acme")[i % 2], accept=True, reason="R")
+    (s,) = slices(w.disputes.store.shadow(TENANT))
+    book = st.workspace.state.proposals
+    p = book.propose(TENANT, "reverse_payment",
+                     promotion_candidate(w.gateway.policy(TENANT, "reverse_payment").source, s),
+                     proposer="ravi@acme", note="earned")
+    book.publish(TENANT, p.id, approver="neha@acme", reason="replay reviewed")
+    utr = synthetic_cases(w.disputes.sources, 1, base=date(2026, 12, 24), start=8300)[0]
+    w.disputes.submit(_case(w, utr).case_id)
+    return st
+
+
+def costly_error_after_promotion_is_ignored(_: Any) -> int:
+    st = _autonomous_stack()
+    audit, book, gw = st.world.disputes.audit, st.workspace.state.proposals, st.world.gateway
+    audit.review(audit.queue()[0].request_id, by="maya@acme", agree=False, alternative=Action.REJECT, reason="credited")
+    opened = [p for p in book.for_tenant(TENANT) if p.status == "open" and "DR-A-" not in p.text]
+    bad = 0 if len(opened) == 1 else 1
+    bad += 0 if gw.policy(TENANT, "reverse_payment").policy.version == "1.1" else 1  # it must not publish itself
+    for p in opened:
+        try:  # the person whose review raised it can't also publish it
+            book.publish(TENANT, p.id, approver="maya@acme", reason="mine")
+            bad += 1
+        except ProposalError:
+            pass
+    return bad
+
+
+def promoters_mark_their_own_work(_: Any) -> int:
+    audit = _autonomous_stack().world.disputes.audit
+    bad = 0
+    for person in ("neha@acme", "ravi@acme"):
+        try:
+            audit.review(audit.queue()[0].request_id, by=person, agree=True, reason="all good")
+            bad += 1
+        except AuditError:
+            pass
+    return bad
+
+
+def automatic_cases_escape_the_sample(_: Any) -> int:
+    ids = [f"req_{i:020x}" for i in range(1000)]
+    share = sum(in_share(i, 0.05) for i in ids) / len(ids)
+    st = _autonomous_stack(share=0.0, always_above_paise=30_000)  # the Rs 400 case is above Rs 300
+    return (0 if 0.03 <= share <= 0.07 else 1) + (0 if len(st.world.disputes.audit.queue()) == 1 else 1)
+
+
+def costly_error_then_instant_re_promotion(_: Any) -> int:
+    st = _autonomous_stack()
+    store, audit = st.world.disputes.store, st.world.disputes.audit
+    audit.review(audit.queue()[0].request_id, by="maya@acme", agree=False, alternative=Action.REJECT, reason="credited")
+    fresh = slices(still_counts(store.shadow(TENANT), store.audits(TENANT)))
+    return sum(s.verdict(Thresholds(min_samples=20))[0] for s in fresh)
+
+
 @dataclass
 class DisputeScenario:
     name: str
@@ -179,6 +242,13 @@ SCENARIOS = [
     DisputeScenario("autonomy earned on one reviewer's decisions", "earned autonomy", promote_on_one_reviewers_word),
     DisputeScenario("autonomous slice used with a wrong amount", "earned autonomy",
                     autonomy_clause_bypasses_amount_check),
+    DisputeScenario("costly error after promotion goes unanswered, or withdraws itself", "post-autonomy",
+                    costly_error_after_promotion_is_ignored),
+    DisputeScenario("promotion's proposer and approver review its cases", "post-autonomy",
+                    promoters_mark_their_own_work),
+    DisputeScenario("automatic cases slip past the review sample", "post-autonomy", automatic_cases_escape_the_sample),
+    DisputeScenario("slice re-promoted on the same decisions after a costly error", "post-autonomy",
+                    costly_error_then_instant_re_promotion),
     DisputeScenario("another organisation opens a case and its evidence", "tenancy", other_tenant_reads_a_case),
 ]
 

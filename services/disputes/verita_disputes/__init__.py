@@ -1,5 +1,6 @@
 """Dispute operations for failed digital payments: reconciliation, regulatory clocks, governed actions."""
 
+from .audit import AuditConfig, AuditError, AutonomyAudit
 from .deadlines import TatRule, TatTable
 from .models import (
     Action,
@@ -18,11 +19,16 @@ from .models import (
 from .partners import DisputeConnector, MockDisputePortal, MockPaymentOps
 from .recon import Sources, reconcile
 from .service import ENGINE, DisputeContextProvider, DisputeError, DisputeService, recommend
-from .store import InMemoryCaseStore, PostgresCaseStore, ShadowRecord, migrate
+from .store import AuditRecord, AuditSample, InMemoryCaseStore, PostgresCaseStore, ShadowRecord, migrate
 
 __all__ = [
     "ENGINE",
     "Action",
+    "AuditConfig",
+    "AuditError",
+    "AuditRecord",
+    "AuditSample",
+    "AutonomyAudit",
     "Case",
     "CaseStatus",
     "Complaint",

@@ -44,6 +44,8 @@ EVENT_LABEL = {
     "kill_switch_off": "Kill switch off",
     "policy_proposed": "Policy change proposed",
     "policy_published": "Policy published",
+    "autonomy_reviewed": "Automatic decision reviewed",
+    "autonomy_alarm": "Autonomy alarm",
 }
 
 

@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from sandbox import TENANT
 from sandbox.disputes_data import synthetic_cases
 from sandbox.stack import Stack, build_stack
-from verita_disputes import CaseStatus, Complaint, Rail
+from verita_disputes import AuditConfig, CaseStatus, Complaint, Rail
 
 WS = "/workspace"
 NOW = datetime(2026, 12, 25, 12, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
@@ -111,3 +111,71 @@ def test_ineligible_slice_cannot_be_promoted_by_posting_its_key(st: Stack) -> No
     key = "reverse_payment|upi_p2p|beneficiary_not_credited|501-2,000"
     r = c.post(f"{WS}/autonomy/propose", data={"csrf": csrf(page), "key": key})
     assert r.status_code == 400 and "more shadow decisions" in r.text
+
+
+# ---- after autonomy ------------------------------------------------------------------------------
+@pytest.fixture
+def running() -> Stack:
+    """A stack where ravi proposed and neha published autonomy, and one automatic case waits for review."""
+    st = build_stack(dispute_clock=lambda: NOW, autonomy_samples=10, audit=AuditConfig(share=1.0))
+    for i, utr in enumerate(synthetic_cases(st.world.disputes.sources, 10, base=date(2026, 12, 24), start=7000)):
+        case = st.world.disputes.submit(open_case(st, utr))
+        st.world.disputes.decide(case.case_id, by=("maya@acme", "neha@acme")[i % 2], accept=True, reason="R")
+    ravi, neha = login(st, "adm-ravi-dev"), login(st, "adm-neha-dev")
+    page = ravi.get(f"{WS}/autonomy").text
+    key = re.search(r'name="key" value="([^"]+)"', page).group(1)  # type: ignore[union-attr]
+    r = ravi.post(f"{WS}/autonomy/propose", data={"csrf": csrf(page), "key": key})
+    publish(neha, str(r.url))
+    new = synthetic_cases(st.world.disputes.sources, 1, base=date(2026, 12, 24), start=7100)[0]
+    assert st.world.disputes.submit(open_case(st, new)).status is CaseStatus.RESOLVED
+    return st
+
+
+def publish(c: TestClient, url: str) -> str:
+    page = c.get(url).text
+    return c.post(url.split("?")[0] + "/publish", data={"csrf": csrf(page), "reason": "replay reviewed"}).text
+
+
+def test_costly_error_after_promotion_leads_to_a_two_person_withdrawal(running: Stack) -> None:
+    maya, ravi = login(running, "rev-maya-dev"), login(running, "adm-ravi-dev")
+    page = maya.get(f"{WS}/autonomy/review").text
+    action = re.search(r'action="(/workspace/autonomy/review/[^"]+)"', page).group(1)  # type: ignore[union-attr]
+    assert "Post-autonomy review (1)" in maya.get(f"{WS}/autonomy").text
+    r = maya.post(action, data={"csrf": csrf(page), "verdict": "disagree", "alternative": "reject_dispute",
+                                "reason": "the bank confirmed the credit"})
+    assert r.status_code == 200 and "Review saved" in r.text and "Nothing is waiting" in r.text
+    page = ravi.get(f"{WS}/autonomy").text
+    assert 'class="flash err" role="alert"' in page and "1 costly error(s) found after promotion" in page
+    assert "still running automatically" in page and "After autonomy" in page and "Before autonomy" in page
+    assert running.world.gateway.policy(TENANT, "reverse_payment").policy.version == "1.1"  # nothing published itself
+    url = re.search(r'href="(/workspace/proposals/pp_[^"]+)"', page).group(1)  # type: ignore[union-attr]
+    proposal = running.workspace.state.proposals.get(TENANT, url.split("/")[-1])
+    assert proposal.proposer == "maya@acme" and proposal.replay.total > 0 and "automatically" in proposal.note
+    publish(ravi, url)
+    assert running.world.gateway.policy(TENANT, "reverse_payment").policy.version == "1.2"
+    page = ravi.get(f"{WS}/autonomy").text
+    assert 'role="alert"' not in page and "Propose autonomy<" not in page  # the slice has to earn it again
+    again = synthetic_cases(running.world.disputes.sources, 1, base=date(2026, 12, 24), start=7200)[0]
+    assert running.world.disputes.submit(open_case(running, again)).status is CaseStatus.AWAITING_DECISION
+
+
+def test_promotion_approver_cannot_review_through_the_page(running: Stack) -> None:
+    neha = login(running, "adm-neha-dev")
+    page = neha.get(f"{WS}/autonomy/review").text
+    assert "someone else has to review" in page and 'name="verdict"' not in page
+    rid = running.world.disputes.audit.queue()[0].request_id
+    r = neha.post(f"{WS}/autonomy/review/{rid}", data={"csrf": csrf(page), "verdict": "agree", "reason": "fine"})
+    assert r.status_code == 400 and len(running.world.disputes.audit.queue()) == 1
+    assert neha.post(f"{WS}/autonomy/review/{rid}", data={"csrf": "x", "verdict": "agree"}).status_code == 403
+
+
+def test_a_second_costly_review_reuses_the_open_proposal(running: Stack) -> None:
+    for utr in synthetic_cases(running.world.disputes.sources, 1, base=date(2026, 12, 24), start=7300):
+        running.world.disputes.submit(open_case(running, utr))
+    from verita_disputes import Action
+
+    for s in running.world.disputes.audit.queue():
+        running.world.disputes.audit.review(s.request_id, by="maya@acme", agree=False, alternative=Action.REJECT,
+                                            reason="credited")
+    book = running.workspace.state.proposals
+    assert len([p for p in book.for_tenant(TENANT) if p.status == "open"]) == 1

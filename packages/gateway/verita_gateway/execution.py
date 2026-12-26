@@ -426,6 +426,12 @@ class Gateway:
         registry = self._registry(tenant_id)
         return [p for a in registry.actions() if (p := registry.get(a.name))] if registry else []
 
+    def policy_history(self, tenant_id: str, action: str) -> list[dict[str, Any]]:
+        """What was published for an action, by whom and which clauses changed, oldest first (from evidence)."""
+        payloads = self._evidence.payloads(tenant_id)
+        return [payloads[r.seq] for r in self._evidence.records(tenant_id)
+                if r.kind == "policy_published" and r.seq in payloads and payloads[r.seq].get("action") == action]
+
     def publish_policy(self, tenant_id: str, candidate: CompiledPolicy, *, proposer: str, approver: str,
                        reason: str, replay_summary: str) -> None:
         """Swap in a new policy version. Two different people, a reason and a replay are required."""
@@ -447,7 +453,10 @@ class Gateway:
             raise GatewayError("publishing needs the policy text so every instance can load it")
         self._governance.publish(tenant_id, PublishedPolicy(p.action.name, p.version, p.content_hash, source,
                                                             approver))
+        before = {c.id for c in current.policy.clauses} if current else set()
+        after = {c.id for c in p.clauses}
         self._evidence.append(tenant_id, "policy_published", "-", {
+            "clauses_added": sorted(after - before), "clauses_removed": sorted(before - after),
             "policy_id": p.id, "version": p.version, "hash": p.content_hash, "action": p.action.name,
             "previous_version": current.policy.version if current else None,
             "previous_hash": current.policy.content_hash if current else None,
