@@ -193,7 +193,7 @@ def test_an_old_line_sent_again_does_not_undo_a_newer_one() -> None:
     credited = f"{SETTLE_HEAD}\nU1,,100.00,C,2026-12-24"
     returned = f"{SETTLE_HEAD}\nU1,,100.00,R,2026-12-25"
     s = loaded(FILES[Kind.LEDGER], credited, returned, credited + "\nU5,,1.00,C,")
-    assert s.reconcile("U1").statuses["settlement"] == "not_credited"
+    assert s.reconcile("U1").statuses["settlement"] == "returned"
 
 
 def test_a_corrected_file_under_the_same_name_keeps_both_apart() -> None:
@@ -228,7 +228,7 @@ def test_cli_lists_and_checks(tmp_path: Path, capsys: pytest.CaptureFixture[str]
     bad.write_text(FILES[Kind.SETTLEMENT] + "\nU2,,1.00,?,")
     odd.write_text("a,b\n1,2")
     assert cli(["parsers", "check", str(good)]) == 0
-    assert "#2: U1 not_credited 100.00" in capsys.readouterr().out
+    assert "#2: U1 returned 100.00" in capsys.readouterr().out
     assert cli(["parsers", "check", str(bad)]) == 1
     assert "#3 quarantined: unknown settlement status '?'" in capsys.readouterr().out
     assert cli(["parsers", "check", str(odd)]) == 1

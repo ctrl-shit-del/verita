@@ -238,7 +238,7 @@ def test_a_portal_outage_loses_nothing() -> None:
 def test_compensation_approved_in_the_queue_is_paid() -> None:
     """Regression: the approval was recorded, but nothing ran."""
     at = [NOW]
-    w = build_world(SimulatedModel(), dispute_clock=lambda: at[0])
+    w = build_world(SimulatedModel(), dispute_clock=lambda: at[0], dispute_role="beneficiary_bank")
     case = w.disputes.submit(open_case(w, "UTR1011").case_id)
     at[0] = NOW + timedelta(days=60)  # over 30 days late, so a person looks before it is paid
     w.disputes.decide(case.case_id, by="neha@acme", accept=True, reason="settlement shows R")

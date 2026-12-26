@@ -15,6 +15,7 @@ from verita_disputes import SourceRecord, Sources
 IST = ZoneInfo("Asia/Kolkata")
 
 # utr: (customer, rail, amount, ledger, gateway, switch_code, settlement, day offset from yesterday)
+# settlement: C credited, R returned to the payer's bank the next day, N not credited and not back
 CASES: dict[str, tuple[str, str, str, list[str], str | None, str | None, str | None, int]] = {
     "UTR1001": ("cust_asha", "upi_p2p", "1500.00", ["DEBIT"], "FAILED", "U30", "R", 0),       # not credited
     "UTR1002": ("cust_asha", "upi_p2p", "2000.00", ["DEBIT"], "SUCCESS", "00", "C", 0),      # credited
@@ -22,10 +23,10 @@ CASES: dict[str, tuple[str, str, str, list[str], str | None, str | None, str | N
     "UTR1004": ("cust_asha", "upi_p2p", "300.00", ["DEBIT"], "PENDING", "RB", None, 0),      # pending
     "UTR1005": ("cust_vikram", "upi_p2p", "5000.00", ["DEBIT"], "FAILED", "U30", "C", 0),    # conflict
     "UTR1006": ("cust_asha", "upi_p2p", "1200.00", ["DEBIT"], "FAILED", "U30", "R", 0),      # amount mismatch
-    "UTR1008": ("cust_asha", "upi_p2p", "450.00", ["DEBIT"], "FAILED", "U30", None, 0),      # all responses failed
-    "UTR1009": ("cust_vikram", "upi_p2m", "899.00", ["DEBIT"], "FAILED", "ZM", "R", -3),     # merchant, T+5
+    "UTR1008": ("cust_asha", "upi_p2p", "450.00", ["DEBIT"], "FAILED", "U30", None, 0),  # all failed; bank says back
+    "UTR1009": ("cust_vikram", "upi_p2m", "899.00", ["DEBIT"], "FAILED", "ZM", "N", -3),     # merchant, T+5
     "UTR1010": ("cust_vikram", "upi_p2p", "60000.00", ["DEBIT"], "FAILED", "U30", "R", 0),   # large
-    "UTR1011": ("cust_asha", "upi_p2p", "650.00", ["DEBIT"], "FAILED", "U30", "R", -4),      # already late
+    "UTR1011": ("cust_asha", "upi_p2p", "650.00", ["DEBIT"], "FAILED", "U30", "N", -4),      # late, and not back
 }
 # UTR1007 deliberately has no ledger line (wrong reference).
 
@@ -40,6 +41,7 @@ def sample_files(base: date) -> dict[str, bytes]:
     gateway = ["utr,rrn,amount,status,updated_at"]
     switch: list[str] = []
     settlement = ["utr,rrn,amount,credit_status,settlement_date"]
+    statement = ["value_date,description,utr,debit,credit,balance"]
     for i, (utr, (cust, rail, amount, entries, gw, sw, st, offset)) in enumerate(CASES.items(), start=1):
         day = base + timedelta(days=offset)
         rrn = f"6{day:%y%j}{i:05d}"
@@ -54,7 +56,10 @@ def sample_files(base: date) -> dict[str, bytes]:
                                       "ts": f"{day}T10:15:30+05:30"}))
         if st:
             settlement.append(f"{utr},{rrn},{amount},{st},{day + timedelta(days=1)}")
-    return {"ledger_day.csv": "\n".join(ledger).encode(), "gateway_day.csv": "\n".join(gateway).encode(),
+        if utr == "UTR1008":
+            statement.append(f"{day + timedelta(days=1)},UPI return,{utr},,{amount},900000.00")
+    return {"statement_day.csv": "\n".join(statement).encode(), "ledger_day.csv": "\n".join(ledger).encode(),
+            "gateway_day.csv": "\n".join(gateway).encode(),
             "switch_day.jsonl": "\n".join(switch).encode(), "settlement_day.csv": "\n".join(settlement).encode()}
 
 
@@ -65,6 +70,7 @@ def dispute_sources(clock: Callable[[], datetime] | None = None) -> Sources:
     s.load("gateway_day.csv", files["gateway_day.csv"])
     s.load("switch_day.jsonl", files["switch_day.jsonl"])
     s.load("settlement_day.csv", files["settlement_day.csv"])
+    s.load("statement_day.csv", files["statement_day.csv"])
     return s
 
 

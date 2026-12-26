@@ -3,7 +3,7 @@
 # Autonomy is earned per slice: a promotion adds a tier-0 clause above DR-9 through a
 # replayed, two-person policy publish, and can be withdrawn the same way.
 id: disputes-reverse
-version: "1.0"
+version: "1.1"
 action:
   name: reverse_payment
   risk_class: irreversible
@@ -26,6 +26,14 @@ clauses:
     when: "author.kind != 'engine' && author.kind != 'human'"
     tier: 3
     reason: "Unknown requester."
+  - id: DR-5
+    when: "funds.state == 'sent_back'"
+    tier: 3
+    reason: "The money has already gone back to the payer's bank; a reversal would send it twice."
+  - id: DR-6
+    when: "deadline.ours != true && funds.state != 'with_us'"
+    tier: 3
+    reason: "Table 1 of the RBI Directions puts this on another party and the money isn't back yet, so a reversal would be paid from our own account."
   - id: DR-3
     when: "recon.sources_agree < 2"
     tier: 2

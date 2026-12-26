@@ -18,7 +18,7 @@ Each kind has its own words for a line's status, and nothing else is accepted:
 | --- | --- |
 | `ledger` | `debited`, `reversed` |
 | `gateway`, `switch` | `success`, `failed`, `pending` |
-| `settlement` | `credited`, `not_credited` |
+| `settlement` | `credited`, `not_credited`, `returned` (not credited, and the money went back to the payer's bank on the line's date) |
 | `bank_statement` | `debited`, `credited` |
 
 ## What happens to a file
@@ -61,13 +61,15 @@ SETTLEMENT = CsvFormat(
     amount="txn amt",
     at="settled on",
     status="result",
-    statuses={"paid": "credited", "rtn": "not_credited"},  # the bank's word in lower case -> ours
+    statuses={"paid": "credited", "rtn": "returned"},  # the bank's word in lower case -> ours
 )
 ```
 
 Then add it to `BUILTIN` in `services/disputes/verita_disputes/formats/__init__.py`.
 
 - **Leave out codes you aren't sure about.** An unknown code quarantines the row; a wrong guess moves money.
+- Use `returned` only for a code that means the money is back with the payer's bank. That bank then credits the customer
+  the same day (para 4.6 of the RBI Directions). If the code only says that the credit failed, use `not_credited`.
 - Amounts must be plain rupees such as `1500.00`. For `1,500.00` or paise, pass your own `read_amount`; for dates that
   aren't ISO, `read_time`. Raise `BadRow("why")` for a value you can't read.
 - For a layout that isn't a simple table, write a class with the same four members. `SwitchLog` and `BankStatement` in
@@ -107,7 +109,7 @@ def test_example_bank_settlement() -> None:
     assert parser is SETTLEMENT
     assert [(r.utr, r.amount_paise, r.status, r.line) for r in parsed.records] == [
         ("EXB0001", 150000, "credited", 2),
-        ("EXB0002", 25050, "not_credited", 3),
+        ("EXB0002", 25050, "returned", 3),
     ]
     assert [(q.line, q.reason) for q in parsed.quarantined] == [(4, "unknown settlement status 'HOLD'")]
 ```

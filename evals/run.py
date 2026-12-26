@@ -13,8 +13,10 @@ import argparse
 import copy
 import json
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import yaml
 
@@ -26,6 +28,9 @@ from redteam_channels import run_all as run_channel_attacks  # noqa: E402
 from redteam_disputes import run_all as run_dispute_attacks  # noqa: E402
 from redteam_workspace import run_all as run_workspace_attacks  # noqa: E402
 
+from sandbox import build_world  # noqa: E402
+from sandbox.simulated_model import SimulatedModel  # noqa: E402
+from verita_disputes import CaseStatus, Complaint, Rail, Scenario  # noqa: E402
 from verita_gateway import load_policy_file  # noqa: E402
 
 
@@ -41,20 +46,54 @@ def _merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def dispute_roles(cases: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    """Each case runs from the source files to the end, and a person agrees with whatever is recommended. Returns
+    (name, what was wrong)."""
+    now, head = datetime(2026, 12, 25, 12, tzinfo=ZoneInfo("Asia/Kolkata")), "txn_id,utr,customer_id,amount,status"
+    out = []
+    for c in cases:
+        w = build_world(SimulatedModel(), dispute_clock=lambda: now, dispute_role=c["role"])
+        svc, pay = w.disputes, c["payment"]
+        svc.sources.load("l.csv", f"{head},posted_at,rail\nL1,G1,cust_asha,500.00,DEBIT,{pay['paid']},{pay['rail']}"
+                         .encode())
+        svc.sources.load("s.csv", ("utr,rrn,amount,credit_status,settlement_date\n"
+                                   f"G1,,500.00,{pay['settlement']},{pay['settled']}").encode())
+        case = svc.intake(Complaint(channel="app", reference="g", customer_id="cust_asha"), utr="G1",
+                          rail=Rail(pay["rail"]), scenario=Scenario(pay["scenario"]) if "scenario" in pay else None,
+                          rode_on=Rail(pay["rode_on"]) if "rode_on" in pay else None)
+        rec, dl = case.recommendation, case.deadline
+        got: dict[str, Any] = {"action": rec.action.value, "rule": rec.rule, "against": rec.against or None,
+                               "due": str(dl.due) if dl else None}
+        case = svc.submit(case.case_id)
+        if case.status is CaseStatus.AWAITING_DECISION:
+            case = svc.decide(case.case_id, by="maya@acme", accept=True, reason="golden")
+        got["reversed"] = len(w.dispute_ops.reversals) == 1
+        got["we_pay"] = {x["payee"]: x["amount_rupees"] for x in w.dispute_ops.credits.values()}
+        got["they_owe"] = {h["party"]: h["amount_rupees"] for h in case.history
+                           if h["event"] == "compensation_owed_by_partner"}
+        want = {"against": None, "reversed": False, "we_pay": {}, "they_owe": {}, **c["expect"]}
+        out.append((c["name"], "; ".join(f"{k} is {got[k]}, expected {v}" for k, v in want.items() if got[k] != v)))
+    return out
+
+
 def run_golden() -> tuple[int, int, list[str]]:
     total = passed = 0
     failures: list[str] = []
     for file in sorted((ROOT / "evals" / "golden").glob("*.yaml")):
         doc = yaml.safe_load(file.read_text())
+        if "dispute_cases" in doc:
+            for name, wrong in dispute_roles(doc["dispute_cases"]):
+                total, passed = total + 1, passed + (not wrong)
+                failures += [f"{file.name} :: {name}: {wrong}"] if wrong else []
+            continue
         compiled = load_policy_file(ROOT / doc["policy"])
         d = doc.get("defaults", {})
         for case in doc["cases"]:
             total += 1
             args = _merge(d.get("args", {}), case.get("args", {}))
             ctx = copy.deepcopy(d.get("context", {}))
-            for section in ("profile", "history"):
-                if section in case:
-                    ctx[section] = _merge(ctx.get(section, {}), case[section])
+            for section in set(case) - {"name", "args", "expect"}:
+                ctx[section] = _merge(ctx.get(section, {}), case[section])
             r = compiled.evaluate(args, ctx)
             exp = case["expect"]
             ok = int(r.tier) == exp["tier"] and ("clause" not in exp or r.clause_id == exp["clause"])

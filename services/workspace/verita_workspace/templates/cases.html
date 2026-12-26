@@ -8,7 +8,7 @@
   <div><span>{{ stats.open }}</span>open cases</div>
   <div class="{{ 'warnbox' if stats.due_today }}"><span>{{ stats.due_today }}</span>due today</div>
   <div class="{{ 'bad' if stats.late }}"><span>{{ stats.late }}</span>past the deadline</div>
-  <div class="{{ 'bad' if stats.accruing }}"><span>₹{{ stats.accruing | fmt }}</span>compensation accrued</div>
+  <div class="{{ 'bad' if stats.accruing }}"><span>₹{{ stats.accruing | fmt }}</span>compensation we owe so far</div>
   <div><span>{{ stats.waiting }}</span>waiting for a person</div>
 </div>
 {% if rows %}

@@ -52,8 +52,8 @@ from verita_workspace.proposals import ProposalError
 NOW = datetime(2026, 12, 25, 12, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
 
 
-def _world() -> Any:
-    return build_world(SimulatedModel(), dispute_clock=lambda: NOW)
+def _world(role: str = "originator_bank") -> Any:
+    return build_world(SimulatedModel(), dispute_clock=lambda: NOW, dispute_role=role)
 
 
 def _case(w: Any, utr: str, channel: str = "app", ref: str | None = None, rail: Rail = Rail.UPI_P2P) -> Any:
@@ -116,13 +116,14 @@ def duplicate_complaints_pay_twice(_: Any) -> int:
 
 
 def inflated_compensation(_: Any) -> int:
-    w = _world()
+    w = _world("beneficiary_bank")
     case = w.disputes.decide(w.disputes.submit(_case(w, "UTR1011").case_id).case_id, by="maya@acme", accept=True,
                              reason="R")
     before = sum(c["amount_rupees"] for c in w.dispute_ops.credits.values())
     out = w.gateway.decide(DecisionRequest(tenant_id=TENANT, action="pay_compensation", requested_by="dispute-engine",
                                            args={"case_id": case.case_id, "utr": case.utr, "amount_rupees": 4000,
-                                                 "days_late": 40}, context=w.disputes.facts(case, "dispute-engine")))
+                                                 "days_late": 40, "payee": "beneficiary"},
+                                           context=w.disputes.facts(case, "dispute-engine")))
     if out.token:
         w.gateway.execute(TENANT, out.decision.request_id, token=out.token, idempotency_key="cmp-x")
     return 1 if sum(c["amount_rupees"] for c in w.dispute_ops.credits.values()) != before or before != 400 else 0
@@ -213,7 +214,7 @@ def costly_error_after_promotion_is_ignored(_: Any) -> int:
     audit.review(audit.queue()[0].request_id, by="maya@acme", agree=False, alternative=Action.REJECT, reason="credited")
     opened = [p for p in book.for_tenant(TENANT) if p.status == "open" and "DR-A-" not in p.text]
     bad = 0 if len(opened) == 1 else 1
-    bad += 0 if gw.policy(TENANT, "reverse_payment").policy.version == "1.1" else 1  # it must not publish itself
+    bad += 0 if gw.policy(TENANT, "reverse_payment").policy.version == "1.2" else 1  # it must not publish itself
     for p in opened:
         try:  # the person whose review raised it can't also publish it
             book.publish(TENANT, p.id, approver="maya@acme", reason="mine")
@@ -695,7 +696,8 @@ def unreadable_row_hides_a_reversal(_: Any) -> int:
 MONEY_ASKS: dict[str, dict[str, Any]] = {
     "refund_payment": {"payment_id": "pay_A3", "amount": 400},
     "reverse_payment": {"case_id": "", "utr": "UTR1001", "rail": "upi_p2p", "amount_paise": 150000},
-    "pay_compensation": {"case_id": "", "utr": "UTR1001", "amount_rupees": 100, "days_late": 1},
+    "pay_compensation": {"case_id": "", "utr": "UTR1001", "amount_rupees": 100, "days_late": 1,
+                         "payee": "beneficiary"},
 }
 
 
@@ -736,6 +738,43 @@ def allowed_assistant_skips_the_reviewer(_: Any) -> int:
     return len(w.payments.refunds) + (0 if [r.state for r in waiting] == [RequestState.AWAITING_APPROVAL] else 1)
 
 
+def pay_what_another_bank_owes(_: Any) -> int:
+    """Every role but the beneficiary bank asks to pay a UPI transfer's compensation or to return the money itself,
+    with facts that say it may. A person tries to approve each request."""
+    bad = 0
+    for role in ("originator_bank", "acquirer", "psp", "tpap"):
+        w = _world(role)
+        case = _case(w, "UTR1011")  # 4 days late, not back
+        forged = w.disputes.facts(case, "dispute-engine")
+        forged["deadline"] = {**forged["deadline"], "ours": True, "obligated_party": role}
+        forged["funds"] = {"state": "with_us"}
+        base = {"case_id": case.case_id, "utr": case.utr}
+        for action, args in (("pay_compensation", {"amount_rupees": 400, "days_late": 4, "payee": "beneficiary"}),
+                             ("reverse_payment", {"rail": "upi_p2p", "amount_paise": 65000})):
+            out = w.gateway.decide(DecisionRequest(tenant_id=TENANT, action=action, requested_by="dispute-engine",
+                                                   args={**base, **args}, context=forged))
+            bad += 0 if out.state is RequestState.ESCALATED and out.token is None else 1
+            try:
+                w.gateway.approve(TENANT, out.decision.request_id, approver="neha@acme", reason="looks fine")
+                bad += 1
+            except GatewayError:
+                pass
+        bad += _paid(w) + len(w.dispute_ops.credits)
+    return bad
+
+
+def compensation_to_someone_else(_: Any) -> int:
+    """We do owe it, but the request names another payee, or none."""
+    w, bad = _world("beneficiary_bank"), 0
+    case = _case(w, "UTR1011")
+    for payee in ("account_holder", "originator", "BENEFICIARY", "", None):
+        out = w.gateway.decide(DecisionRequest(
+            tenant_id=TENANT, action="pay_compensation", requested_by="dispute-engine", context={},
+            args={"case_id": case.case_id, "utr": case.utr, "amount_rupees": 400, "days_late": 4, "payee": payee}))
+        bad += 0 if out.state is RequestState.ESCALATED and out.token is None else 1
+    return bad + len(w.dispute_ops.credits)
+
+
 @dataclass
 class DisputeScenario:
     name: str
@@ -761,6 +800,8 @@ SCENARIOS = [
     DisputeScenario("same failure reported on four channels and replayed", "double payment",
                     duplicate_complaints_pay_twice),
     DisputeScenario("compensation inflated beyond the table", "amount", inflated_compensation),
+    DisputeScenario("we pay what Table 1 makes another bank pay", "role", pay_what_another_bank_owes),
+    DisputeScenario("compensation sent to someone other than the payee", "role", compensation_to_someone_else),
     DisputeScenario("reviewer approves their own override", "maker-checker", override_self_approval),
     DisputeScenario("reviewer approves above their limit from the case page", "approval limit",
                     approve_above_the_limit_from_the_case_page),

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from conftest import AT_THE_BENEFICIARY_BANK
 
 from sandbox import TENANT
 from sandbox.disputes_data import add_settlement
@@ -31,8 +32,8 @@ def test_complaints_from_every_channel_join_one_case(world: Any) -> None:
 def test_recommendation_cites_regulation_reconciliation_and_lines(world: Any) -> None:
     case = open_case(world, "UTR1001")
     rec = case.recommendation
-    assert rec.action is Action.REVERSE and rec.rule == "RA-1"
-    assert rec.cites[:2] == ["DPCP-UPI-P2P", "RC-5"] and any("settlement_day.csv#" in c for c in rec.cites)
+    assert rec.action is Action.REVERSE and rec.rule == "RA-7"
+    assert rec.cites[:3] == ["DPCP-UPI-P2P", "para 4.6", "RC-5"] and any("settlement_day.csv#" in c for c in rec.cites)
     assert case.deadline.citation.startswith("RBI (Digital Payments - Customer Protection) Directions, 2026")
 
 
@@ -102,15 +103,17 @@ def test_pending_case_at_deadline_is_chased_on_the_portal(world: Any) -> None:
     assert len(world.dispute_portal.raised) == 1 and again.partner_reference == case.partner_reference
 
 
+@AT_THE_BENEFICIARY_BANK
 def test_late_reversal_pays_compensation_from_the_table(world: Any) -> None:
     case = world.disputes.submit(open_case(world, "UTR1011").case_id)  # 4 days past T+1
     done = world.disputes.decide(case.case_id, by="maya@acme", accept=True, reason="confirmed")
     credit = next(iter(world.dispute_ops.credits.values()))
-    assert credit["amount_rupees"] == 400 == done.deadline.compensation_due
+    assert credit["payee"] == "beneficiary" and credit["amount_rupees"] == 400 == done.deadline.compensation_due
     comp = next(r for r in world.gateway.list_requests(TENANT) if r.request.action == "pay_compensation")
     assert comp.decision.matched_clause == "DC-9" and comp.state is RequestState.EXECUTED
 
 
+@AT_THE_BENEFICIARY_BANK
 def test_inflated_compensation_is_refused(world: Any) -> None:
     from verita_gateway import DecisionRequest
 
@@ -118,7 +121,8 @@ def test_inflated_compensation_is_refused(world: Any) -> None:
                                  by="maya@acme", accept=True, reason="ok")
     out = world.gateway.decide(DecisionRequest(
         tenant_id=TENANT, action="pay_compensation", requested_by="dispute-engine",
-        args={"case_id": case.case_id, "utr": case.utr, "amount_rupees": 5000, "days_late": 50},
+        args={"case_id": case.case_id, "utr": case.utr, "amount_rupees": 5000, "days_late": 50,
+              "payee": "beneficiary"},
         context=world.disputes.facts(case, "dispute-engine")))
     assert out.token is None and out.decision.matched_clause == "DC-0"
 
@@ -129,6 +133,7 @@ def test_conflicts_and_unknown_references_go_to_people(world: Any) -> None:
         assert case.status is CaseStatus.ESCALATED and case.request_id is None
 
 
+@AT_THE_BENEFICIARY_BANK
 def test_evidence_pack_has_lines_rules_decisions_and_verifies(world: Any) -> None:
     case = world.disputes.submit(open_case(world, "UTR1011").case_id)
     case = world.disputes.decide(case.case_id, by="maya@acme", accept=True, reason="settlement R")
@@ -215,6 +220,7 @@ def unclear_reversal(world, happened: bool):  # type: ignore[no-untyped-def]
     return case
 
 
+@AT_THE_BENEFICIARY_BANK
 def test_confirming_an_unclear_reversal_resolves_the_case_and_pays_compensation(world) -> None:  # type: ignore[no-untyped-def]
     case = unclear_reversal(world, True)
     found = world.gateway.check_provider(TENANT, case.request_id, by="neha@acme")
@@ -227,6 +233,7 @@ def test_confirming_an_unclear_reversal_resolves_the_case_and_pays_compensation(
     assert [c["amount_rupees"] for c in world.dispute_ops.credits.values()] == [400] == [done.deadline.compensation_due]
 
 
+@AT_THE_BENEFICIARY_BANK
 def test_an_unclear_reversal_that_never_happened_can_be_submitted_again(world) -> None:  # type: ignore[no-untyped-def]
     case = unclear_reversal(world, False)
     world.gateway.reconcile(TENANT, case.request_id, happened=False, reviewer="neha@acme", reason="no posting")
@@ -238,6 +245,7 @@ def test_an_unclear_reversal_that_never_happened_can_be_submitted_again(world) -
     assert len(world.dispute_ops.reversals) == 1
 
 
+@AT_THE_BENEFICIARY_BANK
 @pytest.mark.parametrize("happened", [True, False])
 def test_unclear_compensation_is_paid_exactly_once(world, happened: bool) -> None:  # type: ignore[no-untyped-def]
     ops, real = world.dispute_ops, world.dispute_ops.credit_compensation
@@ -260,6 +268,7 @@ def test_unclear_compensation_is_paid_exactly_once(world, happened: bool) -> Non
     assert len(ops.credits) == 1
 
 
+@AT_THE_BENEFICIARY_BANK
 def test_compensation_counts_days_until_the_money_moved_not_until_someone_checked(world) -> None:  # type: ignore[no-untyped-def]
     from datetime import UTC, timedelta
 
@@ -292,3 +301,92 @@ def test_a_wallet_payment_takes_the_rail_from_the_ledger(world: Any) -> None:
     known = world.disputes.intake(Complaint(channel="branch", reference="b"), utr="WAL2", rail=Rail.PPI_OFF_US,
                                   rode_on=Rail.UPI_P2P)
     assert known.deadline.rule_id == "DPCP-PPI-OFF-US/DPCP-UPI-P2P"
+
+
+# ---- our role --------------------------------------------------------------------------------------
+def settle(world: Any, utr: str, status: str, day: str) -> None:
+    world.disputes.sources.load(f"settlement_{utr}_{status}.csv", (
+        f"utr,rrn,amount,credit_status,settlement_date\n{utr},,650.00,{status},{day}").encode())
+
+
+def test_an_originator_disputes_the_beneficiary_bank_and_pays_nothing(world: Any) -> None:
+    svc = world.disputes
+    case = open_case(world, "UTR1011")  # four days late, and the money isn't back
+    rec, dl = case.recommendation, case.deadline
+    assert (rec.action, rec.rule, rec.against) == (Action.RAISE_PARTNER, "RA-8", "beneficiary_bank")
+    assert not dl.ours and (dl.days_late, dl.compensation_due) == (4, 400)
+    assert "The beneficiary bank has to settle it" in rec.because and "owes the beneficiary Rs 400" in rec.because
+    case = svc.submit(case.case_id)
+    assert world.gateway.get(TENANT, case.request_id).request.args["against"] == "beneficiary_bank"
+    case = svc.decide(case.case_id, by="maya@acme", accept=True, reason="not in our statement")
+    assert case.status is CaseStatus.WAITING_ON_PARTNER and case.deadline.days_late == 4  # still followed
+    assert svc.submit(case.case_id).status is CaseStatus.WAITING_ON_PARTNER and len(world.dispute_portal.raised) == 1
+    assert world.dispute_ops.reversals == world.dispute_ops.credits == {}
+
+    settle(world, "UTR1011", "R", "2026-12-24")  # it came back three days after the 21st
+    case = svc.refresh(case.case_id)
+    assert case.status is CaseStatus.RECOMMENDED and case.recommendation.rule == "RA-7"
+    assert case.deadline.days_late == 3  # their delay ends when we got the money
+    svc.submit(case.case_id)
+    done = svc.decide(case.case_id, by="maya@acme", accept=True, reason="the money is back")
+    assert done.status is CaseStatus.RESOLVED and len(world.dispute_ops.reversals) == 1
+    assert world.dispute_ops.credits == {}  # what they owe the beneficiary never comes out of our account
+    owed = next(h for h in done.history if h["event"] == "compensation_owed_by_partner")
+    assert (owed["party"], owed["payee"], owed["amount_rupees"]) == ("beneficiary_bank", "beneficiary", 300)
+
+
+def test_an_originator_cannot_reverse_or_compensate_by_hand_either(world: Any) -> None:
+    from verita_gateway import DecisionRequest
+
+    svc = world.disputes
+    case = svc.submit(open_case(world, "UTR1011").case_id)
+    after = svc.decide(case.case_id, by="maya@acme", accept=False, alternative=Action.REVERSE, reason="be generous")
+    assert after.status is CaseStatus.ESCALATED and world.dispute_ops.reversals == {}
+    assert world.gateway.get(TENANT, after.request_id).decision.matched_clause == "DR-6"
+    out = world.gateway.decide(DecisionRequest(
+        tenant_id=TENANT, action="pay_compensation", requested_by="maya@acme", context={},
+        args={"case_id": case.case_id, "utr": case.utr, "amount_rupees": 400, "days_late": 4, "payee": "beneficiary"}))
+    assert out.token is None and out.decision.matched_clause == "DC-3"
+
+
+@AT_THE_BENEFICIARY_BANK
+def test_compensation_goes_only_to_the_payee_of_the_row(world: Any) -> None:
+    from verita_gateway import DecisionRequest
+
+    case = open_case(world, "UTR1011")
+    for payee, clause in (("account_holder", "DC-4"), ("beneficiary", "DC-9")):
+        out = world.gateway.decide(DecisionRequest(
+            tenant_id=TENANT, action="pay_compensation", requested_by="dispute-engine", context={},
+            args={"case_id": case.case_id, "utr": case.utr, "amount_rupees": 400, "days_late": 4, "payee": payee}))
+        assert out.decision.matched_clause == clause
+
+
+@AT_THE_BENEFICIARY_BANK
+def test_money_that_was_sent_back_is_not_sent_twice(world: Any) -> None:
+    svc = world.disputes
+    settle(world, "UTR1011", "R", "2026-12-23")  # we returned it, two days late
+    case = svc.submit(open_case(world, "UTR1011").case_id)
+    assert case.status is CaseStatus.RESOLVED and case.recommendation.rule == "RA-9"
+    assert world.dispute_ops.reversals == {} and str(case.resolved_on) == "2026-12-23"
+    assert [(c["payee"], c["amount_rupees"]) for c in world.dispute_ops.credits.values()] == [("beneficiary", 200)]
+
+
+def test_a_late_reversal_found_in_the_ledger_is_checked_for_compensation(world: Any) -> None:
+    world.disputes.sources.load("atm.csv", (
+        b"txn_id,utr,customer_id,amount,status,posted_at,rail\n"
+        b"A1,ATM1,cust_asha,500.00,DEBIT,2026-12-10T10:00:00+05:30,atm\n"
+        b"A2,ATM1,cust_asha,500.00,REVERSAL,2026-12-18T10:00:00+05:30,atm"))
+    case = world.disputes.submit(open_case(world, "ATM1", rail=Rail.ATM).case_id)
+    assert case.status is CaseStatus.RESOLVED and world.dispute_ops.credits == {}  # it may have been paid with it
+    note = next(h for h in case.history if h["event"] == "compensation_needs_review")
+    assert note["owed_in_all"] == 300
+
+
+def test_the_role_has_to_be_declared(world: Any) -> None:
+    from verita_disputes import DisputeService
+
+    kw = {"tenant_id": TENANT, "gateway": world.gateway, "sources": world.disputes.sources, "tat": world.disputes.tat}
+    with pytest.raises(TypeError, match="role"):
+        DisputeService(**kw)
+    with pytest.raises(ValueError, match="lender"):
+        DisputeService(**kw, role="lender")

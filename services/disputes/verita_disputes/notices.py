@@ -24,7 +24,7 @@ import yaml
 
 from verita_gateway import Gateway, GatewayError, RequestRecord, RequestState
 
-from .models import Case, Notice, NoticeState
+from .models import Case, Notice, NoticeState, Payee
 from .store import CaseStore
 
 if TYPE_CHECKING:
@@ -62,7 +62,7 @@ class NoticeTemplates:
         self.outcomes = {str(k): " ".join(str(v).split()) for k, v in doc["outcomes"].items()}
         self.reasons = {str(k): " ".join(str(v).split()) for k, v in doc["reasons"].items()}
         self.escalation = escalation
-        missing = {*OUTCOMES.values(), "reopened"} - set(self.outcomes)
+        missing = {*OUTCOMES.values(), "reversed_to_bank", "reopened"} - set(self.outcomes)
         if missing:
             raise ValueError(f"no wording for: {', '.join(sorted(missing))}")
         for name, text in self.outcomes.items():
@@ -135,7 +135,8 @@ class Notices:
         if event["event"] == "executed":
             return OUTCOMES.get(event["action"])
         if event["event"] == "compensation" and event.get("ok"):
-            return "compensation"
+            # The case's customer is the one who was debited, so a beneficiary's money isn't theirs to hear about.
+            return None if event.get("payee") == Payee.BENEFICIARY else "compensation"
         return "reopened" if event["event"] == "reopened" else None
 
     def _final(self, outcome: str, request_id: str) -> RequestRecord | None:
@@ -159,7 +160,8 @@ class Notices:
         paid = outcome == "compensation"
         amount = float(rec.request.args["amount_rupees"]) if paid else (case.amount_paise or 0) / 100
         found = case.reconciliation.outcome.value if case.reconciliation else ""
-        text = self.templates.outcomes[outcome].format(
+        wording = "reversed_to_bank" if outcome == "reversed" and not case.reversal_reaches_customer else outcome
+        text = self.templates.outcomes[wording].format(
             case=case.case_id, utr=case.utr, amount=_rupees(amount), days=rec.request.args.get("days_late", ""),
             reference=rec.result.reference if rec.result else "", escalation=self.templates.escalation,
             reason=self.templates.reasons[found] if outcome == "rejected" else "")

@@ -163,12 +163,12 @@ def test_costly_error_after_promotion_leads_to_a_two_person_withdrawal(running: 
     page = ravi.get(f"{WS}/autonomy").text
     assert 'class="flash err" role="alert"' in page and "1 costly error(s) found after promotion" in page
     assert "still running automatically" in page and "After autonomy" in page and "Before autonomy" in page
-    assert running.world.gateway.policy(TENANT, "reverse_payment").policy.version == "1.1"  # nothing published itself
+    assert running.world.gateway.policy(TENANT, "reverse_payment").policy.version == "1.2"  # nothing published itself
     url = re.search(r'href="(/workspace/proposals/pp_[^"]+)"', page).group(1)  # type: ignore[union-attr]
     proposal = running.workspace.state.proposals.get(TENANT, url.split("/")[-1])
     assert proposal.proposer == "maya@acme" and proposal.replay.total > 0 and "automatically" in proposal.note
     publish(ravi, url)
-    assert running.world.gateway.policy(TENANT, "reverse_payment").policy.version == "1.2"
+    assert running.world.gateway.policy(TENANT, "reverse_payment").policy.version == "1.3"
     page = ravi.get(f"{WS}/autonomy").text
     assert 'role="alert"' not in page and "Propose autonomy<" not in page  # the slice has to earn it again
     again = synthetic_cases(running.world.disputes.sources, 1, base=date(2026, 12, 24), start=7200)[0]

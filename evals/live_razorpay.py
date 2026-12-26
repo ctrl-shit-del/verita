@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from verita_connectors.payments import RazorpayError, RazorpayReader, RazorpayRefundConnector
-from verita_disputes import Complaint, DisputeService, Rail, Sources, TatTable
+from verita_disputes import Complaint, DisputeService, Rail, Sources, TatTable, TenantRole
 from verita_gateway import (
     DecisionRequest,
     Gateway,
@@ -122,7 +122,7 @@ def razorpay(env: Mapping[str, str], client: httpx.Client | None = None, base_ur
     sources.load("ledger.csv", ("txn_id,utr,customer_id,amount,status,posted_at,rail\n"
                                 f"L1,{ref},cust_live,{int(payment['amount']) / 100:.2f},DEBIT,{day.isoformat()},upi_p2m"
                                 ).encode())
-    svc = DisputeService(tenant_id=TENANT, gateway=gw, sources=sources,
+    svc = DisputeService(tenant_id=TENANT, gateway=gw, sources=sources, role=TenantRole.PSP,
                          tat=TatTable.load(ROOT / "policies" / "regulatory" / "rbi-dpcp-2026.yaml"))
     case = svc.intake(Complaint(channel="app", reference="live", customer_id="cust_live"), utr=ref, rail=Rail.UPI_P2M)
     assert case.reconciliation is not None and case.recommendation is not None

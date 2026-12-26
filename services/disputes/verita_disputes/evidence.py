@@ -35,7 +35,8 @@ def build_pack(case: Case, gateway: Gateway, evidence: EvidenceStore) -> dict[st
         "case": {"case_id": case.case_id, "utr": case.utr, "rail": case.rail.value, "scenario": case.scenario.value,
                  "amount": (case.amount_paise or 0) / 100, "customer_id": case.customer_id,
                  "transaction_date": str(case.txn_date) if case.txn_date else None, "status": case.status.value,
-                 "resolution": case.resolution},
+                 "resolution": case.resolution, "our_role": case.our_role, "funds": case.funds.value,
+                 "returned_on": str(case.returned_on) if case.returned_on else None},
         "complaints": [c.model_dump(mode="json") for c in case.complaints],
         "portal_complaints": [p.model_dump(mode="json") for p in case.portal_cases],
         "reconciliation": None if rec is None else {
@@ -110,7 +111,10 @@ def pack_pdf(pack: dict[str, Any]) -> bytes:
                             f"compensation Rs {dl['compensation_due']} at Rs {dl['compensation_per_day']}/day; "
                             f"obligated party: {plain(dl['obligated_party'])} ({escape(dl['obligated_party_basis'])}); "
                             f"compensation goes to the {plain(dl['compensation_payee']) or '-'} "
-                            f"({escape(dl['compensation_payee_basis'])}).", styles["BodyText"])]
+                            f"({escape(dl['compensation_payee_basis'])}). "
+                            f"Our role: {plain(c['our_role']) or '-'}, so this is "
+                            f"{'our own deadline' if dl['ours'] else 'the deadline of that party'}.",
+                            styles["BodyText"])]
     if pack["recommendation"]:
         r = pack["recommendation"]
         story += [Spacer(1, 4 * mm), Paragraph(f"Recommendation: {r['action']} ({r['rule']})", styles["Heading2"]),

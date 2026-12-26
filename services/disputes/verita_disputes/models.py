@@ -73,6 +73,38 @@ DEFAULT_SCENARIO = {
 }
 
 
+class TenantRole(StrEnum):
+    """Which part the company running Verita has in a payment. It decides whether we resolve and compensate, or
+    dispute the party that has to."""
+
+    ORIGINATOR_BANK = "originator_bank"  # holds the account that was debited
+    BENEFICIARY_BANK = "beneficiary_bank"
+    ACQUIRER = "acquirer"
+    PSP = "psp"
+    TPAP = "tpap"  # third-party app provider
+
+    def answers_for(self, party: str) -> bool:
+        """Whether this role is that party in Table 1. The bank of the customer who was debited is the issuer of a
+        card or wallet and the "customer's bank" of a mandate (para 4.6 writes "issuer / originator"). Table 1 puts
+        no duty on a PSP or an app provider."""
+        return party in _ANSWERS_FOR.get(self, ())
+
+
+_ANSWERS_FOR: dict[TenantRole, set[str]] = {
+    TenantRole.ORIGINATOR_BANK: {Party.ORIGINATOR_BANK, Party.ISSUER, Party.CUSTOMER_BANK},
+    TenantRole.BENEFICIARY_BANK: {Party.BENEFICIARY_BANK},
+    TenantRole.ACQUIRER: {Party.ACQUIRER},
+}
+
+
+class Funds(StrEnum):
+    """Where the money of an uncredited payment is, as far as the files show."""
+
+    NOT_BACK = "not_back"  # no file shows it coming back
+    WITH_US = "with_us"  # we are the payer's bank and have received it (R, para 4.6)
+    SENT_BACK = "sent_back"  # it went back to the payer's bank, and that isn't us
+
+
 class Outcome(StrEnum):
     """What reconciliation established about the payment."""
 
@@ -118,7 +150,7 @@ class SourceRecord(BaseModel):
     utr: str
     rrn: str = ""
     amount_paise: int
-    status: str  # normalised: debited | reversed | success | failed | pending | credited | not_credited
+    status: str  # normalised: debited | reversed | success | failed | pending | credited | not_credited | returned
     at: str = ""
     file: str = ""
     line: int = 0
@@ -172,7 +204,13 @@ class Deadline(BaseModel):
     obligated_party_basis: str = ""  # the paragraph or cell it rests on
     compensation_payee: str = ""
     compensation_payee_basis: str = ""
+    ours: bool = False  # whether the obligated party is us; if not, this is the deadline of the party we dispute
     portal_due: date | None = None  # when a dispute portal wants an answer; never changes what is owed
+
+    @property
+    def regulated(self) -> bool:
+        """False when only a portal's own deadline is known."""
+        return self.tat_days is not None
 
     @property
     def breached(self) -> bool:
@@ -188,6 +226,7 @@ class Recommendation(BaseModel):
     because: str
     rule: str  # the recommendation rule (RA-x)
     cites: list[str]  # regulation rule id, reconciliation rule, evidence refs
+    against: str = ""  # who a dispute is raised against
 
 
 class Case(BaseModel):
@@ -201,6 +240,9 @@ class Case(BaseModel):
     amount_paise: int | None = None
     customer_id: str | None = None
     txn_date: date | None = None
+    our_role: str = ""  # TenantRole; empty on cases from before it was a setting
+    funds: Funds = Funds.NOT_BACK
+    returned_on: date | None = None  # R: when the money got back to the payer's bank, if a file says when
     status: CaseStatus = CaseStatus.OPEN
     complaints: list[Complaint] = Field(default_factory=list)
     reconciliation: Reconciliation | None = None
@@ -222,6 +264,11 @@ class Case(BaseModel):
     @property
     def amount_band(self) -> str:
         return amount_band(self.amount_paise)
+
+    @property
+    def reversal_reaches_customer(self) -> bool:
+        """Our reversal credits the customer only if we are their bank. Otherwise it goes to their bank first."""
+        return self.our_role in {"", TenantRole.ORIGINATOR_BANK}
 
 
 BANDS = [(50_000, "up to 500"), (200_000, "501-2,000"), (1_000_000, "2,001-10,000"), (5_000_000, "10,001-50,000")]

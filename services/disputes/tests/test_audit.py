@@ -107,7 +107,7 @@ def test_agreement_is_recorded_and_the_queue_empties(now: Any) -> None:
     assert case.status is CaseStatus.RESOLVED
     (sample,) = w.disputes.audit.queue()
     rec = w.disputes.audit.review(sample.request_id, by="maya@acme", agree=True, reason="settlement shows R")
-    assert rec.agreed and rec.clause == CLAUSE and rec.promotion == "1.1" and w.disputes.audit.queue() == []
+    assert rec.agreed and rec.clause == CLAUSE and rec.promotion == "1.2" and w.disputes.audit.queue() == []
     with pytest.raises(AuditError, match="isn't waiting"):
         w.disputes.audit.review(sample.request_id, by="kiran@acme", agree=False, alternative=Action.REJECT, reason="x")
     assert w.evidence.records(TENANT)[-1].kind == "autonomy_reviewed"
@@ -247,4 +247,4 @@ def test_audit_table_is_isolated_and_append_only_on_postgres(now: Any) -> None:
     again = build_world(SimulatedModel(), tenant=tenant, pg_dsn=app, reuse=w, dispute_clock=now)
     (waiting,) = again.disputes.audit.queue()  # survives a restart
     assert again.disputes.audit.barred(waiting, "neha@acme")
-    assert again.disputes.audit.review(waiting.request_id, by="maya@acme", agree=True, reason="ok").promotion == "1.1"
+    assert again.disputes.audit.review(waiting.request_id, by="maya@acme", agree=True, reason="ok").promotion == "1.2"

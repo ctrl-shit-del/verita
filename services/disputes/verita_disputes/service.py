@@ -25,14 +25,18 @@ from .models import (
     CaseStatus,
     Complaint,
     Deadline,
+    Funds,
     Outcome,
+    Party,
     Rail,
     Recommendation,
+    Reconciliation,
     Scenario,
+    TenantRole,
 )
 from .notices import Notices
 from .portals import DisputePortal, PortalCase
-from .recon import Sources
+from .recon import Sources, return_lines
 from .store import CaseStore, InMemoryCaseStore, ShadowRecord
 
 log = logging.getLogger("verita.disputes")
@@ -51,7 +55,44 @@ def recommend(case: Case) -> Recommendation:
     assert rec is not None
     evidence = [e for f in rec.findings for e in f.evidence]
     reg = [dl.rule_id] if dl else []
+    against = dl.obligated_party if dl and dl.regulated and not dl.ours else ""
+    if case.scenario is Scenario.DEBIT_AFTER_REVOCATION and rec.outcome in {
+            Outcome.NOT_CREDITED, Outcome.CREDITED, Outcome.PENDING}:
+        # The files show where the money went, not whether the mandate had been revoked.
+        if against:
+            return Recommendation(action=Action.RAISE_PARTNER, rule="RA-8", cites=[*reg, rec.rule, *evidence],
+                                  against=against, because=_owed_by_them(dl, "The customer reports a debit under a "
+                                                                             "mandate they had revoked."))
+        return Recommendation(action=Action.ESCALATE, rule="RA-10", cites=[*reg, rec.rule, *evidence],
+                              because="Someone must check that the customer had revoked the mandate; no file shows it. "
+                                      "If so, their bank is responsible for the debit"
+                                      + (f" and has to settle it by {dl.due:%d %b}." if dl else "."))
     if rec.outcome is Outcome.NOT_CREDITED:
+        if dl is None or not dl.regulated:
+            return Recommendation(action=Action.ESCALATE, rule="RA-11", cites=[rec.rule, *evidence],
+                                  because="The customer was debited and the beneficiary never credited, but no row of "
+                                          "the turnaround table fits, so nobody knows who has to return the money."
+                                          + (" Find out which system carried the wallet payment."
+                                             if case.rail is Rail.PPI_OFF_US else ""))
+        if case.funds is Funds.WITH_US:
+            return Recommendation(action=Action.REVERSE, rule="RA-7", cites=[*reg, "para 4.6", rec.rule, *evidence],
+                                  because="The beneficiary was never credited and the money is back with us"
+                                          + (f" since {case.returned_on:%d %b}" if case.returned_on else "")
+                                          + "; the customer must be credited the same day.")
+        if case.funds is Funds.SENT_BACK and dl.ours:
+            return Recommendation(action=Action.CLOSE, rule="RA-9", cites=[*reg, rec.rule, *evidence],
+                                  because="The money has already gone back to the payer's bank, which has to credit "
+                                          "the customer.")
+        if case.funds is Funds.SENT_BACK:
+            return Recommendation(action=Action.RAISE_PARTNER, rule="RA-8", against=Party.ORIGINATOR_BANK.value,
+                                  cites=[*reg, "para 4.6", rec.rule, *evidence],
+                                  because="The money went back to the payer's bank"
+                                          + (f" on {case.returned_on:%d %b}" if case.returned_on else "")
+                                          + ", which has to credit the customer the same day.")
+        if not dl.ours:
+            return Recommendation(action=Action.RAISE_PARTNER, rule="RA-8", cites=[*reg, rec.rule, *evidence],
+                                  against=against, because=_owed_by_them(dl, "The customer was debited and the "
+                                                                             "beneficiary never credited."))
         return Recommendation(action=Action.REVERSE, rule="RA-1", cites=[*reg, rec.rule, *evidence],
                               because="The customer was debited and the beneficiary never credited; the regulation "
                                       "requires the money back" + (f" by {dl.due:%d %b}." if dl else "."))
@@ -64,6 +105,7 @@ def recommend(case: Case) -> Recommendation:
     if rec.outcome is Outcome.PENDING:
         if dl is not None and dl.days_left <= 0:
             return Recommendation(action=Action.RAISE_PARTNER, rule="RA-4b", cites=[*reg, rec.rule, *evidence],
+                                  against=against,
                                   because="The outcome isn't final and the deadline is today or past; chase the "
                                           "partner through the dispute portal now.")
         return Recommendation(action=Action.WAIT, rule="RA-4a", cites=[*reg, rec.rule],
@@ -75,10 +117,23 @@ def recommend(case: Case) -> Recommendation:
                           because="No debit found for this reference; ask the customer to check the UTR.")
 
 
+def _owed_by_them(dl: Deadline | None, what: str) -> str:
+    assert dl is not None
+    who = dl.obligated_party.replace("_", " ")
+    text = f"{what} The {who} has to settle it by {dl.due:%d %b} ({dl.reference})."
+    if dl.days_late > 0:
+        text += (f" It is {dl.days_late} day(s) late, and the {who} owes the "
+                 f"{dl.compensation_payee.replace('_', ' ')} Rs {dl.compensation_due}.")
+    return text
+
+
 class DisputeService:
-    def __init__(self, *, tenant_id: str, gateway: Gateway, sources: Sources, tat: TatTable,
+    def __init__(self, *, tenant_id: str, gateway: Gateway, sources: Sources, tat: TatTable, role: TenantRole,
                  store: CaseStore | None = None, clock: Callable[[], datetime] | None = None,
                  audit: AuditConfig | None = None, portal: DisputePortal | None = None) -> None:
+        """`role` is the part this company has in the payments it handles. It has no default: the wrong one would pay
+        what another bank owes, or leave unpaid what we owe."""
+        self.role = TenantRole(role)
         self.portal = portal  # only read from here; writes go through the gateway
         self._portal_cursor = ""
         self.tenant_id, self.gateway, self.sources, self.tat = tenant_id, gateway, sources, tat
@@ -147,9 +202,8 @@ class DisputeService:
             case.amount_paise = debit.amount_paise
             case.txn_date = case.txn_date or self.tat.day_of(debit.at)
             case.rode_on = case.rode_on or _rail(debit.raw.get("rode_on"))
-        case.reconciliation = recon
-        reversal = next((r for r in recon.records if r.source == "ledger" and r.status == "reversed"), None)
-        case.deadline = self._clock_for(case, self.tat.day_of(reversal.at) if reversal else None)
+        self._take(case, recon)
+        case.deadline = self._clock_for(case, self._reversed_on(case))
         previous = case.recommendation.action if case.recommendation else None
         case.recommendation = recommend(case)
         if case.recommendation.action is not previous:
@@ -157,16 +211,40 @@ class DisputeService:
                      outcome=recon.outcome.value)
         if case.status is CaseStatus.OPEN or (case.status is CaseStatus.RECOMMENDED and previous is not None):
             case.status = CaseStatus.RECOMMENDED
+        elif case.status is CaseStatus.WAITING_ON_PARTNER and case.recommendation.action is not previous \
+                and case.recommendation.action in {Action.REVERSE, Action.REJECT, Action.CLOSE}:
+            case.status = CaseStatus.RECOMMENDED  # what we waited for is in the files: it's our turn again
         self.store.save(case)
         return case
+
+    def _take(self, case: Case, recon: Reconciliation) -> None:
+        """What the files say, and where that leaves us."""
+        case.reconciliation, case.our_role = recon, self.role.value
+        payer = self.role is TenantRole.ORIGINATOR_BANK
+        back = return_lines(recon.records, payers_bank=payer) if recon.outcome is not Outcome.CREDITED else []
+        case.funds = Funds.NOT_BACK if not back else Funds.WITH_US if payer else Funds.SENT_BACK
+        days = [d for r in back if (d := self.tat.day_of(r.at)) and (case.txn_date is None or d >= case.txn_date)]
+        case.returned_on = min(days, default=None)
+
+    def _reversed_on(self, case: Case) -> date | None:
+        """When our own ledger shows the customer getting the money back."""
+        records = case.reconciliation.records if case.reconciliation else []
+        line = next((r for r in records if r.source == "ledger" and r.status == "reversed"), None)
+        return self.tat.day_of(line.at) if line else None
 
     def _clock_for(self, case: Case, resolved_on: date | None = None) -> Deadline | None:
         """The regulation's clock. A portal's own deadline can make it stricter, never looser, and never changes
         whether compensation is owed or how much."""
         now = self.clock()
+        rule = self.tat.rule(case.rail, case.scenario, case.rode_on)
+        ours = rule is not None and self.role.answers_for(rule.obligated_party or "")
+        if case.returned_on and not (ours and self.role is TenantRole.ORIGINATOR_BANK):
+            resolved_on = case.returned_on  # their part ends when the money is back at the payer's bank (R, para 4.6)
         dl = self.tat.deadline(case.rail, case.scenario, case.txn_date, now=now, resolved_on=resolved_on,
                                rode_on=case.rode_on) \
             if case.txn_date else None
+        if dl is not None:
+            dl.ours = ours
         waiting = [(p.due, p) for p in case.portal_cases if p.is_open and p.due]
         if not waiting:
             return dl
@@ -307,8 +385,12 @@ class DisputeService:
                       "amount_mismatch": rec.amount_mismatch if rec else True,
                       "amount_paise": rec.amount_paise if rec and rec.amount_paise is not None else -1},
             "deadline": {"days_left": dl.days_left if dl else 99, "days_late": dl.days_late if dl else 0,
-                         "compensation_due": dl.compensation_due if dl else 0, "rule": dl.rule_id if dl else ""},
+                         "compensation_due": dl.compensation_due if dl else 0, "rule": dl.rule_id if dl else "",
+                         "ours": dl.ours if dl else False, "obligated_party": dl.obligated_party if dl else "",
+                         "payee": dl.compensation_payee if dl else ""},
+            "funds": {"state": case.funds.value},
             "case": {"rail": case.rail.value, "scenario": case.scenario.value, "band": case.amount_band,
+                     "our_role": self.role.value,
                      "complaints": len(case.complaints)},
             "author": {"kind": "engine" if author == ENGINE else "human"},
         }
@@ -320,7 +402,9 @@ class DisputeService:
         if action is Action.REJECT:
             return {**base, "reason": reason or (case.recommendation.because if case.recommendation else "")}
         if action is Action.RAISE_PARTNER:
-            return {**base, "rail": case.rail.value, "amount_paise": case.amount_paise,
+            rec, dl = case.recommendation, case.deadline
+            against = (rec.against if rec else "") or (dl.obligated_party if dl and not dl.ours else "")
+            return {**base, "against": against, "rail": case.rail.value, "amount_paise": case.amount_paise,
                     "reason": reason or (case.recommendation.because if case.recommendation else "")}
         raise DisputeError(f"{action.value} is not a governed action")
 
@@ -333,6 +417,9 @@ class DisputeService:
             return case
         if rec.action is Action.WAIT:
             return case
+        if rec.action is Action.RAISE_PARTNER and case.status is CaseStatus.WAITING_ON_PARTNER and any(
+                p.reference == case.partner_reference and p.is_open for p in case.portal_cases):
+            return case  # they have it already
         if rec.action in GOVERNED and case.request_id and self._unsettled(case.request_id):
             return case  # the last attempt may have moved the money; a second request could move it twice
         if rec.action is Action.ESCALATE:
@@ -341,7 +428,8 @@ class DisputeService:
             self.store.save(case)
             return case
         if rec.action is Action.CLOSE:
-            return self._resolve(case, CaseStatus.RESOLVED, rec.because, by=ENGINE)
+            return self._resolve(case, CaseStatus.RESOLVED, rec.because, by=ENGINE,
+                                 on=self._reversed_on(case) or case.returned_on)
         return self._decide(case, rec.action, ENGINE)
 
     def _pending(self, request_id: str) -> bool:
@@ -442,6 +530,7 @@ class DisputeService:
         case = self.get(str(args["case_id"]))
         if rec.request.action == "pay_compensation":
             case.log("compensation", amount_rupees=args["amount_rupees"], days_late=args["days_late"],
+                     payee=args.get("payee", ""),
                      reference=result.reference, ok=result.ok, by=by, request_id=request_id)
         else:
             case.log("portal_answered" if result.ok else "portal_answer_failed", action=rec.request.action,
@@ -491,6 +580,7 @@ class DisputeService:
         action, reference = rec.request.action, rec.result.reference if rec.result else None
         if action == "pay_compensation":
             case.log("compensation", amount_rupees=rec.request.args.get("amount_rupees"), reference=reference,
+                     payee=rec.request.args.get("payee", ""),
                      ok=happened, by=by, request_id=request_id)
             self.store.save(case)
             self._announce(case.case_id)
@@ -521,11 +611,26 @@ class DisputeService:
         case.deadline = self._clock_for(case, case.resolved_on)
         case.log("resolved", status=status.value, resolution=resolution, by=by)
         self.store.save(case)
-        if (status is CaseStatus.RESOLVED and case.deadline and case.deadline.compensation_due > 0
-                and case.reconciliation and case.reconciliation.outcome is Outcome.NOT_CREDITED):
-            self._compensate(case)
+        if status is CaseStatus.RESOLVED and case.deadline and case.deadline.compensation_due > 0:
+            self._settle_delay(case, case.deadline)
         self._announce(case.case_id)
         return self.get(case.case_id)
+
+    def _settle_delay(self, case: Case, dl: Deadline) -> None:
+        """It was resolved late. Only the obligated party pays for that, and pays without being asked (para 4.8)."""
+        outcome = case.reconciliation.outcome if case.reconciliation else None
+        if outcome not in {Outcome.NOT_CREDITED, Outcome.ALREADY_REVERSED}:
+            return
+        if dl.ours and outcome is Outcome.NOT_CREDITED:
+            self._compensate(case)
+            return
+        if dl.ours:
+            case.log("compensation_needs_review", because="the money came back late, before this case could act; check "
+                     "whether compensation was paid with it", owed_in_all=dl.compensation_due)
+        else:
+            case.log("compensation_owed_by_partner", party=dl.obligated_party, payee=dl.compensation_payee,
+                     amount_rupees=dl.compensation_due, days_late=dl.days_late)
+        self.store.save(case)
 
     def _announce(self, case_id: str) -> None:
         if self.notices is not None:
@@ -543,7 +648,7 @@ class DisputeService:
             tenant_id=self.tenant_id, action="pay_compensation", channel="disputes", requested_by=ENGINE,
             subject=case.customer_id or case.utr,
             args={"case_id": case.case_id, "utr": case.utr, "amount_rupees": dl.compensation_due,
-                  "days_late": dl.days_late},
+                  "days_late": dl.days_late, "payee": dl.compensation_payee},
             context=self.facts(case, ENGINE)))
         if out.token:
             self._execute_side(self.gateway.get(self.tenant_id, out.decision.request_id), out.token, by=ENGINE)
@@ -582,7 +687,6 @@ class DisputeContextProvider:
                               "amount_paise": -1}}
         case = svc.get(str(request.args["case_id"])).model_copy()  # reading facts must not change the case
         recon = svc.sources.reconcile(case.utr, case.rrn)
-        case.reconciliation = recon
-        if case.txn_date is not None and request.action == "pay_compensation":
-            case.deadline = svc._clock_for(case, case.resolved_on or svc.tat.today(svc.clock()))
+        svc._take(case, recon)
+        case.deadline = svc._clock_for(case, case.resolved_on or svc._reversed_on(case))
         return svc.facts(case, request.requested_by, str(request.args.get("reference") or ""))

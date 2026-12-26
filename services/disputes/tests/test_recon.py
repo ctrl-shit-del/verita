@@ -49,7 +49,7 @@ def test_findings_point_at_exact_file_lines(sources: Sources) -> None:
     refs = r.findings[0].evidence
     assert "ledger:ledger_day.csv#2" in refs and any(x.startswith("settlement:settlement_day.csv#") for x in refs)
     assert all(rec.file_sha256 == sources.files[rec.file] for rec in r.records)
-    assert r.statuses == {"ledger": "debited", "gateway": "failed", "switch": "failed", "settlement": "not_credited"}
+    assert r.statuses == {"ledger": "debited", "gateway": "failed", "switch": "failed", "settlement": "returned"}
 
 
 def test_rrn_matches_when_utr_differs(sources: Sources) -> None:

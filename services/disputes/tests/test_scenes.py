@@ -19,6 +19,7 @@ def test_the_demo_shows_every_outcome() -> None:
     assert "example-bank-settlement/1" in bank and "unknown settlement status 'HOLD'" in bank and "RC-10" in bank
     assert "by whatsapp (sent)" in bank and "by email (sent)" in bank and "Rs 250.50" in bank
     assert "razorpay" in razorpay and "not credited" in razorpay and "by sms (sent)" in razorpay
+    assert "raise partner dispute with the acquirer" in razorpay and "came back on" in razorpay
     assert "closed your report" in rejected and "cms.rbi.org.in" in rejected
     assert "returned Rs 650" in late and "we've paid you Rs" in late
     assert "joined DSP-" in complaint and "the portal wants an answer by" in complaint

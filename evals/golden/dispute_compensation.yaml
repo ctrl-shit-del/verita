@@ -1,0 +1,15 @@
+# The gateway's own check on compensation, whatever the engine or a person asks for.
+policy: policies/disputes/pay_compensation.yaml
+defaults:
+  args: {case_id: DSP-1, utr: U1, amount_rupees: 400, days_late: 4, payee: beneficiary}
+  context:
+    deadline: {compensation_due: 400, days_late: 4, ours: true, obligated_party: beneficiary_bank, payee: beneficiary}
+cases:
+  - {name: we owe it, expect: {tier: 0, clause: DC-9}}
+  - {name: another party owes it, deadline: {ours: false}, expect: {tier: 3, clause: DC-3}}
+  - {name: nobody said who owes it, deadline: {ours: null}, expect: {tier: 3, clause: DC-3}}
+  - {name: wrong payee, args: {payee: account_holder}, expect: {tier: 3, clause: DC-4}}
+  - {name: no payee known, args: {payee: ""}, deadline: {payee: ""}, expect: {tier: 3}}
+  - {name: more than the table says, args: {amount_rupees: 500}, expect: {tier: 3, clause: DC-0}}
+  - {name: over thirty days late, args: {amount_rupees: 3100, days_late: 31},
+     deadline: {compensation_due: 3100, days_late: 31}, expect: {tier: 2, clause: DC-2}}

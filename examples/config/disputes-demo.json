@@ -1,3 +1,4 @@
 {
-  "assistant_money": true
+  "assistant_money": true,
+  "dispute_role": "originator_bank"
 }

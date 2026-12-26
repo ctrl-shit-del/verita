@@ -18,7 +18,7 @@ from typing import Any
 from verita_agent import DEFAULT_OUTCOME_CLAIMS, HostTool, Session, ToolError, ToolReply, ToolSpec
 from verita_gateway import GatewayError, RequestState
 
-from .models import Action, Case, CaseStatus, Complaint, Outcome, Rail, SourceRecord
+from .models import Action, Case, CaseStatus, Complaint, Outcome, Payee, Rail, SourceRecord
 from .service import DisputeService
 
 _RRN = re.compile(r"[0-9]{12}")
@@ -66,7 +66,11 @@ def _rupees(paise: int | None) -> str:
 
 
 def reversal_executed(service: DisputeService, case: Case) -> bool:
-    """True only when this case is resolved by a reversal that the gateway executed."""
+    """True only when this case is resolved by a reversal to the customer's account that the gateway executed."""
+    return case.reversal_reaches_customer and _reversal_ran(service, case)
+
+
+def _reversal_ran(service: DisputeService, case: Case) -> bool:
     if case.status is not CaseStatus.RESOLVED or case.request_id is None:
         return False
     try:
@@ -82,7 +86,7 @@ CLOSED = {CaseStatus.RESOLVED, CaseStatus.REJECTED}
 def describe(service: DisputeService, case: Case) -> tuple[str, str]:
     """(what happened, what happens next) in plain words, from the case and never from a model."""
     what, then = _describe(service, case)
-    if any(h["event"] == "compensation" and h["ok"] for h in case.history):
+    if any(h["event"] == "compensation" and h["ok"] and h.get("payee") != Payee.BENEFICIARY for h in case.history):
         then = f"We also paid you compensation for the delay. {then}"
     elif any(h["event"] == "reopened" for h in case.history) and case.status not in CLOSED:
         what = f"Money we sent back for this payment didn't reach you, so your report is open again. {what}"
@@ -94,6 +98,9 @@ def _describe(service: DisputeService, case: Case) -> tuple[str, str]:
     due = f"{case.deadline.due:%d %b %Y}" if case.deadline else ""
     if reversal_executed(service, case):
         return "The money has been returned to your account.", "You don't need to do anything else."
+    if _reversal_ran(service, case):
+        return ("The money has been sent back to your bank.",
+                "Your bank has to credit your account the day it receives it. Please ask them if you can't see it.")
     if outcome is Outcome.ALREADY_REVERSED:
         return ("Our records show the money was already returned to your account.",
                 "Please check your statement, and tell me if you can't see it.")

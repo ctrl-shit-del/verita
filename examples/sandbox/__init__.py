@@ -21,6 +21,7 @@ from verita_disputes import (
     MockDisputePortal,
     MockPaymentOps,
     TatTable,
+    TenantRole,
 )
 from verita_disputes.chat import OUTCOME_CLAIMS, REFERENCE_FORMATS, failed_payment_tool
 from verita_gateway import (
@@ -208,7 +209,8 @@ class World:
 def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None, payments: str = "sandbox", *,
                 tenant: str = TENANT, pg_dsn: str | None = None, reuse: World | None = None,
                 dispute_clock: Any = None, embedder: Any = None, audit: Any = None,
-                portal: Any = None, directory: Any = None, extra_policies: tuple[str, ...] = (),
+                portal: Any = None, dispute_role: str = "originator_bank", directory: Any = None,
+                extra_policies: tuple[str, ...] = (),
                 actions: dict[str, Any] | None = None, assistant_money: bool = False, **runtime_kw: Any) -> World:
     """Build the sandbox. `pg_dsn` puts the gateway's state in Postgres; `reuse` keeps the previous world's
     directory, helpdesk and mock providers, which is how tests simulate a server restart. `directory`,
@@ -285,7 +287,7 @@ def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None
         from verita_disputes import PostgresCaseStore
 
         case_store = PostgresCaseStore(pg_dsn)
-    disputes = DisputeService(tenant_id=tenant, gateway=gateway, sources=sources,
+    disputes = DisputeService(tenant_id=tenant, gateway=gateway, sources=sources, role=TenantRole(dispute_role),
                               tat=TatTable.load(ROOT / "policies" / "regulatory" / "rbi-dpcp-2026.yaml"),
                               store=case_store, clock=dispute_clock, audit=audit, portal=portal)
     holder[tenant] = disputes

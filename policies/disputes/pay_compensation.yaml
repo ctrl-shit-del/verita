@@ -1,12 +1,13 @@
 # Compensation for missing the turnaround time is owed without a claim; the amount comes from
-# the regulation table, never from the model or the requester.
+# the regulation table, never from the model or the requester. Only the party that Table 1 makes responsible pays it, and
+# only to the payee of that row.
 id: disputes-compensation
-version: "1.0"
+version: "1.1"
 action:
   name: pay_compensation
   risk_class: money_movement
   description: Credit the compensation owed for resolving a failed payment late.
-  required_args: [case_id, utr, amount_rupees, days_late]
+  required_args: [case_id, utr, amount_rupees, days_late, payee]
   exclusive_on: [case_id]
   amount_arg: amount_rupees
   amount_unit: rupees
@@ -16,6 +17,14 @@ clauses:
     when: "args.amount_rupees != deadline.compensation_due || args.days_late != deadline.days_late"
     tier: 3
     reason: "Compensation must match the turnaround-time table exactly."
+  - id: DC-3
+    when: "deadline.ours != true"
+    tier: 3
+    reason: "Another party has to pay this compensation; in our role we dispute it with them."
+  - id: DC-4
+    when: "args.payee == '' || args.payee != deadline.payee"
+    tier: 3
+    reason: "The turnaround-time table names someone else as the payee."
   - id: DC-1
     when: "args.amount_rupees <= 0"
     tier: 3
