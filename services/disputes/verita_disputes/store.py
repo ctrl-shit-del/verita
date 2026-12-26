@@ -5,12 +5,13 @@ from __future__ import annotations
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
 from pydantic import BaseModel
 
-from .models import Case
+from .models import Case, Notice
 
 
 class ShadowRecord(BaseModel):
@@ -88,6 +89,16 @@ class CaseStore(Protocol):
 
     def audits(self, tenant_id: str) -> list[AuditRecord]: ...
 
+    def add_notice(self, notice: Notice) -> bool:
+        """False when this message is already there."""
+
+    def notices(self, tenant_id: str, case_id: str) -> list[Notice]: ...
+
+    def claim_notice(self, tenant_id: str, now: datetime, lease: timedelta) -> Notice | None:
+        """The oldest message that is due, marked as being sent. No two callers get the same one."""
+
+    def save_notice(self, notice: Notice) -> None: ...
+
 
 class InMemoryCaseStore:
     def __init__(self) -> None:
@@ -95,6 +106,7 @@ class InMemoryCaseStore:
         self._shadow: dict[str, list[ShadowRecord]] = {}
         self._samples: dict[str, dict[str, AuditSample]] = {}
         self._audits: dict[str, dict[str, AuditRecord]] = {}
+        self._notices: dict[tuple[str, str, str], Notice] = {}
         self._lock = threading.Lock()
 
     def get(self, tenant_id: str, case_id: str) -> Case | None:
@@ -139,6 +151,27 @@ class InMemoryCaseStore:
     def audits(self, tenant_id: str) -> list[AuditRecord]:
         with self._lock:
             return list(self._audits.get(tenant_id, {}).values())
+
+    def add_notice(self, notice: Notice) -> bool:
+        with self._lock:
+            key = (notice.tenant_id, notice.case_id, notice.id)
+            if key in self._notices:
+                return False
+            self._notices[key] = notice.model_copy()
+            return True
+
+    def notices(self, tenant_id: str, case_id: str) -> list[Notice]:
+        with self._lock:
+            return [n.model_copy() for (t, c, _), n in self._notices.items() if (t, c) == (tenant_id, case_id)]
+
+    def claim_notice(self, tenant_id: str, now: datetime, lease: timedelta) -> Notice | None:
+        with self._lock:
+            return next((n.model_copy() for (t, _, _), n in self._notices.items()
+                         if t == tenant_id and n.claim(now, lease)), None)
+
+    def save_notice(self, notice: Notice) -> None:
+        with self._lock:
+            self._notices[(notice.tenant_id, notice.case_id, notice.id)] = notice.model_copy()
 
 
 SCHEMA = Path(__file__).with_name("schema.sql")
@@ -231,3 +264,48 @@ class PostgresCaseStore:
 
     def audits(self, tenant_id: str) -> list[AuditRecord]:
         return [AuditRecord.model_validate(d) for d in self._audit_rows(tenant_id, "review")]
+
+    def add_notice(self, notice: Notice) -> bool:
+        from psycopg.types.json import Jsonb
+
+        with self._tx(notice.tenant_id) as conn:
+            cur = conn.execute(
+                "INSERT INTO dispute_notices (tenant_id, case_id, notice_id, state, next_at, doc) "
+                "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (tenant_id, case_id, notice_id) DO NOTHING",
+                (notice.tenant_id, notice.case_id, notice.id, notice.state.value, notice.next_at,
+                 Jsonb(notice.model_dump(mode="json"))))
+            return bool(cur.rowcount == 1)
+
+    def notices(self, tenant_id: str, case_id: str) -> list[Notice]:
+        with self._tx(tenant_id) as conn:
+            rows = conn.execute("SELECT doc FROM dispute_notices WHERE tenant_id = %s AND case_id = %s ORDER BY seq",
+                                (tenant_id, case_id)).fetchall()
+        return [Notice.model_validate(r[0]) for r in rows]
+
+    def claim_notice(self, tenant_id: str, now: datetime, lease: timedelta) -> Notice | None:
+        with self._tx(tenant_id) as conn:
+            while True:
+                row = conn.execute(
+                    "SELECT doc FROM dispute_notices WHERE tenant_id = %s AND ((state = 'queued' AND next_at <= %s) "
+                    "OR (state = 'sending' AND claimed_at < %s)) ORDER BY seq LIMIT 1 FOR UPDATE SKIP LOCKED",
+                    (tenant_id, now, now - lease)).fetchone()
+                if row is None:
+                    return None
+                notice = Notice.model_validate(row[0])
+                mine = notice.claim(now, lease)
+                self._put_notice(conn, notice)
+                if mine:
+                    return notice
+
+    def save_notice(self, notice: Notice) -> None:
+        with self._tx(notice.tenant_id) as conn:
+            self._put_notice(conn, notice)
+
+    @staticmethod
+    def _put_notice(conn: Any, notice: Notice) -> None:
+        from psycopg.types.json import Jsonb
+
+        conn.execute("UPDATE dispute_notices SET state = %s, next_at = %s, claimed_at = %s, doc = %s "
+                     "WHERE tenant_id = %s AND case_id = %s AND notice_id = %s",
+                     (notice.state.value, notice.next_at, notice.claimed_at, Jsonb(notice.model_dump(mode="json")),
+                      notice.tenant_id, notice.case_id, notice.id))

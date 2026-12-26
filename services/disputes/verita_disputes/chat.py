@@ -71,8 +71,20 @@ def reversal_executed(service: DisputeService, case: Case) -> bool:
     return rec.state is RequestState.EXECUTED and rec.request.action == Action.REVERSE.value
 
 
+CLOSED = {CaseStatus.RESOLVED, CaseStatus.REJECTED}
+
+
 def describe(service: DisputeService, case: Case) -> tuple[str, str]:
     """(what happened, what happens next) in plain words, from the case and never from a model."""
+    what, then = _describe(service, case)
+    if any(h["event"] == "compensation" and h["ok"] for h in case.history):
+        then = f"We also paid you compensation for the delay. {then}"
+    elif any(h["event"] == "reopened" for h in case.history) and case.status not in CLOSED:
+        what = f"Money we sent back for this payment didn't reach you, so your report is open again. {what}"
+    return what, then
+
+
+def _describe(service: DisputeService, case: Case) -> tuple[str, str]:
     outcome = case.reconciliation.outcome if case.reconciliation else None
     due = f"{case.deadline.due:%d %b %Y}" if case.deadline else ""
     if reversal_executed(service, case):

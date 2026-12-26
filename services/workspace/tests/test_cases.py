@@ -358,3 +358,23 @@ def test_the_dispute_portal_on_the_case_page() -> None:
     udir.down = True
     assert "The portal didn&#39;t answer" in post(maya, f"/cases/{cid}/portal", f"/cases/{cid}", step="check")
     assert "didn&#39;t answer" in post(maya, "/portal/poll", "/cases")
+
+
+def test_messages_to_the_customer_show_on_the_case() -> None:
+    st = build_stack()
+    svc = st.world.disputes
+    cid = svc.intake(Complaint(channel="email", reference="m1", customer_id="cust_asha"), utr="UTR1001",
+                     rail=Rail.UPI_P2P).case_id
+    svc.submit(cid)
+    svc.decide(cid, by="neha@acme", accept=True, reason="ok")
+    real = st.service.outboxes["email"].deliver
+    st.service.outboxes["email"].deliver = lambda *a, **kw: (_ for _ in ()).throw(TimeoutError())  # type: ignore[method-assign]
+    svc.notices.run_once()
+    st.service.outboxes["email"].deliver = real  # type: ignore[method-assign]
+    maya = login(st, "rev-maya-dev")
+    page = maya.get(f"{WS}/cases/{cid}").text
+    assert "may not have arrived" in page and "Send again" in page
+    data = {"csrf": csrf(page), "notice": svc.notices.for_case(cid)[0].id}
+    assert "sent again shortly" in maya.post(f"{WS}/cases/{cid}/send-again", data=data).text
+    assert svc.notices.run_once() >= 1 and "sent " in maya.get(f"{WS}/cases/{cid}").text
+    assert "can&#39;t be sent again" in maya.post(f"{WS}/cases/{cid}/send-again", data=data).text

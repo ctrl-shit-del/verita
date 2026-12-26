@@ -31,6 +31,7 @@ from .models import (
     Scenario,
     SourceRecord,
 )
+from .notices import Notices
 from .portals import DisputePortal, PortalCase
 from .recon import Sources
 from .store import CaseStore, InMemoryCaseStore, ShadowRecord
@@ -78,14 +79,13 @@ def recommend(case: Case) -> Recommendation:
 class DisputeService:
     def __init__(self, *, tenant_id: str, gateway: Gateway, sources: Sources, tat: TatTable,
                  store: CaseStore | None = None, clock: Callable[[], datetime] | None = None,
-                 notify: Callable[[Case, str], None] | None = None,
                  audit: AuditConfig | None = None, portal: DisputePortal | None = None) -> None:
         self.portal = portal  # only read from here; writes go through the gateway
         self._portal_cursor = ""
         self.tenant_id, self.gateway, self.sources, self.tat = tenant_id, gateway, sources, tat
         self.store = store or InMemoryCaseStore()
         self.clock = clock or (lambda: datetime.now(UTC))
-        self.notify = notify  # tell the customer (channel outbox); optional
+        self.notices: Notices | None = None  # tells the customer; needs the channel layer, so it is set afterwards
         self.audit = AutonomyAudit(self, audit)
         self._lock = threading.Lock()
 
@@ -189,9 +189,11 @@ class DisputeService:
                 return case
         return None
 
-    def provider_event(self, name: str, data: bytes, *, refund_failed: str | None = None) -> Case | None:
+    def provider_event(self, name: str, data: bytes, *, refund_failed: str | None = None,
+                       request_id: str | None = None) -> Case | None:
         """An authentic event from a payment provider, as a source file: load it and look at its case again. If it says
-        a refund failed (`refund_failed` is that refund's id), a closed case opens again. Safe to repeat."""
+        a refund failed (`refund_failed` is that refund's id, `request_id` the gateway request it ran for, if any), a
+        closed case opens again. Safe to repeat."""
         report = self.sources.load(name, data)
         lines = [r for r in self.sources.records if r.file_sha256 == report.sha256]
         case = self.case_for(*[ref for r in lines for ref in (r.utr, r.rrn)])
@@ -199,9 +201,9 @@ class DisputeService:
             return None
         if case.status not in {CaseStatus.RESOLVED, CaseStatus.REJECTED}:
             return self.refresh(case.case_id)
-        return self.reopen(case.case_id, refund_failed) if refund_failed else case
+        return self.reopen(case.case_id, refund_failed, request_id) if refund_failed else case
 
-    def reopen(self, case_id: str, failed_reference: str) -> Case:
+    def reopen(self, case_id: str, failed_reference: str, request_id: str | None = None) -> Case:
         """The money that closed this case never arrived. The clock runs on from the original payment."""
         case = self.get(case_id)
         if case.status not in {CaseStatus.RESOLVED, CaseStatus.REJECTED}:
@@ -213,9 +215,10 @@ class DisputeService:
             self.store.save(case)  # the money came back another way
             return case
         case.log("reopened", because="refund_failed", reference=failed_reference, was=case.status.value,
-                 resolution=case.resolution)
+                 resolution=case.resolution, request_id=request_id)
         case.status, case.resolution, case.resolved_on, case.request_id = CaseStatus.OPEN, None, None, None
         self.store.save(case)
+        self._announce(case_id)
         return self.refresh(case_id)
 
     # ---- dispute portals ------------------------------------------------------------------
@@ -437,12 +440,14 @@ class DisputeService:
         case = self.get(str(args["case_id"]))
         if rec.request.action == "pay_compensation":
             case.log("compensation", amount_rupees=args["amount_rupees"], days_late=args["days_late"],
-                     reference=result.reference, ok=result.ok, by=by)
+                     reference=result.reference, ok=result.ok, by=by, request_id=request_id)
         else:
             case.log("portal_answered" if result.ok else "portal_answer_failed", action=rec.request.action,
                      reference=args["reference"], by=by, **({} if result.ok else {"error": result.error}))
         self.store.save(case)
-        if result.ok and rec.request.action != "pay_compensation":
+        if rec.request.action == "pay_compensation":
+            self._announce(case.case_id)
+        elif result.ok:
             self._look_at_portal(case.case_id, str(args["reference"]))
 
     def _look_at_portal(self, case_id: str, reference: str) -> Case:
@@ -466,7 +471,7 @@ class DisputeService:
         return self._executed(case, action, result.reference, by=by)
 
     def _executed(self, case: Case, action: str, reference: str | None, *, by: str, on: date | None = None) -> Case:
-        case.log("executed", action=action, reference=reference, by=by)
+        case.log("executed", action=action, reference=reference, by=by, request_id=case.request_id)
         if action == Action.RAISE_PARTNER.value:
             case.partner_reference = reference
             case.status = CaseStatus.WAITING_ON_PARTNER
@@ -484,8 +489,9 @@ class DisputeService:
         action, reference = rec.request.action, rec.result.reference if rec.result else None
         if action == "pay_compensation":
             case.log("compensation", amount_rupees=rec.request.args.get("amount_rupees"), reference=reference,
-                     ok=happened, by=by)
+                     ok=happened, by=by, request_id=request_id)
             self.store.save(case)
+            self._announce(case.case_id)
             if not happened:
                 self._compensate(case)  # it is still owed; a new request goes through the policy again
             return True
@@ -516,9 +522,12 @@ class DisputeService:
         if (status is CaseStatus.RESOLVED and case.deadline and case.deadline.compensation_due > 0
                 and case.reconciliation and case.reconciliation.outcome is Outcome.NOT_CREDITED):
             self._compensate(case)
-        if self.notify:
-            self.notify(case, status.value)
+        self._announce(case.case_id)
         return self.get(case.case_id)
+
+    def _announce(self, case_id: str) -> None:
+        if self.notices is not None:
+            self.notices.outcome(self.get(case_id))
 
     def _compensate(self, case: Case) -> None:
         dl = case.deadline

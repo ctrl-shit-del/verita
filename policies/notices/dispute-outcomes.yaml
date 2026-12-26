@@ -1,0 +1,25 @@
+# What customers are told when a dispute ends. One message per outcome and channel, word for word from here: no model
+# writes any of it.
+# Before you use these with real customers, have your compliance team read every line, and register the texts where that
+# is required (WhatsApp templates, SMS sender rules). Raise `version` with every change: it is kept with each message.
+#
+# Filled in: {case} {utr} {amount} {reference} {reason} {days} {escalation}
+#   {reason}      from `reasons` below, by what the files showed
+#   {escalation}  from the regulatory policy file, with your grievance contact
+id: dispute-outcomes
+version: "1.0"
+outcomes:
+  reversed: >-
+    Case {case}: we've returned {amount} for payment {utr} to your account. Our reference is {reference}.
+    You don't need to do anything else.
+  rejected: >-
+    Case {case}: we've checked payment {utr} ({amount}) and closed your report. {reason} {escalation}
+  compensation: >-
+    Case {case}: we've paid you {amount} because payment {utr} was settled {days} day(s) late. Our reference is
+    {reference}. You don't need to do anything.
+  reopened: >-
+    Case {case}: the money we sent back for payment {utr} didn't reach your account, so we've opened your report again.
+    You don't need to do anything. We'll write to you when it's settled.
+reasons:
+  credited: The bank records show that the money reached the receiver.
+  already_reversed: The bank records show that the money was already returned to your account.

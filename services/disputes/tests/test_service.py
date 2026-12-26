@@ -216,8 +216,6 @@ def unclear_reversal(world, happened: bool):  # type: ignore[no-untyped-def]
 
 
 def test_confirming_an_unclear_reversal_resolves_the_case_and_pays_compensation(world) -> None:  # type: ignore[no-untyped-def]
-    told = []
-    world.disputes.notify = lambda case, status: told.append(status)
     case = unclear_reversal(world, True)
     found = world.gateway.check_provider(TENANT, case.request_id, by="neha@acme")
     assert found.found and found.reference.startswith("REV-")
@@ -225,7 +223,7 @@ def test_confirming_an_unclear_reversal_resolves_the_case_and_pays_compensation(
                             reference=found.reference)
     assert world.disputes.after_reconcile(case.request_id, happened=True, by="neha@acme")
     done = world.disputes.get(case.case_id)
-    assert done.status is CaseStatus.RESOLVED and told == ["resolved"] and len(world.dispute_ops.reversals) == 1
+    assert done.status is CaseStatus.RESOLVED and len(world.dispute_ops.reversals) == 1
     assert [c["amount_rupees"] for c in world.dispute_ops.credits.values()] == [400] == [done.deadline.compensation_due]
 
 

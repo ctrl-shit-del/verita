@@ -93,6 +93,10 @@ class Directory:
         c = self.data.get(customer_id)
         return str(c["profile"]["phone"]) if c else None
 
+    def email_of(self, customer_id: str) -> str | None:
+        c = self.data.get(customer_id)
+        return str(c["profile"]["email"]) if c else None
+
     def customer_by_phone(self, wa_id: str) -> str | None:
         return next((cid for cid, c in self.data.items() if c["profile"].get("phone") == wa_id), None)
 

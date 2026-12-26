@@ -33,6 +33,7 @@ class TatTable:
         if doc.get("day_basis", "calendar") != "calendar":
             raise ValueError("only calendar-day turnaround times are supported")
         self.tz = ZoneInfo(str(doc.get("timezone", "Asia/Kolkata")))
+        self.escalation = " ".join(str(doc.get("escalation", {}).get("text", "")).split())
         self.rules: dict[tuple[Rail, Scenario], TatRule] = {}
         for r in doc["rules"]:
             rule = TatRule(str(r["id"]), Rail(r["rail"]), Scenario(r["scenario"]), int(r["tat_days"]),

@@ -7,7 +7,7 @@ team works one case instead of chasing duplicates.
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
@@ -194,3 +194,44 @@ def amount_band(paise: int | None) -> str:
         if paise <= limit:
             return label
     return "above 50,000"
+
+
+class NoticeState(StrEnum):
+    QUEUED = "queued"
+    SENDING = "sending"
+    SENT = "sent"
+    FAILED = "failed"  # given up
+    UNCLEAR = "unclear"  # it may have arrived, so it isn't sent again on its own
+    DROPPED = "dropped"  # no longer true by the time it could be sent
+
+
+class Notice(BaseModel):
+    """One message to the customer about how their case ended. Unique per case, outcome, request and channel."""
+
+    tenant_id: str
+    case_id: str
+    outcome: str  # reversed | rejected | compensation | reopened
+    request_id: str  # the gateway request that makes it true
+    channel: str
+    text: str = ""
+    template: str
+    state: NoticeState = NoticeState.QUEUED
+    attempts: int = 0
+    next_at: datetime
+    claimed_at: datetime | None = None
+    sent_at: datetime | None = None
+    error: str | None = None
+
+    @property
+    def id(self) -> str:
+        return f"{self.outcome}:{self.request_id}:{self.channel}"
+
+    def claim(self, now: datetime, lease: timedelta) -> bool:
+        """Take it for sending. A message whose sender died halfway becomes unclear instead."""
+        if self.state is NoticeState.SENDING and self.claimed_at and self.claimed_at < now - lease:
+            self.state, self.error = NoticeState.UNCLEAR, "the server stopped while sending it"
+            return False
+        if self.state is not NoticeState.QUEUED or self.next_at > now:
+            return False
+        self.state, self.claimed_at, self.attempts = NoticeState.SENDING, now, self.attempts + 1
+        return True

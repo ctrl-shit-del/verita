@@ -127,6 +127,18 @@
       <p class="fine"><a href="{{ base }}/cases/{{ c.case_id }}/evidence.pdf">Evidence pack (PDF)</a> · <a href="{{ base }}/cases/{{ c.case_id }}/evidence.json">JSON</a></p>
     </div>
 
+    {% if notices %}
+    <div class="card">
+      <h2>Told the customer</h2>
+      <table class="list compact"><tbody>
+      {% for n in notices %}<tr><td>{{ n.channel }}</td><td>{{ n.outcome }}</td>
+        <td>{% if n.state.value == 'sent' %}sent {{ n.sent_at.astimezone(ist).strftime('%d %b %H:%M') }}{% elif n.state.value == 'queued' and n.attempts %}<span class="state s-failed">not sent yet</span> tried {{ n.attempts }} time{{ 's' if n.attempts != 1 }}, next {{ n.next_at.astimezone(ist).strftime('%d %b %H:%M') }}{% elif n.state.value == 'unclear' %}<span class="state s-failed">may not have arrived</span>{% elif n.state.value == 'failed' %}<span class="state s-failed">not sent</span>{% elif n.state.value == 'dropped' %}not sent, no longer true{% else %}{{ n.state.value }}{% endif %}{% if n.error and n.state.value != 'dropped' %} <span class="muted">{{ n.error }}</span>{% endif %}
+        {% if n.state.value in ['failed', 'unclear'] and n.text %}<form method="post" action="{{ base }}/cases/{{ c.case_id }}/send-again"><input type="hidden" name="csrf" value="{{ user.csrf }}"><input type="hidden" name="notice" value="{{ n.id }}"><button>Send again</button></form>{% endif %}</td></tr>
+        {% if n.text %}<tr><td colspan="3" class="muted">{{ n.text }}</td></tr>{% endif %}{% endfor %}
+      </tbody></table>
+    </div>
+    {% endif %}
+
     <div class="card">
       <h2>History</h2>
       <ol class="timeline">{% for h in c.history | reverse %}<li><strong>{{ h.event | replace('_', ' ') }}</strong><span class="muted">{{ h.at[11:19] }}</span><div>{% for k, v in h.items() if k not in ['at', 'event'] %}{{ k }}={{ v }} {% endfor %}</div></li>{% endfor %}</ol>

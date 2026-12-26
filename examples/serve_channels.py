@@ -25,6 +25,7 @@ stack = build_stack(provider_from_env(simulated=FunctionProvider(SimulatedModel(
                     embedder=embedder_from_env())
 app = stack.app
 Sweeper(stack.world.gateway).start()
+stack.world.disputes.notices.start(5)
 
 
 @app.get("/dev/sms")

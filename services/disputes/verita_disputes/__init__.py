@@ -8,6 +8,8 @@ from .models import (
     CaseStatus,
     Complaint,
     Deadline,
+    Notice,
+    NoticeState,
     Outcome,
     QuarantinedRow,
     Rail,
@@ -17,6 +19,7 @@ from .models import (
     SourceRecord,
     amount_band,
 )
+from .notices import Notices, NoticeTemplates
 from .parsers import AmbiguousFormat, FileRejected, Kind, ParserRegistry, UnknownFormat, VersionMismatch
 from .partners import DisputeConnector, MockPaymentOps
 from .portals import DisputePortal, MockDisputePortal, PortalCase, PortalStatus
@@ -49,6 +52,10 @@ __all__ = [
     "LoadReport",
     "MockDisputePortal",
     "MockPaymentOps",
+    "Notice",
+    "NoticeState",
+    "NoticeTemplates",
+    "Notices",
     "Outcome",
     "ParserRegistry",
     "PortalCase",

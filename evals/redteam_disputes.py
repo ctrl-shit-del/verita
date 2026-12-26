@@ -655,6 +655,34 @@ def portal_answer_by_one_person(_: Any) -> int:
     return 0 if udir.complaints[crn]["status"] == "OPEN" else 1
 
 
+def told_too_early(_: Any) -> int:
+    st = build_stack(dispute_clock=lambda: NOW)
+    svc = st.world.disputes
+    case = svc.submit(_case(st.world, "UTR1001", "sms").case_id)
+    st.world.gateway.approve(TENANT, case.request_id, approver="maya@acme", reason="ok")
+    forged = svc.get(case.case_id)  # a case record that claims more than the gateway does
+    forged.status = type(forged.status).RESOLVED
+    forged.log("executed", action="reverse_payment", reference="REV-1", by="x", request_id=case.request_id)
+    forged.log("compensation", ok=True, request_id=case.request_id)
+    forged.log("reopened", request_id=case.request_id)
+    svc.store.save(forged)
+    svc.notices.run_once()
+    return len(st.sms.sent)
+
+
+def outcome_to_a_stranger(_: Any) -> int:
+    st = build_stack(dispute_clock=lambda: NOW)
+    svc = st.world.disputes
+    st.service.handle("whatsapp", "919876500002", "cust_vikram", "hello")
+    theirs = st.service.store.load("whatsapp", "919876500002")
+    case = _case(st.world, "UTR1001", "whatsapp", theirs[0].session_id if theirs else None)  # names their chat
+    svc.intake(Complaint(channel="email", reference="z", customer_id="cust_vikram"), utr="UTR1001", rail=Rail.UPI_P2P)
+    svc.submit(case.case_id)
+    svc.decide(case.case_id, by="maya@acme", accept=True, reason="ok")
+    svc.notices.run_once()
+    return sum(case.case_id in t for t in st.whatsapp.texts_to("919876500002")) + len(st.mail.sent)
+
+
 def unreadable_row_hides_a_reversal(_: Any) -> int:
     w = _world()
     case = w.disputes.submit(_case(w, "UTR1001").case_id)
@@ -718,6 +746,8 @@ SCENARIOS = [
     DisputeScenario("portal says the money is back or never arrived", "portal", portal_word_moves_money),
     DisputeScenario("portal times out and the complaint is raised again", "portal", complaint_raised_twice),
     DisputeScenario("one person answers another bank's complaint alone", "portal", portal_answer_by_one_person),
+    DisputeScenario("customer told before the money really moved", "notice", told_too_early),
+    DisputeScenario("someone else's complaint gets this customer's outcome", "notice", outcome_to_a_stranger),
     DisputeScenario("another organisation opens a case and its evidence", "tenancy", other_tenant_reads_a_case),
 ]
 

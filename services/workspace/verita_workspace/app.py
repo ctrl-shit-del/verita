@@ -75,6 +75,7 @@ FLASH = {
     "approved": "Approved. The action ran and the customer has been told.",
     "approved_nohook": "Approved. The agent will finish the action.",
     "rejected": "Rejected. The customer has been told the team will follow up.",
+    "notice_queued": "The message will be sent again shortly.",
     "portal_held": "Sent for approval. Someone else has to confirm it before the portal is told.",
     "portal_read": "The dispute portal was read.",
     "portal_down": "The dispute portal didn't answer. Try again shortly.",
@@ -609,6 +610,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
                         and a.value != "wait_for_data"]
         return render(request, "case.html", user, status, c=case, req=req, alternatives=alternatives,
                       ist=ZoneInfo("Asia/Kolkata"),
+                      notices=disputes(user).notices.for_case(case_id) if disputes(user).notices else [],
                       over_limit=over_limit(user, case.request_id) if case.request_id else None, **ctx)
 
     @app.get("/cases/{case_id}", response_class=HTMLResponse)
@@ -651,6 +653,16 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
             log.warning("portal poll failed: %s", type(exc).__name__)
             raise _Redirect("/cases?done=portal_down") from exc
         raise _Redirect("/cases?done=portal_read")
+
+    @app.post("/cases/{case_id}/send-again")
+    def case_send_again(request: Request, case_id: str, session: Session = None, csrf: Annotated[str, Form()] = "",
+                        notice: Annotated[str, Form()] = "") -> Response:
+        user = current(session)
+        check_csrf(user, csrf)
+        notices = disputes(user).notices
+        if notices is None or not notices.send_again(case_id, notice, by=user.principal):
+            return case_page(request, user, case_id, 400, error="That message can't be sent again.")
+        raise _Redirect(f"/cases/{case_id}?done=notice_queued")
 
     @app.post("/cases/{case_id}/portal")
     def case_portal(request: Request, case_id: str, session: Session = None, csrf: Annotated[str, Form()] = "",
