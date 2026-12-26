@@ -91,6 +91,11 @@ It opens or joins a case for a payment in their own ledger and replies from a te
 - Policies are evaluated on facts Verita reads itself, not the caller's; a mismatch is flagged in evidence.
 - Just before execution the case is reconciled again: a late settlement line showing the credit
   blocks a reversal that a person already approved.
+- One open request per target: while a refund, reversal or compensation for the same payment or case is open or
+  its outcome is unknown, asking again on any channel gets the first request's status, not a second payment.
+- An unclear outcome (timeout, reset, 5xx) is never retried or called a failure. It waits for a person, whose
+  answer is refused if the provider's own record contradicts it. "It didn't happen" above the approval limit
+  takes two people, and nobody closes a request they made.
 - The person who requests an action can never approve it; policy changes need two people.
 - Compensation is computed from the regulation table; any other amount escalates.
 - Tenants are isolated with Postgres row-level security.
