@@ -197,13 +197,13 @@ class World:
     razorpay: Any = None  # MockRazorpay when payments="razorpay"
     disputes: Any = None  # verita_disputes.DisputeService
     dispute_ops: Any = None  # MockPaymentOps
-    dispute_portal: Any = None  # MockDisputePortal
+    dispute_portal: Any = None  # MockDisputePortal, or the `portal` passed in
 
 
 def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None, payments: str = "sandbox", *,
                 tenant: str = TENANT, pg_dsn: str | None = None, reuse: World | None = None,
                 dispute_clock: Any = None, embedder: Any = None, audit: Any = None,
-                directory: Any = None, extra_policies: tuple[str, ...] = (),
+                portal: Any = None, directory: Any = None, extra_policies: tuple[str, ...] = (),
                 actions: dict[str, Any] | None = None, **runtime_kw: Any) -> World:
     """Build the sandbox. `pg_dsn` puts the gateway's state in Postgres; `reuse` keeps the previous world's
     directory, helpdesk and mock providers, which is how tests simulate a server restart. `directory`,
@@ -259,7 +259,7 @@ def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None
     # disputes: sample settlement files, mock back office and dispute portal
     sources = reuse.disputes.sources if reuse and reuse.disputes else dispute_sources(clock=dispute_clock)
     ops = reuse.dispute_ops if reuse and reuse.dispute_ops else MockPaymentOps(on_reversal=_post_reversal(sources))
-    portal = reuse.dispute_portal if reuse and reuse.dispute_portal else MockDisputePortal()
+    portal = reuse.dispute_portal if reuse and reuse.dispute_portal else portal or MockDisputePortal()
     holder: dict[str, Any] = {}
     gateway = Gateway(
         registries={tenant: reg}, store=store, evidence=evidence, signer=signer,
@@ -278,7 +278,7 @@ def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None
         case_store = PostgresCaseStore(pg_dsn)
     disputes = DisputeService(tenant_id=tenant, gateway=gateway, sources=sources,
                               tat=TatTable.load(ROOT / "policies" / "regulatory" / "rbi-dpcp-2026.yaml"),
-                              store=case_store, clock=dispute_clock, audit=audit)
+                              store=case_store, clock=dispute_clock, audit=audit, portal=portal)
     holder[tenant] = disputes
     toolbox = Toolbox(gateway=gateway, directory=directory, helpdesk=hconn,
                       knowledge=HybridRetriever.build(ARTICLES, embedder), allowed_actions=set(offered),

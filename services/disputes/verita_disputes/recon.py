@@ -93,6 +93,16 @@ class Sources:
         refs = {utr.strip().upper(), rrn.strip().upper()} - {""}
         return [x for x in self.records if x.utr.upper() in refs or x.rrn.upper() in refs]
 
+    def aliases(self, ref: str) -> list[str]:
+        """The payment's other reference, if the files tie one to it and to nothing else. Test systems and careless
+        exports reuse numbers, and a shared number must never join two payments."""
+        ref = ref.strip().upper()
+        if not ref:
+            return []
+        near = {x for r in self.for_reference(ref) for x in (r.utr.upper(), r.rrn.upper())} - {ref, ""}
+        return sorted(a for a in near if {x for r in self.for_reference(a) for x in (r.utr.upper(), r.rrn.upper())}
+                      <= {a, ref, ""})
+
     def quarantined_for(self, records: list[SourceRecord], utr: str, rrn: str = "") -> list[QuarantinedRow]:
         """Unreadable rows that mention this payment anywhere in their text, by any reference it is known by."""
         refs = {x.strip().upper() for x in (utr, rrn, *(r.utr for r in records), *(r.rrn for r in records))} - {""}

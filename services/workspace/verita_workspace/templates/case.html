@@ -47,6 +47,31 @@
     </div>
     {% endif %}
 
+    {% if c.portal_cases %}
+    <div class="card">
+      <h2>Dispute portal</h2>
+      <table class="list compact"><thead><tr><th>Number</th><th>Raised by</th><th>Status</th><th>Answer due</th></tr></thead><tbody>
+      {% for p in c.portal_cases %}<tr><td>{{ p.portal }} <span class="mono">{{ p.reference }}</span></td><td>{{ 'us' if p.ours else 'another bank' }}</td><td>{{ p.status.value }}{% if p.resolution %} <span class="muted">{{ p.resolution }}</span>{% endif %}</td><td>{{ p.due.astimezone(ist).strftime('%d %b %H:%M') if p.due and p.is_open else '—' }}</td></tr>{% endfor %}
+      </tbody></table>
+      <p class="fine">What the portal says is shown as it came. Only the files above decide what happened to the money.</p>
+      <form method="post" action="{{ base }}/cases/{{ c.case_id }}/portal">
+        <input type="hidden" name="csrf" value="{{ user.csrf }}"><input type="hidden" name="step" value="check">
+        <button>Check the portal now</button>
+      </form>
+      {% set waiting = c.portal_cases | selectattr('is_open') | list %}
+      {% if waiting %}
+      <form method="post" action="{{ base }}/cases/{{ c.case_id }}/portal" class="sep">
+        <input type="hidden" name="csrf" value="{{ user.csrf }}">
+        <label for="pref">Complaint</label>
+        <select id="pref" name="reference">{% for p in waiting %}<option value="{{ p.reference }}">{{ p.reference }}</option>{% endfor %}</select>
+        <label for="pstep">Do</label>
+        <select id="pstep" name="step"><option value="respond">Answer it</option>{% if waiting | selectattr('ours') | list %}<option value="close">Withdraw it (only ours)</option>{% endif %}</select>
+        <label for="ptext">What the portal is told</label><input id="ptext" name="text" required>
+        <button>Send for approval</button>
+      </form>{% endif %}
+    </div>
+    {% endif %}
+
     <div class="card">
       <h2>Complaints</h2>
       <table class="list compact"><tbody>
@@ -59,7 +84,8 @@
     {% if c.deadline %}{% set d = c.deadline %}
     <div class="card clock {{ 'late' if d.days_late > 0 else ('today' if d.days_left == 0 else '') }}">
       <h2>Deadline</h2>
-      <p class="big">{% if d.days_late > 0 %}{{ d.days_late }} day{{ 's' if d.days_late != 1 }} late{% elif d.days_left == 0 %}Due today{% else %}{{ d.days_left }} day{{ 's' if d.days_left != 1 }} left{% endif %}</p>
+      <p class="big">{% if d.days_late > 0 %}{{ d.days_late }} day{{ 's' if d.days_late != 1 }} late{% elif d.days_left == 0 %}Due today{% elif d.days_left < 0 %}Portal deadline passed{% else %}{{ d.days_left }} day{{ 's' if d.days_left != 1 }} left{% endif %}</p>
+      {% if d.portal_due %}<p><strong>Portal wants an answer by {{ d.portal_due.strftime('%d %b %Y') }}</strong>{% if d.rule_id != 'PORTAL' %}. The {{ 'portal' if d.portal_due < d.due else 'regulation' }} comes first{% endif %}.</p>{% endif %}
       <p>Due {{ d.due.strftime('%d %b %Y') }} · ₹{{ d.compensation_per_day }}/day after · owed now ₹{{ d.compensation_due }}</p>
       <p class="fine"><span class="clause">{{ d.rule_id }}</span> {{ d.citation }} ({{ d.reference }}). Obligated: {{ d.obligated_party }}.</p>
     </div>

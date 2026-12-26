@@ -37,6 +37,7 @@ def build_pack(case: Case, gateway: Gateway, evidence: EvidenceStore) -> dict[st
                  "transaction_date": str(case.txn_date) if case.txn_date else None, "status": case.status.value,
                  "resolution": case.resolution},
         "complaints": [c.model_dump(mode="json") for c in case.complaints],
+        "portal_complaints": [p.model_dump(mode="json") for p in case.portal_cases],
         "reconciliation": None if rec is None else {
             "outcome": rec.outcome.value, "rule": rec.rule, "statuses": rec.statuses,
             "sources_agree": rec.sources_agree, "findings": [f.model_dump() for f in rec.findings],

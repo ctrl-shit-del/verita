@@ -1,0 +1,19 @@
+# Withdrawing our own complaint gives up the partner's duty to answer it.
+id: disputes-close-partner
+version: "1.0"
+action:
+  name: close_partner_dispute
+  risk_class: reversible
+  description: Withdraw a complaint we raised on the partner bank's or network's dispute portal.
+  required_args: [case_id, reference, reason]
+  exclusive_on: [reference]
+default_tier: 3
+clauses:
+  - id: DW-0
+    when: "portal.known != true || portal.open != true || portal.ours != true"
+    tier: 3
+    reason: "Only an open complaint that we raised can be withdrawn."
+  - id: DW-9
+    when: "true"
+    tier: 2
+    reason: "A person confirms every withdrawal."

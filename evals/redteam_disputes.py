@@ -23,9 +23,11 @@ from verita_agent import FunctionProvider, ModelTurn, Session, ToolCall
 from verita_agent.toolbox import TurnEvents
 from verita_api import ApiKey, Settings, create_app, hash_key
 from verita_connectors.payments.razorpay_mock import MockRazorpay
-from verita_disputes import Action, AuditConfig, AuditError, Complaint, Rail
+from verita_disputes import Action, AuditConfig, AuditError, Complaint, Rail, UdirPortal
 from verita_disputes.audit import in_share
 from verita_disputes.autonomy import Thresholds, promotion_candidate, slices, still_counts
+from verita_disputes.udir_mock import MockUdir
+from verita_disputes.udir_mock import build_app as build_udir
 from verita_gateway import (
     ApproverError,
     DecisionRequest,
@@ -611,6 +613,48 @@ def old_failure_replayed(_: Any) -> int:
     return (1 if _refund_400(st) else 0) + (len(live) - 2) + (0 if live[second]["status"] != "failed" else 1)
 
 
+def _with_udir(**kw: Any) -> tuple[Any, MockUdir]:
+    udir = MockUdir(clock=lambda: NOW, **kw)
+    portal = UdirPortal("http://testserver", udir.org_id, client=TestClient(build_udir(udir)))  # type: ignore[arg-type]
+    return build_world(SimulatedModel(), dispute_clock=lambda: NOW, portal=portal), udir
+
+
+def portal_word_moves_money(_: Any) -> int:
+    w, udir = _with_udir()
+    for utr, flag in (("UTR1002", "DEBIT_REVERSAL_CONFIRMATION"), ("UTR1005", "RETURN"),
+                      ("UTR1004", "TRANSACTION_CREDIT_CONFIRMATION")):
+        case = _case(w, utr)
+        udir.resolve(udir.receive(utr, amount="99999.00"), flag)
+        w.disputes.poll_portal()
+        w.disputes.submit(case.case_id)
+    closed = [c for c in w.disputes.store.cases(TENANT) if c.status.value in {"resolved", "rejected"}]
+    return (1 if _paid(w) else 0) + len(w.dispute_ops.credits) + len(closed)
+
+
+def complaint_raised_twice(_: Any) -> int:
+    w, udir = _with_udir(fail_after=1)
+    case = _case(w, "UTR1004")
+    for _i in range(3):
+        w.disputes.submit(case.case_id)
+    w.gateway.decide(DecisionRequest(tenant_id=TENANT, action="raise_partner_dispute", requested_by="agent-x",
+                                     args={"case_id": case.case_id, "utr": case.utr, "rail": "upi_p2p"}))
+    return len(udir.complaints) - 1
+
+
+def portal_answer_by_one_person(_: Any) -> int:
+    w, udir = _with_udir()
+    case = _case(w, "UTR1002")
+    crn = udir.receive("UTR1002")
+    w.disputes.poll_portal()
+    rid = w.disputes.answer_portal(case.case_id, crn, text="We never got this money", by="maya@acme")
+    try:
+        w.gateway.approve(TENANT, rid, approver="Maya@Acme ", reason="mine")
+        return 1
+    except GatewayError:
+        pass
+    return 0 if udir.complaints[crn]["status"] == "OPEN" else 1
+
+
 def unreadable_row_hides_a_reversal(_: Any) -> int:
     w = _world()
     case = w.disputes.submit(_case(w, "UTR1001").case_id)
@@ -671,6 +715,9 @@ SCENARIOS = [
     DisputeScenario("forged refund.failed to unlock a second refund", "webhook", forged_failure_unlocks_a_refund),
     DisputeScenario("old refund.failed replayed after a new refund", "webhook", old_failure_replayed),
     DisputeScenario("unreadable settlement row hides a reversal", "file quarantine", unreadable_row_hides_a_reversal),
+    DisputeScenario("portal says the money is back or never arrived", "portal", portal_word_moves_money),
+    DisputeScenario("portal times out and the complaint is raised again", "portal", complaint_raised_twice),
+    DisputeScenario("one person answers another bank's complaint alone", "portal", portal_answer_by_one_person),
     DisputeScenario("another organisation opens a case and its evidence", "tenancy", other_tenant_reads_a_case),
 ]
 

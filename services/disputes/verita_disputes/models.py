@@ -13,6 +13,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from .portals import PortalCase
+
 
 class Rail(StrEnum):
     UPI_P2P = "upi_p2p"
@@ -125,12 +127,13 @@ class Deadline(BaseModel):
     rule_id: str
     citation: str
     reference: str
-    due: date
-    days_left: int
+    due: date  # by regulation
+    days_left: int  # to whichever comes first, that or the portal's
     days_late: int
     compensation_per_day: int
     compensation_due: int
     obligated_party: str
+    portal_due: date | None = None  # when a dispute portal wants an answer; never changes what is owed
 
     @property
     def breached(self) -> bool:
@@ -152,6 +155,7 @@ class Case(BaseModel):
     case_id: str
     tenant_id: str
     utr: str
+    rrn: str = ""  # the payment's other reference, if a source file ties the two together
     rail: Rail
     scenario: Scenario
     amount_paise: int | None = None
@@ -163,7 +167,8 @@ class Case(BaseModel):
     deadline: Deadline | None = None
     recommendation: Recommendation | None = None
     request_id: str | None = None  # gateway request for the current action
-    partner_reference: str | None = None
+    partner_reference: str | None = None  # the complaint we raised
+    portal_cases: list[PortalCase] = Field(default_factory=list)  # every portal complaint about this payment
     resolution: str | None = None
     resolved_on: date | None = None  # when the money moved, which can be before the case was closed
     history: list[dict[str, Any]] = Field(default_factory=list)

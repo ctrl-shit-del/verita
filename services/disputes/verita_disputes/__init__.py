@@ -18,10 +18,12 @@ from .models import (
     amount_band,
 )
 from .parsers import AmbiguousFormat, FileRejected, Kind, ParserRegistry, UnknownFormat, VersionMismatch
-from .partners import DisputeConnector, MockDisputePortal, MockPaymentOps
+from .partners import DisputeConnector, MockPaymentOps
+from .portals import DisputePortal, MockDisputePortal, PortalCase, PortalStatus
 from .recon import LoadReport, Sources, reconcile
 from .service import ENGINE, DisputeContextProvider, DisputeError, DisputeService, recommend
 from .store import AuditRecord, AuditSample, InMemoryCaseStore, PostgresCaseStore, ShadowRecord, migrate
+from .udir import UdirError, UdirPortal
 
 __all__ = [
     "ENGINE",
@@ -39,6 +41,7 @@ __all__ = [
     "DisputeConnector",
     "DisputeContextProvider",
     "DisputeError",
+    "DisputePortal",
     "DisputeService",
     "FileRejected",
     "InMemoryCaseStore",
@@ -48,6 +51,8 @@ __all__ = [
     "MockPaymentOps",
     "Outcome",
     "ParserRegistry",
+    "PortalCase",
+    "PortalStatus",
     "PostgresCaseStore",
     "QuarantinedRow",
     "Rail",
@@ -59,6 +64,8 @@ __all__ = [
     "Sources",
     "TatRule",
     "TatTable",
+    "UdirError",
+    "UdirPortal",
     "UnknownFormat",
     "VersionMismatch",
     "amount_band",

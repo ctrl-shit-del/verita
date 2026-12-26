@@ -21,6 +21,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any
+from zoneinfo import ZoneInfo
 
 from fastapi import Cookie, FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
@@ -74,6 +75,9 @@ FLASH = {
     "approved": "Approved. The action ran and the customer has been told.",
     "approved_nohook": "Approved. The agent will finish the action.",
     "rejected": "Rejected. The customer has been told the team will follow up.",
+    "portal_held": "Sent for approval. Someone else has to confirm it before the portal is told.",
+    "portal_read": "The dispute portal was read.",
+    "portal_down": "The dispute portal didn't answer. Try again shortly.",
     "reconciled": "Outcome recorded. The case and the customer have been updated.",
     "reconciled_nohook": "Outcome recorded. Nobody was told automatically, so follow up with the customer.",
     "reconcile_second": "Recorded. A second person has to confirm that it didn't happen.",
@@ -591,7 +595,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
                  "accruing": sum(c.deadline.compensation_due for c in open_ if c.deadline),
                  "waiting": sum(1 for c in open_ if c.status.value == "awaiting_decision")}
         return render(request, "cases.html", user, rows=rows, stats=stats, show=show,
-                      unreadable=svc.sources.quarantined)
+                      unreadable=svc.sources.quarantined, portal=svc.portal is not None)
 
     def case_page(request: Request, user: User, case_id: str, status: int = 200, **ctx: Any) -> HTMLResponse:
         from verita_disputes import Action, DisputeError
@@ -604,6 +608,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
         alternatives = [a for a in Action if case.recommendation and a is not case.recommendation.action
                         and a.value != "wait_for_data"]
         return render(request, "case.html", user, status, c=case, req=req, alternatives=alternatives,
+                      ist=ZoneInfo("Asia/Kolkata"),
                       over_limit=over_limit(user, case.request_id) if case.request_id else None, **ctx)
 
     @app.get("/cases/{case_id}", response_class=HTMLResponse)
@@ -633,6 +638,46 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
         except (DisputeError, GatewayError, ValueError) as exc:
             return case_page(request, user, case_id, 400, error=str(exc))
         raise _Redirect(f"/cases/{case_id}?done=case_decided")
+
+    @app.post("/portal/poll")
+    def portal_poll(session: Session = None, csrf: Annotated[str, Form()] = "") -> Response:
+        user = current(session)
+        check_csrf(user, csrf)
+        try:
+            disputes(user).poll_portal()
+        except HTTPException:
+            raise
+        except Exception as exc:
+            log.warning("portal poll failed: %s", type(exc).__name__)
+            raise _Redirect("/cases?done=portal_down") from exc
+        raise _Redirect("/cases?done=portal_read")
+
+    @app.post("/cases/{case_id}/portal")
+    def case_portal(request: Request, case_id: str, session: Session = None, csrf: Annotated[str, Form()] = "",
+                    step: Annotated[str, Form()] = "", reference: Annotated[str, Form()] = "",
+                    text: Annotated[str, Form()] = "") -> Response:
+        """Check a complaint on the dispute portal, or ask to answer or withdraw it."""
+        from verita_disputes import DisputeError
+
+        user = current(session)
+        check_csrf(user, csrf)
+        svc = disputes(user)
+        if step == "check":
+            try:
+                svc.check_portal(case_id)
+            except DisputeError as exc:
+                raise HTTPException(404, "No such case.") from exc
+            except Exception as exc:
+                log.warning("portal check failed: %s", type(exc).__name__)
+                return case_page(request, user, case_id, 502, error="The portal didn't answer. Try again shortly.")
+            raise _Redirect(f"/cases/{case_id}?done=portal_read")
+        if step not in {"respond", "close"}:
+            return case_page(request, user, case_id, 400, error="Pick what to do on the portal.")
+        try:
+            rid = svc.answer_portal(case_id, reference, text=text, by=user.principal, close=step == "close")
+        except (DisputeError, GatewayError, ValueError) as exc:
+            return case_page(request, user, case_id, 400, error=str(exc))
+        raise _Redirect(f"/requests/{rid}?done=portal_held")
 
     @app.get("/cases/{case_id}/evidence.{fmt_}")
     def case_evidence(request: Request, case_id: str, fmt_: str, session: Session = None) -> Response:

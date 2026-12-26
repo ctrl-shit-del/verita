@@ -1,0 +1,24 @@
+# Answering a complaint another bank raised against us is a statement on the company's behalf, so a second person
+# reads it first.
+id: disputes-respond-partner
+version: "1.0"
+action:
+  name: respond_partner_dispute
+  risk_class: reversible
+  description: Answer a complaint on the partner bank's or network's dispute portal.
+  required_args: [case_id, reference, text]
+  exclusive_on: [reference]
+default_tier: 3
+clauses:
+  - id: DQ-0
+    when: "portal.known != true || portal.open != true"
+    tier: 3
+    reason: "This case has no open complaint with that number."
+  - id: DQ-1
+    when: "args.text == ''"
+    tier: 3
+    reason: "The answer is empty."
+  - id: DQ-9
+    when: "true"
+    tier: 2
+    reason: "A person checks every answer that goes to another bank."

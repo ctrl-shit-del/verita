@@ -327,3 +327,34 @@ def test_limits_hold_on_every_route(st: Stack, route: str, key: str, rupees: str
     assert len(st.world.dispute_ops.reversals) == int(allowed)
     refusals = [r for r in st.world.evidence.records(TENANT) if r.kind == "approval_refused"]
     assert len(refusals) == int(not allowed)
+
+
+def test_the_dispute_portal_on_the_case_page() -> None:
+    from datetime import timedelta
+
+    from verita_disputes import UdirPortal
+    from verita_disputes.udir_mock import MockUdir, build_app
+
+    udir = MockUdir()
+    portal = UdirPortal("http://testserver", udir.org_id, client=TestClient(build_app(udir)))
+    st = build_stack(portal=portal)
+    cid = open_case(st, "UTR1002")
+    crn = udir.receive("UTR1002", within=timedelta(minutes=1))
+    maya, neha = login(st, "rev-maya-dev"), login(st, "adm-neha-dev")
+
+    def post(c: TestClient, path: str, page: str, **data: str) -> str:
+        return c.post(f"{WS}{path}", data={"csrf": csrf(c.get(f"{WS}{page}").text), **data}).text
+
+    assert "portal was read" in post(maya, "/portal/poll", "/cases")
+    page = maya.get(f"{WS}/cases/{cid}").text
+    assert crn in page and "another bank" in page and "Portal wants an answer by" in page
+    assert "Withdraw it" not in page  # it isn't ours
+    held = post(maya, f"/cases/{cid}/portal", f"/cases/{cid}", step="respond", reference=crn, text="Credited: line 3")
+    assert "Someone else has to confirm" in held and udir.complaints[crn]["status"] == "OPEN"
+    rid = next(r.request.request_id for r in st.world.gateway.list_requests(TENANT)
+               if r.request.action == "respond_partner_dispute")
+    post(neha, f"/requests/{rid}/approve", f"/requests/{rid}", code="documents_checked")
+    assert udir.complaints[crn]["status"] == "PENDING"
+    udir.down = True
+    assert "The portal didn&#39;t answer" in post(maya, f"/cases/{cid}/portal", f"/cases/{cid}", step="check")
+    assert "didn&#39;t answer" in post(maya, "/portal/poll", "/cases")
