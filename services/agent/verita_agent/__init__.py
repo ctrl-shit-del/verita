@@ -15,7 +15,17 @@ from .provider import (
     ToolSpec,
     Usage,
 )
-from .retrieval import HashingEmbedder, HybridRetriever, InMemoryVectorIndex, PgVectorIndex, chunk_document
+from .retrieval import (
+    DimensionMismatch,
+    Embedder,
+    FastEmbedEmbedder,
+    HashingEmbedder,
+    HybridRetriever,
+    InMemoryVectorIndex,
+    PgVectorIndex,
+    chunk_document,
+    embedder_from_env,
+)
 from .runtime import AgentReply, AgentRuntime
 from .toolbox import Session, Toolbox
 
@@ -25,9 +35,12 @@ __all__ = [
     "Chunk",
     "Copilot",
     "CustomerDirectory",
+    "DimensionMismatch",
     "DirectoryContextProvider",
     "DirectorySource",
     "Draft",
+    "Embedder",
+    "FastEmbedEmbedder",
     "FunctionProvider",
     "GeminiProvider",
     "HashingEmbedder",
@@ -54,6 +67,7 @@ __all__ = [
     "Usage",
     "build_provider",
     "chunk_document",
+    "embedder_from_env",
     "prioritize",
     "provider_from_env",
 ]

@@ -18,9 +18,10 @@ from typing import Any
 
 from sandbox.simulated_model import SimulatedModel
 from sandbox.stack import build_stack
-from verita_agent import FunctionProvider, provider_from_env
+from verita_agent import FunctionProvider, embedder_from_env, provider_from_env
 
-stack = build_stack(provider_from_env(simulated=FunctionProvider(SimulatedModel())))
+stack = build_stack(provider_from_env(simulated=FunctionProvider(SimulatedModel())),
+                    embedder=embedder_from_env())
 app = stack.app
 
 

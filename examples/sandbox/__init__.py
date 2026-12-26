@@ -173,7 +173,7 @@ class World:
 
 def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None, payments: str = "sandbox", *,
                 tenant: str = TENANT, pg_dsn: str | None = None, reuse: World | None = None,
-                dispute_clock: Any = None, **runtime_kw: Any) -> World:
+                dispute_clock: Any = None, embedder: Any = None, **runtime_kw: Any) -> World:
     """Build the sandbox. `pg_dsn` puts the gateway's state in Postgres; `reuse` keeps the previous world's
     directory, helpdesk and mock providers, which is how tests simulate a server restart."""
     reg = PolicyRegistry.from_directory(ROOT / "policies" / "fintech")
@@ -246,8 +246,9 @@ def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None
                               tat=TatTable.load(ROOT / "policies" / "regulatory" / "rbi-dpcp-2026.yaml"),
                               store=case_store, clock=dispute_clock)
     holder[tenant] = disputes
-    toolbox = Toolbox(gateway=gateway, directory=directory, helpdesk=hconn, knowledge=HybridRetriever.build(ARTICLES),
-                      allowed_actions={"refund_payment"}, connectors={"refund_payment": refund_connector})
+    toolbox = Toolbox(gateway=gateway, directory=directory, helpdesk=hconn,
+                      knowledge=HybridRetriever.build(ARTICLES, embedder), allowed_actions={"refund_payment"},
+                      connectors={"refund_payment": refund_connector})
     runtime = AgentRuntime(provider, toolbox, company="Acme Lending", commitments=("refund", "prepay"), **runtime_kw)
     return World(runtime, gateway, evidence, desk, sandbox_payments, directory, toolbox, rz, disputes, ops, portal)
 

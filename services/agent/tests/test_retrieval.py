@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import sys
 import uuid
+from collections.abc import Iterator
 from typing import Any
 
 import psycopg
@@ -12,6 +14,8 @@ import pytest
 from sandbox import ARTICLES, TENANT, build_world
 from verita_agent import (
     Chunk,
+    DimensionMismatch,
+    FastEmbedEmbedder,
     HashingEmbedder,
     HybridRetriever,
     ModelTurn,
@@ -20,6 +24,7 @@ from verita_agent import (
     Session,
     ToolCall,
     chunk_document,
+    embedder_from_env,
 )
 from verita_agent.claimcheck import check
 from verita_agent.runtime import UNSURE
@@ -95,6 +100,54 @@ def test_pgvector_index_matches_in_memory_and_isolates_tenants() -> None:
     other.add([Chunk("kb-other", "Other tenant", "Their own refund text.", "x")], emb.embed(["refund text"]))
     assert all(c.id != "kb-other" for c, _ in pg.index.search(emb.embed(["refund text"])[0], k=10,
                                                                 public_only=False))
+
+
+@pytest.mark.skipif(_pg() is None, reason="no Postgres with pgvector")
+def test_migrating_with_another_dimension_is_refused() -> None:
+    admin, app = _pg()  # type: ignore[misc]
+    from verita_ledger import migrate
+
+    migrate(admin)
+    PgVectorIndex.migrate(admin, HashingEmbedder().dim)
+    with pytest.raises(DimensionMismatch, match=r"stores 384-dimensional vectors .* makes 128-dimensional"):
+        PgVectorIndex.migrate(admin, HashingEmbedder(dim=128).dim)
+    index = PgVectorIndex.for_embedder(app, "t_dim", HashingEmbedder())
+    with pytest.raises(DimensionMismatch):
+        index.search([0.1] * 128, k=1, public_only=True)
+
+
+def test_index_and_embedder_must_agree() -> None:
+    with pytest.raises(DimensionMismatch, match="384-dimensional vectors but the embedder makes 128"):
+        HybridRetriever.build(ARTICLES, HashingEmbedder(dim=128), PgVectorIndex("unused", "t", 384))
+
+
+# ---- choosing an embedder -----------------------------------------------------------------
+class FakeFastEmbed:
+    """Stands in for fastembed.TextEmbedding: a generator of vectors, no download."""
+
+    def __init__(self, dim: int = 384) -> None:
+        self._inner = HashingEmbedder(dim)
+
+    def embed(self, texts: list[str]) -> Iterator[list[float]]:
+        yield from self._inner.embed(texts)
+
+
+def test_fastembed_embedder_behind_the_protocol() -> None:
+    e = FastEmbedEmbedder(FakeFastEmbed())
+    h = HybridRetriever.build(ARTICLES, e)
+    assert h.min_similarity == e.min_similarity and h.search("change my EMI date")[0].chunk.id == "kb-emi-date"
+    with pytest.raises(ValueError, match="384-dimensional"):
+        FastEmbedEmbedder(FakeFastEmbed(dim=64)).embed(["x"])
+
+
+def test_embedder_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert isinstance(embedder_from_env({}), HashingEmbedder)
+    assert isinstance(embedder_from_env({"VERITA_EMBEDDER": "hashing"}), HashingEmbedder)
+    with pytest.raises(ValueError, match="unknown embedder"):
+        embedder_from_env({"VERITA_EMBEDDER": "word2vec"})
+    monkeypatch.setitem(sys.modules, "fastembed", None)  # as if it isn't installed
+    with pytest.raises(RuntimeError, match="pip install fastembed"):
+        embedder_from_env({"VERITA_EMBEDDER": "fastembed"})
 
 
 # ---- claim check -------------------------------------------------------------------------

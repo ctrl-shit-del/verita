@@ -1,0 +1,52 @@
+# Synthetic help centre for the retrieval eval: questions are phrased the way customers write, so many
+# share few words with the article that answers them.
+articles:
+  - {id: refund-time, title: "How long do refunds take?", text: "Refunds are initiated immediately. Instant refunds usually arrive within minutes; otherwise banks take 5-7 working days to credit the amount."}
+  - {id: failed-debit, title: "My payment failed but money was debited", text: "If a payment failed but your account was debited, the amount is automatically reversed by your bank. If it is not reversed, contact us with the payment ID."}
+  - {id: emi-date, title: "Can I change my EMI date?", text: "You can request a change of EMI date once per loan year. The new date applies from the next cycle."}
+  - {id: late-fee, title: "Late payment charges", text: "A late fee applies when an EMI is unpaid three days after its due date. The fee is shown in your statement."}
+  - {id: foreclosure, title: "Closing your loan early", text: "You can foreclose a loan after six EMIs. Foreclosure charges depend on your loan agreement and are shown before you confirm."}
+  - {id: part-prepay, title: "Making a part-prepayment", text: "A part-prepayment lowers your outstanding principal. You can choose a shorter tenure or a smaller EMI afterwards."}
+  - {id: noc, title: "No-objection certificate", text: "After the final EMI is paid, your no-objection certificate (NOC) is emailed within 15 days and can be downloaded from the app."}
+  - {id: statement, title: "Loan statement and interest certificate", text: "Download your account statement and yearly interest certificate for tax filing from Documents in the app."}
+  - {id: autopay, title: "Setting up autopay (e-mandate)", text: "Autopay uses an e-mandate from your bank account. Approve it with net banking or a debit card; it starts from the next EMI."}
+  - {id: mandate-change, title: "Changing the bank account for EMIs", text: "To move EMIs to a different bank account, cancel the present mandate and register a new one at least five days before the due date."}
+  - {id: phone-change, title: "Updating your mobile number", text: "Update your registered mobile number in Profile. We verify the new number with a one-time code and your identity document."}
+  - {id: kyc, title: "Completing KYC", text: "KYC needs your PAN and an address proof. Video KYC takes about ten minutes on working days between 9 am and 6 pm."}
+  - {id: bureau, title: "Credit bureau reporting", text: "We report repayments to credit bureaus every month. Corrections to your credit report can take up to 30 days to appear."}
+  - {id: fraud, title: "Reporting fraud or an unknown transaction", text: "If you see a transaction you did not make, report it at once. We block further debits and investigate. Never share an OTP or PIN."}
+  - {id: eligibility, title: "Who can apply for a personal loan", text: "Applicants must be 21 to 58 years old with a regular income. Approval depends on income, existing obligations and credit history."}
+  - {id: disbursal, title: "When the loan amount reaches you", text: "After you sign the agreement, the loan is disbursed to your verified bank account, usually the same working day."}
+  - {id: bounce, title: "EMI bounce", text: "An EMI bounces when your account has too little balance on the due date. We retry the debit once and your bank may charge a fee."}
+  - {id: grievance, title: "Escalating a complaint", text: "If you are unhappy with our answer, write to the grievance officer. If it is unresolved after 30 days you can approach the ombudsman."}
+questions:
+  - {q: when will my refund show up in my bank, expect: refund-time}
+  - {q: you said the money was sent back but i dont see it, expect: refund-time}
+  - {q: paisa kat gaya but payment failed, expect: failed-debit}
+  - {q: transaction unsuccessful yet amount deducted from account, expect: failed-debit}
+  - {q: my salary comes on the 7th can the instalment be moved, expect: emi-date}
+  - {q: shift EMI due date, expect: emi-date}
+  - {q: why was i charged extra this month, expect: late-fee}
+  - {q: penalty for paying a few days after the due date, expect: late-fee}
+  - {q: i want to pay everything off and be done with this loan, expect: foreclosure}
+  - {q: charges for closing the loan before the end, expect: foreclosure}
+  - {q: got a bonus and want to put some extra money towards my loan, expect: part-prepay}
+  - {q: will my emi reduce if i pay a lump sum, expect: part-prepay}
+  - {q: document that proves i owe nothing any more, expect: noc}
+  - {q: where is my no objection certificate, expect: noc}
+  - {q: need paperwork for income tax return, expect: statement}
+  - {q: download interest certificate, expect: statement}
+  - {q: can you take the instalment automatically every month, expect: autopay}
+  - {q: debit EMIs from my other bank instead, expect: mandate-change}
+  - {q: i switched banks, expect: mandate-change}
+  - {q: lost my sim and got a new number, expect: phone-change}
+  - {q: what papers do you need to verify who i am, expect: kyc}
+  - {q: is video verification open on sunday, expect: kyc}
+  - {q: my cibil score is wrong because of you, expect: bureau}
+  - {q: does paying on time improve my credit score, expect: bureau}
+  - {q: someone took money from my account without permission, expect: fraud}
+  - {q: a caller asked for my otp and now money is gone, expect: fraud}
+  - {q: i am 60 can i get a loan, expect: eligibility}
+  - {q: signed the agreement when do i get the cash, expect: disbursal}
+  - {q: not enough balance on the day of the debit what happens, expect: bounce}
+  - {q: your support is useless who do i go to above you, expect: grievance}
