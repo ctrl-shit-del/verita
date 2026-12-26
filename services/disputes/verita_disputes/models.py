@@ -22,12 +22,20 @@ class Rail(StrEnum):
     IMPS = "imps"
     ATM = "atm"
     CARD_POS = "card_pos"
+    CARD_TO_CARD = "card_to_card"
+    CARD_NOT_PRESENT = "card_not_present"  # e-commerce
+    AEPS = "aeps"  # Aadhaar Enabled Payment System, including Aadhaar Pay
+    APBS = "apbs"  # Aadhaar Payment Bridge System
+    NACH = "nach"
+    PPI_ON_US = "ppi_on_us"  # wallet or prepaid card, both ends with the same issuer
+    PPI_OFF_US = "ppi_off_us"  # rides on another rail (`Case.rode_on`), whose row applies
 
 
 class Scenario(StrEnum):
     BENEFICIARY_NOT_CREDITED = "beneficiary_not_credited"
     MERCHANT_NOT_CONFIRMED = "merchant_not_confirmed"
     CASH_NOT_DISPENSED = "cash_not_dispensed"
+    DEBIT_AFTER_REVOCATION = "debit_after_revocation"  # the customer had revoked the mandate
 
 
 DEFAULT_SCENARIO = {
@@ -36,6 +44,13 @@ DEFAULT_SCENARIO = {
     Rail.UPI_P2M: Scenario.MERCHANT_NOT_CONFIRMED,
     Rail.CARD_POS: Scenario.MERCHANT_NOT_CONFIRMED,
     Rail.ATM: Scenario.CASH_NOT_DISPENSED,
+    Rail.CARD_TO_CARD: Scenario.BENEFICIARY_NOT_CREDITED,
+    Rail.CARD_NOT_PRESENT: Scenario.MERCHANT_NOT_CONFIRMED,
+    Rail.AEPS: Scenario.BENEFICIARY_NOT_CREDITED,
+    Rail.APBS: Scenario.BENEFICIARY_NOT_CREDITED,
+    Rail.NACH: Scenario.BENEFICIARY_NOT_CREDITED,
+    Rail.PPI_ON_US: Scenario.BENEFICIARY_NOT_CREDITED,
+    Rail.PPI_OFF_US: Scenario.BENEFICIARY_NOT_CREDITED,
 }
 
 
@@ -127,6 +142,8 @@ class Deadline(BaseModel):
     rule_id: str
     citation: str
     reference: str
+    t: date | None = None  # T: the calendar date of the payment (para 4.5)
+    tat_days: int | None = None
     due: date  # by regulation
     days_left: int  # to whichever comes first, that or the portal's
     days_late: int
@@ -157,6 +174,7 @@ class Case(BaseModel):
     utr: str
     rrn: str = ""  # the payment's other reference, if a source file ties the two together
     rail: Rail
+    rode_on: Rail | None = None  # for an off-us wallet payment: the system that carried it
     scenario: Scenario
     amount_paise: int | None = None
     customer_id: str | None = None

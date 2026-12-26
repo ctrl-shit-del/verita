@@ -24,7 +24,9 @@ from .service import DisputeService
 _RRN = re.compile(r"[0-9]{12}")
 REFERENCE_FORMATS: dict[Rail, re.Pattern[str]] = {
     Rail.UPI_P2P: _RRN, Rail.UPI_P2M: _RRN, Rail.IMPS: _RRN, Rail.ATM: _RRN,
-    Rail.CARD_POS: re.compile(r"[0-9]{12}|[0-9]{23}"),  # RRN, or the card network's 23-digit ARN
+    **dict.fromkeys((Rail.CARD_POS, Rail.CARD_NOT_PRESENT, Rail.CARD_TO_CARD),
+                    re.compile(r"[0-9]{12}|[0-9]{23}")),  # RRN, or the card network's 23-digit ARN
+    Rail.AEPS: _RRN,
 }
 # The usual outcome words plus the ways of saying "you have your money back".
 OUTCOME_CLAIMS = re.compile(
@@ -38,6 +40,9 @@ _WHERE = {
     Rail.IMPS: "It's the 12-digit IMPS reference in your bank's message or statement, for example 412345678901.",
     Rail.ATM: "It's the 12-digit RRN on the ATM slip or in your bank statement, for example 412345678901.",
     Rail.CARD_POS: "It's the 12-digit RRN on the card slip, or the 23-digit ARN from the merchant.",
+    Rail.CARD_NOT_PRESENT: "It's the 12-digit RRN in your bank statement, or the 23-digit ARN from the merchant.",
+    Rail.CARD_TO_CARD: "It's the 12-digit RRN in your bank's message or statement, for example 412345678901.",
+    Rail.AEPS: "It's the 12-digit RRN on the slip from the banking agent or shop, for example 412345678901.",
 }
 ASK = "To look into this I need the payment's reference number. {where}"
 BAD_FORMAT = "That doesn't look like a payment reference number. {where}"
@@ -51,7 +56,7 @@ SPEC = ToolSpec(
     "they reported before. Call it even if they haven't given a reference number: it tells them where to find it. "
     "The system writes the reply; never say yourself that money was or will be returned.",
     {"utr": {"type": "string", "description": "The reference number exactly as the customer gave it (UTR or RRN)."},
-     "rail": {"type": "string", "enum": [r.value for r in Rail],
+     "rail": {"type": "string", "enum": [r.value for r in REFERENCE_FORMATS],
               "description": "How they paid, only if they said so."}})
 
 
@@ -126,6 +131,8 @@ def failed_payment_tool(service: DisputeService,
             said = Rail(rail) if rail else None
         except ValueError:
             raise ToolError("unknown rail") from None
+        if said and said not in formats:
+            raise ToolError("unknown rail")
         where = _WHERE[said or Rail.UPI_P2P]
         reference = re.sub(r"[\s-]", "", utr).upper()
         if not reference:

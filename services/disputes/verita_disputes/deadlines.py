@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 import yaml
 
-from .models import Deadline, Rail, Scenario
+from .models import DEFAULT_SCENARIO, Deadline, Rail, Scenario
 
 
 @dataclass(frozen=True)
@@ -23,6 +23,7 @@ class TatRule:
     obligated_party: str
     expected_action: str
     citation: str
+    source: str  # the Directions and the line in Table 1
 
 
 class TatTable:
@@ -30,15 +31,20 @@ class TatTable:
         self.id = str(doc["id"])
         self.title = str(doc["title"])
         self.reference = str(doc["reference"])
-        if doc.get("day_basis", "calendar") != "calendar":
-            raise ValueError("only calendar-day turnaround times are supported")
         self.tz = ZoneInfo(str(doc.get("timezone", "Asia/Kolkata")))
         self.escalation = " ".join(str(doc.get("escalation", {}).get("text", "")).split())
         self.rules: dict[tuple[Rail, Scenario], TatRule] = {}
+        self.inherits: TatRule | None = None  # off-us wallet payments: the row of the rail they rode on applies
         for r in doc["rules"]:
+            if r.get("inherits") == "rode_on":
+                self.inherits = TatRule(str(r["id"]), Rail(r["rail"]), DEFAULT_SCENARIO[Rail(r["rail"])], 0, 0, "", "",
+                                        str(r["citation"]), str(r["source"]))
+                continue
+            if r.get("t") != "calendar_date":
+                raise ValueError(f"{r['id']}: T must be the calendar date of the payment (t: calendar_date)")
             rule = TatRule(str(r["id"]), Rail(r["rail"]), Scenario(r["scenario"]), int(r["tat_days"]),
                            int(r["compensation_per_day"]), str(r["obligated_party"]), str(r["expected_action"]),
-                           str(r["citation"]))
+                           str(r["citation"]), str(r["source"]))
             key = (rule.rail, rule.scenario)
             if key in self.rules:
                 raise ValueError(f"duplicate turnaround rule for {key}")
@@ -51,15 +57,36 @@ class TatTable:
     def today(self, now: datetime | None = None) -> date:
         return (now or datetime.now(self.tz)).astimezone(self.tz).date()
 
+    def day_of(self, at: str) -> date | None:
+        """The calendar date in India of a time in a source file. A time without a zone is taken as Indian time."""
+        try:
+            when = datetime.fromisoformat(at.replace("Z", "+00:00")) if at else None
+        except ValueError:
+            return None
+        if when is None:
+            return None
+        return self.today(when) if when.tzinfo else when.date()
+
+    def rule(self, rail: Rail, scenario: Scenario, rode_on: Rail | None = None) -> TatRule | None:
+        """The row for this failure. An off-us wallet payment has the row of the rail it rode on, and none while nobody
+        knows which that was."""
+        top = self.inherits
+        if top is None or rail is not top.rail:
+            return self.rules.get((rail, scenario))
+        base = self.rules.get((rode_on, scenario)) if rode_on else None
+        return replace(base, id=f"{top.id}/{base.id}", citation=f"{top.citation}; {base.citation}",
+                       source=f"{top.source}; {base.source}") if base else None
+
     def deadline(self, rail: Rail, scenario: Scenario, txn_date: date, *, resolved_on: date | None = None,
-                 now: datetime | None = None) -> Deadline | None:
-        rule = self.rules.get((rail, scenario))
+                 now: datetime | None = None, rode_on: Rail | None = None) -> Deadline | None:
+        rule = self.rule(rail, scenario, rode_on)
         if rule is None:
             return None
         due = txn_date + timedelta(days=rule.tat_days)
         ref_day = resolved_on or self.today(now)
         late = max(0, (ref_day - due).days)
-        return Deadline(rule_id=rule.id, citation=f"{self.title}, {rule.citation}", reference=self.reference,
-                        due=due, days_left=(due - self.today(now)).days, days_late=late,
+        return Deadline(rule_id=rule.id, citation=f"{self.title}, {rule.citation}", reference=rule.source,
+                        t=txn_date, tat_days=rule.tat_days, due=due,
+                        days_left=(due - self.today(now)).days, days_late=late,
                         compensation_per_day=rule.compensation_per_day,
                         compensation_due=late * rule.compensation_per_day, obligated_party=rule.obligated_party)

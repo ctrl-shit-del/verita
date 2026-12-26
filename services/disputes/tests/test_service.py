@@ -276,3 +276,19 @@ def test_compensation_counts_days_until_the_money_moved_not_until_someone_checke
     done = world.disputes.get(case.case_id)
     assert done.resolved_on == moved_on
     assert [c["amount_rupees"] for c in world.dispute_ops.credits.values()] == [400]  # not 700
+
+
+def test_a_wallet_payment_takes_the_rail_from_the_ledger(world: Any) -> None:
+    world.disputes.sources.load("ledger_wallet.csv", (
+        b"txn_id,utr,customer_id,amount,status,posted_at,rail,rode_on\n"
+        b"W1,WAL1,cust_asha,80.00,DEBIT,2026-12-24T19:30:00Z,ppi_off_us,imps\n"
+        b"W2,WAL2,cust_asha,80.00,DEBIT,2026-12-24T10:00:00+05:30,ppi_off_us,"))
+    case = open_case(world, "WAL1", rail=Rail.PPI_OFF_US)
+    assert case.rode_on is Rail.IMPS and case.deadline.rule_id == "DPCP-PPI-OFF-US/DPCP-IMPS"
+    assert str(case.txn_date) == "2026-12-25" and str(case.deadline.due) == "2026-12-26"  # 01:00 on the 25th in India
+    assert open_case(world, "WAL2", rail=Rail.PPI_OFF_US).deadline is None
+    told = open_case(world, "WAL2", ref="m2", rail=Rail.PPI_OFF_US)
+    assert told.deadline is None
+    known = world.disputes.intake(Complaint(channel="branch", reference="b"), utr="WAL2", rail=Rail.PPI_OFF_US,
+                                  rode_on=Rail.UPI_P2P)
+    assert known.deadline.rule_id == "DPCP-PPI-OFF-US/DPCP-UPI-P2P"

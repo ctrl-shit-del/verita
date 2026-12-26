@@ -29,7 +29,6 @@ from .models import (
     Rail,
     Recommendation,
     Scenario,
-    SourceRecord,
 )
 from .notices import Notices
 from .portals import DisputePortal, PortalCase
@@ -91,9 +90,9 @@ class DisputeService:
 
     # ---- intake -----------------------------------------------------------------------
     def intake(self, complaint: Complaint, *, utr: str, rail: Rail, scenario: Scenario | None = None,
-               txn_date: date | None = None, rrn: str = "") -> Case:
+               txn_date: date | None = None, rrn: str = "", rode_on: Rail | None = None) -> Case:
         """Open a case, or join the one there is for the same payment, whichever of its references that was opened
-        with."""
+        with. `rode_on` says which system carried an off-us wallet payment, unless the ledger does (column rode_on)."""
         utr, rrn = utr.strip().upper(), rrn.strip().upper()
         utr = utr or rrn
         if not utr:
@@ -103,7 +102,7 @@ class DisputeService:
             if case is None:
                 case_id = "DSP-" + hashlib.sha256(f"{self.tenant_id}:{utr}".encode()).hexdigest()[:10].upper()
                 case = Case(case_id=case_id, tenant_id=self.tenant_id, utr=utr, rrn=rrn, rail=rail,
-                            scenario=scenario or DEFAULT_SCENARIO[rail], txn_date=txn_date,
+                            rode_on=rode_on, scenario=scenario or DEFAULT_SCENARIO[rode_on or rail], txn_date=txn_date,
                             customer_id=complaint.customer_id)
                 case.log("opened", channel=complaint.channel, reference=complaint.reference)
             elif any(c.channel == complaint.channel and c.reference == complaint.reference for c in case.complaints):
@@ -112,6 +111,7 @@ class DisputeService:
                 case.log("complaint_joined", channel=complaint.channel, reference=complaint.reference)
             case.complaints.append(complaint)
             case.customer_id = case.customer_id or complaint.customer_id
+            case.rode_on = case.rode_on or rode_on
             self.store.save(case)
         return self.refresh(case.case_id)
 
@@ -145,10 +145,11 @@ class DisputeService:
         debit = next((r for r in recon.records if r.source == "ledger" and r.status == "debited"), None)
         if debit is not None:
             case.amount_paise = debit.amount_paise
-            case.txn_date = case.txn_date or _date_of(debit)
+            case.txn_date = case.txn_date or self.tat.day_of(debit.at)
+            case.rode_on = case.rode_on or _rail(debit.raw.get("rode_on"))
         case.reconciliation = recon
         reversal = next((r for r in recon.records if r.source == "ledger" and r.status == "reversed"), None)
-        case.deadline = self._clock_for(case, _date_of(reversal) if reversal else None)
+        case.deadline = self._clock_for(case, self.tat.day_of(reversal.at) if reversal else None)
         previous = case.recommendation.action if case.recommendation else None
         case.recommendation = recommend(case)
         if case.recommendation.action is not previous:
@@ -163,7 +164,8 @@ class DisputeService:
         """The regulation's clock. A portal's own deadline can make it stricter, never looser, and never changes
         whether compensation is owed or how much."""
         now = self.clock()
-        dl = self.tat.deadline(case.rail, case.scenario, case.txn_date, now=now, resolved_on=resolved_on) \
+        dl = self.tat.deadline(case.rail, case.scenario, case.txn_date, now=now, resolved_on=resolved_on,
+                               rode_on=case.rode_on) \
             if case.txn_date else None
         waiting = [(p.due, p) for p in case.portal_cases if p.is_open and p.due]
         if not waiting:
@@ -550,9 +552,9 @@ class DisputeService:
         self.store.save(case)
 
 
-def _date_of(r: SourceRecord) -> date | None:
+def _rail(name: Any) -> Rail | None:
     try:
-        return datetime.fromisoformat(r.at.replace("Z", "+00:00")).date() if r.at else None
+        return Rail(str(name).strip().lower())
     except ValueError:
         return None
 
