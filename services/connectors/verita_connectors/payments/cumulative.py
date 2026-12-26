@@ -44,7 +44,10 @@ def _paise(value: Any) -> int:
 
 class CumulativeFacts:
     """`provider_record` lists what the payment provider has refunded on a target, failed refunds left out. It must
-    raise when it can't tell: the request is then escalated, or blocked if it was about to run."""
+    raise when it can't tell: the request is then escalated, or blocked if it was about to run.
+
+    For the actions in `rules` this always answers, so a caller's `history` is never used. If `facts` knows nothing
+    about the request, the original amount is unknown and the policy escalates."""
 
     def __init__(self, facts: ContextProvider, requests: RequestStore, rules: Mapping[str, CumulativeRule],
                  provider_record: Mapping[str, Callable[[str], Iterable[PaidBack]]] | None = None) -> None:
@@ -54,8 +57,9 @@ class CumulativeFacts:
     def fresh_context(self, request: DecisionRequest) -> dict[str, Any] | None:
         base = self._facts.fresh_context(request)
         rule = self._rules.get(request.action)
-        if base is None or rule is None:
+        if rule is None:
             return base
+        base = base or {}  # returning None would let the caller's own figures through
         history = {k: v for k, v in (base.get("history") or {}).items() if k not in {rule.so_far, rule.remaining}}
         target = request.args.get(rule.target)
         if target is not None:

@@ -418,9 +418,9 @@ class Gateway:
         if state in HOLDING_STATES:
             record.exclusive_key = target
         elif target and (held := self._held(req, target)) is not None:
-            return self._repeat(req, decision, held)
+            return self._repeat(req, decision, held, facts)
         if (holder := self._create(record)) is not None:
-            return self._repeat(req, decision, holder)
+            return self._repeat(req, decision, holder, facts)
         self._evidence.append(req.tenant_id, "decision", req.request_id, {
             "decision": decision.model_dump(mode="json"),
             "args": req.args,
@@ -455,11 +455,13 @@ class Gateway:
                 return holder
         raise GatewayError("the target is busy; try again")
 
-    def _repeat(self, req: DecisionRequest, decision: Decision, holder: RequestRecord) -> DecisionOutcome:
+    def _repeat(self, req: DecisionRequest, decision: Decision, holder: RequestRecord,
+                facts: _Facts) -> DecisionOutcome:
         holder_id = holder.request.request_id
         self._evidence.append(req.tenant_id, "repeat_refused", holder_id, {
             "action": req.action, "args": req.args, "channel": req.channel, "subject": req.subject,
-            "requested_by": req.requested_by, "open_state": holder.state.value})
+            "requested_by": req.requested_by, "open_state": holder.state.value,
+            "context_disagrees": facts.disagree})
         waiting_for_code = holder.state is RequestState.AWAITING_STEP_UP
         return DecisionOutcome(repeat=True, state=holder.state, token=None, decision=decision.model_copy(update={
             "request_id": holder_id, "tier": Tier.ESCALATE, "matched_clause": None, "rationale": _REPEAT_RATIONALE,

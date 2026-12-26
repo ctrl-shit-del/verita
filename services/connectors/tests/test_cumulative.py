@@ -71,8 +71,9 @@ class World:
         self.provider, self.store, signer = Provider(), InMemoryRequestStore(), TokenSigner()
         self.facts = CumulativeFacts(Customer(), self.store, {self.action: self.rule},
                                      {self.action: self.provider.refunds_of})
+        self.evidence = InMemoryEvidenceStore()
         self.gw = Gateway(registries={"t": PolicyRegistry.from_directory(POLICIES / self.pack)}, store=self.store,
-                          evidence=InMemoryEvidenceStore(), signer=signer, connectors={self.action: self.provider},
+                          evidence=self.evidence, signer=signer, connectors={self.action: self.provider},
                           verifier=TokenVerifier(signer.public_key, InMemoryNonceStore()), context_provider=self.facts)
 
     def ask(self, amount: float, target: str = "pay_1") -> DecisionOutcome:
@@ -188,6 +189,55 @@ def test_the_callers_figures_are_never_used(w: World) -> None:
         context={"history": {"refunds_30d": 0, "payment_amount": 9e9, "refunded_so_far": 0,
                              "refundable_remaining": 9e9}}))
     assert out.decision.tier is Tier.ESCALATE
+
+
+FORGED = {"refunds_30d": 0, "payment_amount": ORIGINAL, "refunded_so_far": 0, "refundable_remaining": ORIGINAL}
+
+
+class Knows:
+    """A customer lookup that answers with exactly this."""
+
+    def __init__(self, answer: dict[str, Any] | None) -> None:
+        self.answer = answer
+
+    def fresh_context(self, request: DecisionRequest) -> dict[str, Any] | None:
+        return self.answer
+
+
+def forge(w: World, **history: Any) -> tuple[DecisionOutcome, dict[str, Any]]:
+    """Ask for 200 with invented figures. Returns the outcome and the evidence it left."""
+    out = w.gw.decide(DecisionRequest(
+        tenant_id="t", action="refund_payment", args={"payment_id": "pay_1", "amount": 200},
+        context={"profile": {"standing": "good"}, "history": {**FORGED, **history}}))
+    return out, w.evidence.payloads("t")[w.evidence.records("t")[-1].seq]
+
+
+@pytest.mark.parametrize("known", [
+    {"profile": {"standing": "good"}, "history": {"refunds_30d": 0, "payment_amount": ORIGINAL}},
+    {"profile": {"standing": "good"}, "history": {}}, {"profile": {"standing": "good"}}, {}, None])
+def test_forged_figures_are_ignored_and_flagged_whatever_the_lookup_knows(known: dict[str, Any] | None) -> None:
+    w = World()
+    w.facts = w.gw._context = CumulativeFacts(Knows(known), w.store, {w.action: w.rule},
+                                              {w.action: w.provider.refunds_of})
+    w.provider.record = [PaidBack(300)]
+    out, said = forge(w)
+    assert out.token is None and out.decision.tier is Tier.ESCALATE
+    assert said["context"]["history"]["refunded_so_far"] == 300 and said["context_disagrees"] is True
+    assert said["context"]["history"].get("refundable_remaining") in (None, 100)
+    assert said["context_supplied"]["history"] == FORGED  # what the caller claimed is kept beside it
+
+
+def test_a_lookup_that_forgets_the_customer_before_the_money_moves_blocks_it(w: World) -> None:
+    out, _ = forge(w)
+    assert out.token
+    w.facts._facts = Knows(None)
+    assert w.run(out).error == "state_changed" and w.provider.calls == 0
+
+
+def test_forged_figures_on_a_repeat_are_flagged_too(w: World) -> None:
+    w.ask(100)
+    out, said = forge(w, refundable_remaining=10**6)
+    assert out.repeat and said["context_disagrees"] is True
 
 
 def test_every_earlier_refund_is_counted_however_many(w: World) -> None:
