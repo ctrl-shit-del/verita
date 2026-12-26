@@ -20,12 +20,13 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 import httpx
 
-from verita_gateway import ExecutionResult, NotSent, ProviderCheck
+from verita_gateway import ExecutionResult, NotSent, PaidBack, ProviderCheck
 
 from ..transport import NOT_SENT_ERRORS, TRANSPORT_ERRORS, refused
 
@@ -65,7 +66,8 @@ class RazorpayRefundConnector:
 
     def __init__(self, key_id: str, key_secret: str, *, base_url: str = API_BASE, client: httpx.Client | None = None,
                  speed: str = "optimum", max_attempts: int = 3, sleep: Callable[[float], None] = time.sleep,
-                 timeout: float = 15.0) -> None:
+                 timeout: float = 15.0, settlement_window: timedelta = timedelta(hours=48)) -> None:
+        self.settlement_window = settlement_window  # after this, "no refund found" is worth telling the reviewers
         self._base = base_url.rstrip("/")
         self._client = client or httpx.Client(timeout=timeout)
         token = base64.b64encode(f"{key_id}:{key_secret}".encode()).decode()
@@ -153,6 +155,25 @@ class RazorpayRefundConnector:
         if len(items) >= _PAGE:
             return ProviderCheck(found=None, detail="too many refunds on this payment to be sure")
         return ProviderCheck(found=False, detail="no refund with this request's key")
+
+    def paid_back(self, action: str, payment_id: str) -> list[PaidBack]:
+        """Every refund Razorpay has for a payment, except failed ones. Raises when the list can't be read in full."""
+        if action != "refund_payment" or not re.fullmatch(r"pay_[A-Za-z0-9]+", payment_id):
+            return []  # no such payment there
+        resp = self._client.get(f"{self._base}/v1/payments/{payment_id}/refunds", params={"count": _PAGE},
+                                headers={"Authorization": self._auth})
+        if resp.status_code != 200:
+            raise RazorpayError(f"could not list refunds: http {resp.status_code}")
+        items = resp.json()["items"]
+        if len(items) >= _PAGE:
+            raise RazorpayError("too many refunds on this payment to be sure")
+        out = []
+        for r in items:
+            if r.get("status") != "failed":
+                notes = r.get("notes")
+                key = notes.get("verita_request") if isinstance(notes, dict) else None
+                out.append(PaidBack(from_paise(int(r["amount"])), key))
+        return out
 
 
 # ---- webhooks ----------------------------------------------------------------------------

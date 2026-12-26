@@ -57,6 +57,7 @@
         {%- elif check.found is none %}The provider couldn't answer ({{ check.detail }}).
         {%- elif check.found %}The provider has it: {{ check.reference }}. Confirm below.
         {%- else %}The provider has no completed record of it ({{ check.detail }}). Confirm below.{% endif %}</p>{% endif %}
+      {% if b.suggested and not (check and check.found) %}<p class="note"><strong>Suggested: it did not happen.</strong> The provider still had no record of it after its settlement window. Confirm below; the provider is asked again when you do.</p>{% endif %}
       {% if first_by %}<p class="note warn">{{ first_by }} recorded that it did not happen. A second person has to confirm.</p>
       {% elif second %}<p class="note">Above the approval limit: "it did not happen" needs a second person.</p>{% endif %}
       <form method="post" action="{{ base }}/requests/{{ b.request_id }}/reconcile" class="sep">
@@ -64,7 +65,7 @@
         <label for="outcome">Outcome</label>
         <select id="outcome" name="outcome" required><option value="">Choose</option>
           <option value="happened"{% if check and check.found %} selected{% endif %}>It happened</option>
-          {% if not over_limit %}<option value="did_not_happen"{% if check and check.found is false %} selected{% endif %}>It did not happen</option>{% endif %}</select>
+          {% if not over_limit %}<option value="did_not_happen"{% if (check and check.found is false) or (b.suggested and not check) %} selected{% endif %}>It did not happen</option>{% endif %}</select>
         {% if over_limit %}<p class="note warn">You can't record that it did not happen. {{ over_limit }}</p>{% endif %}
         <label for="ref">Provider reference</label>
         <input id="ref" name="reference" value="{{ check.reference if check and check.found and check.reference else '' }}" placeholder="Required if it happened">
@@ -73,6 +74,9 @@
           {% for k, v in reconcile_codes.items() %}<option value="{{ k }}">{{ v }}</option>{% endfor %}</select>
         <label for="cnote">Note</label>
         <textarea id="cnote" name="note" rows="2" placeholder="Optional unless 'Other'"></textarea>
+        {% if can_break_glass and (second or first_by) and not over_limit %}
+        <label><input type="checkbox" class="check" name="break_glass" value="1"> Break glass: close "it did not happen" without a second person</label>
+        <p class="note warn">No other reviewer can confirm this. Closing it alone is flagged in evidence and on the Controls page.</p>{% endif %}
         <button class="primary">Record outcome</button>
       </form>
       {% endif %}

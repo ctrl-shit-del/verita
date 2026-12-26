@@ -22,15 +22,19 @@ from __future__ import annotations
 import contextlib
 import math
 import threading
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, Protocol
 
+from .approvers import ApproverBook
+from .approvers import person as _person
+from .cumulative import with_cumulative
 from .evidence import EvidenceStore
 from .governance import GovernanceStore, InMemoryGovernanceStore, PublishedPolicy
 from .models import (
     HOLDING_STATES,
+    MONEY_CLASSES,
     Decision,
     DecisionRequest,
     ExecutionResult,
@@ -72,9 +76,19 @@ class ApprovalRefused(GatewayError):
 
 class Connector(Protocol):
     """May also offer `check(action, args, idempotency_key) -> ProviderCheck | None`: a read that says whether that
-    attempt happened, or None if there is nothing to ask. Closing a reconciliation uses it."""
+    attempt happened, or None if there is nothing to ask. Closing a reconciliation uses it.
+
+    And `paid_back(action, target) -> Iterable[PaidBack]`: what the provider has already paid back on a target, failed
+    ones left out, for policies with a `cumulative` rule. It must raise when it can't tell.
+
+    And `settlement_window: timedelta` (default 48 hours): how long after the call the provider may still show it.
+    After that, "no record of it" is worth suggesting to the reviewers as "it did not happen"."""
 
     def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult: ...
+
+
+SETTLEMENT_WINDOW = timedelta(hours=48)
+ASK_AGAIN_AFTER = timedelta(hours=1)  # how often the sweeper repeats a question the provider hasn't settled
 
 
 class AsyncConnector(Protocol):
@@ -85,9 +99,10 @@ class ContextProvider(Protocol):
     def fresh_context(self, request: DecisionRequest) -> dict[str, Any] | None:
         """Read the facts the policy depends on: when a request is decided, and again right before a write.
 
-        Whatever top-level sections this returns replace the caller's; the caller's other sections are kept.
-        Return None when this provider has no source of its own for the action; the decision then stands
-        on the caller's context. Raising at decision time escalates the request.
+        Whatever top-level sections this returns replace the caller's. Raising at decision time escalates the request.
+        Return None when this provider has no source of its own for the action. An action with money at stake then
+        escalates, or is blocked if it was about to run. For any other action the caller's context stands, as do the
+        caller's sections this didn't return.
         """
 
 
@@ -112,6 +127,9 @@ class RequestStore(Protocol):
         """Insert a new request, atomically. If an open request holds the same exclusive key, insert nothing and
         return that one. Raises InvalidTransition if the request id was used before."""
 
+    def holder(self, tenant_id: str, exclusive_key: str) -> RequestRecord | None:
+        """The open request that holds this target."""
+
     def get(self, tenant_id: str, request_id: str) -> RequestRecord: ...
 
     def transition(self, tenant_id: str, request_id: str, allowed: set[RequestState],
@@ -120,6 +138,11 @@ class RequestStore(Protocol):
     def get_idempotent(self, tenant_id: str, key: str) -> tuple[str, ExecutionResult] | None: ...
 
     def put_idempotent(self, tenant_id: str, key: str, request_id: str, result: ExecutionResult) -> None: ...
+
+    def for_target(self, tenant_id: str, action: str, arg: str, value: str,
+                   states: Collection[RequestState]) -> list[RequestRecord]:
+        """Every request for this action whose argument has this value (ignoring case and surrounding spaces), however
+        many there are: callers add them up."""
 
     def list(self, tenant_id: str, states: set[RequestState] | None = None, limit: int = 200) -> list[RequestRecord]:
         ...
@@ -140,10 +163,18 @@ class InMemoryRequestStore:
         with self._lock:
             if (tenant_id, record.request.request_id) in self._records:
                 raise InvalidTransition(f"request id {record.request.request_id} was already used")
-            holder = next((r for (t, _), r in self._records.items() if key and t == tenant_id
-                           and r.exclusive_key == key and r.state in HOLDING_STATES), None)
+            holder = self._holder(tenant_id, key) if key else None
             if holder is None:
                 self._records[(tenant_id, record.request.request_id)] = record
+            return holder.model_copy(deep=True) if holder else None
+
+    def _holder(self, tenant_id: str, key: str) -> RequestRecord | None:
+        return next((r for (t, _), r in self._records.items() if t == tenant_id
+                     and r.exclusive_key == key and r.state in HOLDING_STATES), None)
+
+    def holder(self, tenant_id: str, exclusive_key: str) -> RequestRecord | None:
+        with self._lock:
+            holder = self._holder(tenant_id, exclusive_key)
             return holder.model_copy(deep=True) if holder else None
 
     def get(self, tenant_id: str, request_id: str) -> RequestRecord:
@@ -170,6 +201,14 @@ class InMemoryRequestStore:
     def put_idempotent(self, tenant_id: str, key: str, request_id: str, result: ExecutionResult) -> None:
         with self._lock:
             self._idem.setdefault((tenant_id, key), (request_id, result))
+
+    def for_target(self, tenant_id: str, action: str, arg: str, value: str,
+                   states: Collection[RequestState]) -> list[RequestRecord]:
+        with self._lock:
+            rows = [r for (t, _), r in self._records.items()
+                    if t == tenant_id and r.request.action == action and r.state in states]
+        return [r.model_copy(deep=True) for r in rows
+                if str(r.request.args.get(arg)).strip().casefold() == value.strip().casefold()]
 
     def list(self, tenant_id: str, states: set[RequestState] | None = None, limit: int = 200) -> list[RequestRecord]:
         rows = [r for (t, _), r in self._records.items() if t == tenant_id and (states is None or r.state in states)]
@@ -203,13 +242,11 @@ def _outcome_of(exc: BaseException) -> ExecutionResult:
     return ExecutionResult(ok=False, error=f"connector_error: {type(exc).__name__}", outcome_unknown=True)
 
 
-def _person(principal: str) -> str:
-    """Identity providers don't agree on the case of an email address; Maya@x and maya@x are one person."""
-    return principal.strip().casefold()
-
-
 def _unavailable(cause: str) -> ExecutionResult:
     return ExecutionResult(ok=False, error="fresh check unavailable", detail={"cause": cause})
+
+
+NO_VERIFIED_FACTS = "no verified facts"
 
 
 @dataclass
@@ -218,12 +255,15 @@ class _Facts:
     supplied: dict[str, Any]
     derived: dict[str, Any] | None = None
     error: str | None = None
+    trusted: bool = False  # money, and at least some of `used` is only the caller's word
+    ignored: list[str] = field(default_factory=list)  # sections the caller sent that a money action may not use
+    filled: list[str] = field(default_factory=list)  # sections a money action took from the caller, on trust
 
     @property
     def caller_only(self) -> dict[str, Any]:
         if self.derived is None or self.error:
             return {}  # nothing to combine with: a later re-check uses the provider's facts alone
-        return {k: v for k, v in self.supplied.items() if k not in self.derived}
+        return {k: v for k, v in self.supplied.items() if k not in self.derived and k not in self.ignored}
 
     @property
     def disagree(self) -> bool:
@@ -260,13 +300,13 @@ class Gateway:
         governance: GovernanceStore | None = None,
         stall_after: timedelta = timedelta(minutes=10),  # must be longer than any connector call can take
         step_up_ttl: timedelta = timedelta(hours=1),  # an unanswered verification stops holding its target
-        approval_limits: Mapping[str, float] | None = None,  # approver -> most rupees they may approve
+        approval_limits: Mapping[str, float] | None = None,  # first limits, until a version is stored
         reconcile_limit: float | None = None,  # above this, "it did not happen" takes two people; default: lowest limit
     ) -> None:
-        self._limits = {_person(who): float(cap) for who, cap in (approval_limits or {}).items()}
-        if not all(math.isfinite(c) and c >= 0 for c in (*self._limits.values(), reconcile_limit or 0)):
-            raise ValueError("approval limits must be zero or more")
-        self._reconcile_limit = min(self._limits.values(), default=None) if reconcile_limit is None else reconcile_limit
+        if reconcile_limit is not None and not (math.isfinite(reconcile_limit) and reconcile_limit >= 0):
+            raise ValueError("the reconcile limit must be zero or more")
+        self.approvers = ApproverBook(lambda: self._governance, evidence, approval_limits)
+        self._reconcile_limit = reconcile_limit
         self._stall_after = stall_after
         self._step_up_ttl = step_up_ttl
         self._base = registries  # policies loaded from files at startup
@@ -330,24 +370,49 @@ class Gateway:
         return registry.get(action) if registry else None
 
     # ---- decide ------------------------------------------------------------------
-    def _facts(self, req: DecisionRequest) -> _Facts:
-        """The provider's facts win over the caller's, so a forged fact never reaches the policy."""
-        if self._context is None:
-            return _Facts(used=req.context, supplied=req.context)
+    def _facts(self, req: DecisionRequest, compiled: CompiledPolicy | None,
+               said: dict[str, Any] | None = None) -> _Facts:
+        """The provider's facts win over the caller's, so a forged fact never reaches the policy.
+
+        For an action with money at stake the caller's word isn't enough. Without facts from a provider it escalates,
+        unless the tenant has no provider and has chosen to trust its callers. A provider that has nothing to say is
+        never filled in from the caller, whatever the tenant chose. `said` is what the caller claims, if that isn't
+        the request's context.
+        """
+        said = req.context if said is None else said
         try:
-            derived = self._context.fresh_context(req)
+            derived = self._context.fresh_context(req) if self._context is not None else None
         except Exception as exc:
-            return _Facts(used={}, supplied=req.context, error=type(exc).__name__)
-        if derived is None:
-            return _Facts(used=req.context, supplied=req.context)
-        return _Facts(used={**req.context, **derived}, supplied=req.context, derived=derived)
+            return _Facts(used={}, supplied=said, error=type(exc).__name__, ignored=sorted(said))
+        if compiled is None or not compiled.needs_amount:
+            return _Facts(used={**said, **(derived or {})}, supplied=said, derived=derived)
+        trust = self._trusts_callers(req.tenant_id)
+        if derived is None and (self._context is not None or not trust):
+            return _Facts(used={}, supplied=said, error=NO_VERIFIED_FACTS, ignored=sorted(said))
+        extra = sorted(set(said) - set(derived or {}))
+        used = {**said, **(derived or {})} if trust else dict(derived or {})
+        ask = getattr(self._connectors.get(req.action), "paid_back", None)
+        try:
+            used = with_cumulative(used, req, compiled.action, self._store, ask)
+        except Exception as exc:
+            return _Facts(used={}, supplied=said, error=type(exc).__name__, ignored=sorted(said))
+        if derived is not None:  # what the caller's claims are compared with
+            derived = {k: v for k, v in used.items() if not trust or k in derived}
+        return _Facts(used=used, supplied=said, derived=derived, trusted=trust and (derived is None or bool(extra)),
+                      ignored=[] if trust else extra, filled=extra if trust else [])
+
+    def _trusts_callers(self, tenant_id: str) -> bool:
+        try:
+            return self.approvers.settings(tenant_id).trust_caller_facts
+        except Exception:
+            return False
 
     def decide(self, req: DecisionRequest) -> DecisionOutcome:
-        facts = self._facts(req)
         try:
             compiled = self._compiled(req.tenant_id, req.action)
         except Exception:
             compiled = None
+        facts = self._facts(req, compiled)
         ahash = args_hash(req.args)
 
         if compiled is None:
@@ -370,7 +435,9 @@ class Gateway:
                 rationale += " Kill switch is on for this action; escalated."
             if facts.error:
                 tier = Tier.ESCALATE
-                rationale = "The facts for this action could not be read; escalated."
+                rationale = ("Nothing verified the facts for this action; escalated."
+                             if facts.error == NO_VERIFIED_FACTS
+                             else "The facts for this action could not be read; escalated.")
             message = result.message if tier == Tier.AUTO and result.message else GENERIC_MESSAGES.get(tier, "")
             p = compiled.policy
             decision = Decision(
@@ -385,11 +452,14 @@ class Gateway:
 
         state = _STATE_FOR_TIER[decision.tier]
         record = RequestRecord(request=req.model_copy(update={"context": facts.used}), decision=decision, state=state,
-                               caller_facts=facts.caller_only)
-        if compiled is not None and state in HOLDING_STATES:
-            record.exclusive_key = compiled.action.exclusive_key(req.args)
+                               caller_facts=facts.caller_only, caller_facts_trusted=facts.trusted)
+        target = compiled.action.exclusive_key(req.args) if compiled is not None else None
+        if state in HOLDING_STATES:
+            record.exclusive_key = target
+        elif target and (held := self._held(req, target)) is not None:
+            return self._repeat(req, decision, held, facts)
         if (holder := self._create(record)) is not None:
-            return self._repeat(req, decision, holder)
+            return self._repeat(req, decision, holder, facts)
         self._evidence.append(req.tenant_id, "decision", req.request_id, {
             "decision": decision.model_dump(mode="json"),
             "args": req.args,
@@ -397,12 +467,24 @@ class Gateway:
             "context_supplied": facts.supplied,
             "context_derived": facts.derived,
             "context_disagrees": facts.disagree,
+            "caller_facts_trusted": facts.trusted,
+            "caller_facts_used": facts.filled,
+            "caller_facts_ignored": facts.ignored,
             "channel": req.channel,
             "subject": req.subject,
             "trust_signals": req.trust_signals,
         })
         token = self._issue(decision) if state is RequestState.AUTHORIZED else None
         return DecisionOutcome(decision=decision, state=state, token=token)
+
+    def _held(self, req: DecisionRequest, target: str) -> RequestRecord | None:
+        """The same person's open request for this target. An escalated request holds nothing itself, but its sender
+        should hear about the open one, which may be the very reason it escalates."""
+        holder = self._store.holder(req.tenant_id, target)
+        if holder is None or holder.request.subject != req.subject:
+            return None
+        holder = self._settle_if_stalled(holder)
+        return holder if holder.state in HOLDING_STATES else None
 
     def _create(self, record: RequestRecord) -> RequestRecord | None:
         """Store a new request, or return the open one that already holds its target."""
@@ -415,11 +497,14 @@ class Gateway:
                 return holder
         raise GatewayError("the target is busy; try again")
 
-    def _repeat(self, req: DecisionRequest, decision: Decision, holder: RequestRecord) -> DecisionOutcome:
+    def _repeat(self, req: DecisionRequest, decision: Decision, holder: RequestRecord,
+                facts: _Facts) -> DecisionOutcome:
         holder_id = holder.request.request_id
         self._evidence.append(req.tenant_id, "repeat_refused", holder_id, {
             "action": req.action, "args": req.args, "channel": req.channel, "subject": req.subject,
-            "requested_by": req.requested_by, "open_state": holder.state.value})
+            "requested_by": req.requested_by, "open_state": holder.state.value,
+            "context_disagrees": facts.disagree, "caller_facts_ignored": facts.ignored,
+            "caller_facts_used": facts.filled})
         waiting_for_code = holder.state is RequestState.AWAITING_STEP_UP
         return DecisionOutcome(repeat=True, state=holder.state, token=None, decision=decision.model_copy(update={
             "request_id": holder_id, "tier": Tier.ESCALATE, "matched_clause": None, "rationale": _REPEAT_RATIONALE,
@@ -452,7 +537,10 @@ class Gateway:
 
     def approval_problem(self, tenant_id: str, request_id: str, approver: str) -> str | None:
         """Why this person's limit doesn't cover this request, or None. The only place limits are checked."""
-        cap = self._limits.get(_person(approver))
+        try:
+            cap = self.approvers.settings(tenant_id).limits.get(_person(approver))
+        except Exception:  # their limit is unknown, and so is everyone else's
+            return "Approval limits can't be read right now, so nobody can decide this. Try again shortly."
         if cap is None:
             return None
         amount, compiled = self._amount(self._store.get(tenant_id, request_id))
@@ -466,13 +554,38 @@ class Gateway:
 
     def needs_second_reviewer(self, tenant_id: str, request_id: str) -> bool:
         """"It did not happen" allows a second payment, so above the limit two people have to say it."""
-        if self._reconcile_limit is None:
+        limit = self._reconcile_limit
+        if limit is None:
+            try:
+                limit = min(self.approvers.settings(tenant_id).limits.values(), default=None)
+            except Exception:
+                return True
+        if limit is None:
             return False
         amount, compiled = self._amount(self._store.get(tenant_id, request_id))
         if amount is not None:
-            return amount > self._reconcile_limit
+            return amount > limit
         return compiled is None or compiled.needs_amount \
             or compiled.action.risk_class not in {RiskClass.READ, RiskClass.REVERSIBLE}
+
+    def break_glass_problem(self, tenant_id: str, request_id: str, reviewer: str) -> str | None:
+        """Why this person can't say "it did not happen" alone, or None. Only the tenant's break-glass approver can,
+        and only while no other known reviewer could confirm it."""
+        try:
+            named = self.approvers.settings(tenant_id).break_glass
+            known = self.approvers.reviewers(tenant_id)
+        except Exception:
+            return "The break-glass settings can't be read right now. Try again shortly."
+        me = _person(reviewer)
+        if not named or named != me:
+            return "You aren't this company's break-glass approver."
+        if me not in known:  # then nobody told us who the reviewers are, and there may well be a second one
+            return "The list of reviewers isn't known here, so a second person has to confirm."
+        requester = _person(self._store.get(tenant_id, request_id).request.requested_by or "")
+        others = sorted(p for p in known - {me, requester} if self.approval_problem(tenant_id, request_id, p) is None)
+        if others:
+            return f"{others[0]} can confirm this, so break-glass isn't allowed."
+        return None
 
     def _amount(self, rec: RequestRecord) -> tuple[float | None, CompiledPolicy | None]:
         try:
@@ -490,8 +603,7 @@ class Gateway:
         if current.state is RequestState.AWAITING_APPROVAL \
                 and (why := self.approval_problem(tenant_id, request_id, approver)):
             self._evidence.append(tenant_id, "approval_refused", request_id, {
-                "approver": approver, "reason": reason, "why": why, "limit": self._limits[_person(approver)],
-                "amount": self._amount(current)[0]})
+                "approver": approver, "reason": reason, "why": why, "amount": self._amount(current)[0]})
             raise ApprovalRefused(why)
         rec = self._store.transition(tenant_id, request_id, {RequestState.AWAITING_APPROVAL},
                                      RequestState.AUTHORIZED, approver=approver, approval_reason=reason)
@@ -512,7 +624,7 @@ class Gateway:
 
     def execute(self, tenant_id: str, request_id: str, *, token: str, idempotency_key: str,
                 connector: Connector | None = None) -> ExecutionResult:
-        started = self._begin(tenant_id, request_id, token, idempotency_key)
+        started = self._begin(tenant_id, request_id, token, idempotency_key, getattr(connector, "reported", None))
         if isinstance(started, ExecutionResult):
             return started
         rec = started
@@ -544,9 +656,10 @@ class Gateway:
             return result
         return self._complete(rec, idempotency_key, result)
 
-    def _begin(self, tenant_id: str, request_id: str, token: str,
-               idempotency_key: str) -> RequestRecord | ExecutionResult:
-        """All pre-write checks. Returns the record to execute, or a final result."""
+    def _begin(self, tenant_id: str, request_id: str, token: str, idempotency_key: str,
+               reported: ExecutionResult | None = None) -> RequestRecord | ExecutionResult:
+        """All pre-write checks. Returns the record to execute, or a final result. `reported`: the caller already ran
+        it. If a check fails then, it is too late to block, so a person looks at it and it still counts."""
         if not idempotency_key:
             raise GatewayError("idempotency key is required")
         prior = self._store.get_idempotent(tenant_id, idempotency_key)
@@ -582,16 +695,27 @@ class Gateway:
             if not isinstance(exc, Exception):
                 self._finish(rec, RequestState.BLOCKED, idempotency_key, blocked, "blocked")
                 raise
+        if reported is not None and (reported.ok or reported.outcome_unknown):
+            return self._finish(rec, RequestState.NEEDS_RECONCILIATION, idempotency_key, ExecutionResult(
+                ok=False, outcome_unknown=True, error=f"reported as done, but the check failed: {blocked.error}",
+                detail={**blocked.detail, "reported_reference": reported.reference}), "execution")
         return self._finish(rec, RequestState.BLOCKED, idempotency_key, blocked, "blocked")
 
     def _precheck(self, rec: RequestRecord) -> ExecutionResult | None:
         """A reason not to run after all, or None. Raising blocks the request too."""
         if self._is_killed(rec.request.tenant_id, rec.decision.action):
             return ExecutionResult(ok=False, error="kill_switch")
-        fresh = self._context.fresh_context(rec.request) if self._context is not None else None
-        if fresh is None:
+        req, compiled = rec.request, self._compiled(rec.request.tenant_id, rec.decision.action)
+        if compiled is None and rec.decision.risk_class in MONEY_CLASSES:
+            return _unavailable("no active policy")
+        # `request.context` holds the facts it was decided on: only without a provider are they all the caller's.
+        said = req.context if self._context is None else rec.caller_facts
+        facts = self._facts(req, compiled, said)
+        if facts.error:
+            return _unavailable(facts.error)
+        if facts.derived is None and not facts.trusted:
             return None
-        again = self.recheck(rec.request, {**rec.caller_facts, **fresh})
+        again = self.recheck(req, facts.used)
         if again <= rec.decision.tier:
             return None
         return ExecutionResult(ok=False, error="state_changed", detail={
@@ -645,26 +769,55 @@ class Gateway:
     # ---- reconciliation ------------------------------------------------------------
     def check_provider(self, tenant_id: str, request_id: str, *, by: str) -> ProviderCheck | None:
         """Ask the provider whether an unclear attempt happened. None: this connector can't be asked."""
-        rec = self._store.get(tenant_id, request_id)
+        found = self._ask_provider(self._store.get(tenant_id, request_id))
+        if found is not None:
+            self._evidence.append(tenant_id, "provider_checked", request_id, {"by": by, **found.model_dump()})
+        return found
+
+    def _ask_provider(self, rec: RequestRecord) -> ProviderCheck | None:
         ask = getattr(self._connectors.get(rec.decision.action), "check", None)
         if ask is None or not rec.idempotency_key:
             return None
         try:
             found: ProviderCheck | None = ask(rec.decision.action, rec.request.args, rec.idempotency_key)
+            return found
         except Exception as exc:
-            found = ProviderCheck(found=None, detail=f"check failed: {type(exc).__name__}")
-        if found is not None:
-            self._evidence.append(tenant_id, "provider_checked", request_id, {"by": by, **found.model_dump()})
-        return found
+            return ProviderCheck(found=None, detail=f"check failed: {type(exc).__name__}")
+
+    def suggest_outcomes(self, tenant_id: str) -> list[RequestRecord]:
+        """Where the provider's settlement window has passed and it has no record of an unclear attempt, suggest "it did
+        not happen". Only a hint: the request stays open, it doesn't count as anyone's opinion, and `reconcile` asks
+        the provider again and applies every rule. Reads from providers, never writes to them."""
+        now, out = utcnow(), []
+        for rec in self._store.list(tenant_id, {RequestState.NEEDS_RECONCILIATION}, limit=1000):
+            called = rec.connector_called_at or rec.updated_at
+            window = getattr(self._connectors.get(rec.decision.action), "settlement_window", SETTLEMENT_WINDOW)
+            if rec.suggested_at or now - called < window \
+                    or (rec.provider_asked_at and now - rec.provider_asked_at < ASK_AGAIN_AFTER):
+                continue
+            check = self._ask_provider(rec)
+            if check is None:
+                continue
+            seen: dict[str, Any] = {"provider_asked_at": now, "connector_called_at": called}
+            if check.found is False:
+                seen["suggested_at"] = now
+                self._evidence.append(tenant_id, "reconcile_suggested", rec.request.request_id, {
+                    "happened": False, "window_hours": window.total_seconds() / 3600, **check.model_dump()})
+            with contextlib.suppress(InvalidTransition):  # someone closed it meanwhile
+                after = self._store.transition(tenant_id, rec.request.request_id, {RequestState.NEEDS_RECONCILIATION},
+                                               RequestState.NEEDS_RECONCILIATION, **seen)
+                out += [after] if after.suggested_at else []
+        return out
 
     def reconcile(self, tenant_id: str, request_id: str, *, happened: bool, reviewer: str, reason: str,
-                  reference: str | None = None) -> RequestRecord:
+                  reference: str | None = None, break_glass: bool = False) -> RequestRecord:
         """A person records what really happened to a request whose outcome was unknown.
 
         The provider is asked again here, whatever the reviewer saw, and a contradiction is refused. "It did not
         happen" frees the target for a new request, so the reviewer's approval limit has to cover the amount. It also
         takes a second person above the reconcile limit, or when the provider should have been able to answer and
-        couldn't. Until then the request stays as it is.
+        couldn't. Until then the request stays as it is. `break_glass` closes it without that second person, if
+        `break_glass_problem` allows it; everything else still applies.
         """
         reason, reference = reason.strip(), (reference or "").strip()
         rec = self._store.get(tenant_id, request_id)
@@ -680,6 +833,8 @@ class Gateway:
 
         if rec.request.requested_by and _person(rec.request.requested_by) == _person(reviewer):
             raise refuse("you made this request, so someone else has to close it")
+        if break_glass and happened:
+            raise GatewayError("break-glass is only for recording that it did not happen")
         if not happened and (over := self.approval_problem(tenant_id, request_id, reviewer)):
             raise refuse(over, ApprovalRefused)
         if happened and not reference:
@@ -692,14 +847,24 @@ class Gateway:
                 raise refuse("the provider has a different reference for it")
         no_answer = check is not None and check.found is None
         if not happened and (no_answer or self.needs_second_reviewer(tenant_id, request_id)):
-            if rec.reconcile_first_by and _person(rec.reconcile_first_by) == _person(reviewer):
+            mine = rec.reconcile_first_by is not None and _person(rec.reconcile_first_by) == _person(reviewer)
+            alone = break_glass and (mine or rec.reconcile_first_by is None)
+            if alone and (problem := self.break_glass_problem(tenant_id, request_id, reviewer)):
+                raise refuse(problem, ApprovalRefused)
+            if mine and not alone:
                 raise GatewayError("you already recorded this; a second person has to confirm it")
-            if rec.reconcile_first_by is None:
+            if rec.reconcile_first_by is None and not alone:
                 self._evidence.append(tenant_id, "reconcile_proposed", request_id, said)
                 return self._store.transition(tenant_id, request_id, {RequestState.NEEDS_RECONCILIATION},
                                               RequestState.NEEDS_RECONCILIATION, reconcile_first_by=reviewer,
                                               reconcile_first_reason=reason)
-            said["first_reviewer"] = rec.reconcile_first_by
+            if alone:
+                said["break_glass"] = True
+                self._evidence.append(tenant_id, "break_glass_used", request_id, {
+                    "action": rec.decision.action, "reviewer": reviewer, "reason": reason,
+                    "amount": self._amount(rec)[0], "provider_answered": check is not None and not no_answer})
+            else:
+                said["first_reviewer"] = rec.reconcile_first_by
         result = (ExecutionResult(ok=True, reference=reference, detail={"reconciled_by": reviewer}) if happened
                   else ExecutionResult(ok=False, error="did not happen", detail={"reconciled_by": reviewer}))
         state = RequestState.EXECUTED if happened else RequestState.FAILED
@@ -762,6 +927,12 @@ class Gateway:
         return [payloads[r.seq] for r in self._evidence.records(tenant_id)
                 if r.kind == "policy_published" and r.seq in payloads and payloads[r.seq].get("action") == action]
 
+    def break_glass_uses(self, tenant_id: str) -> list[dict[str, Any]]:
+        """Every time someone closed a request alone, newest first (from evidence)."""
+        payloads = self._evidence.payloads(tenant_id)
+        return [{"request_id": r.request_id, "ts": r.ts, **payloads.get(r.seq, {})}
+                for r in reversed(self._evidence.records(tenant_id)) if r.kind == "break_glass_used"]
+
     def publish_policy(self, tenant_id: str, candidate: CompiledPolicy, *, proposer: str, approver: str,
                        reason: str, replay_summary: str) -> None:
         """Swap in a new policy version. Two different people, a reason and a replay are required."""
@@ -777,6 +948,8 @@ class Gateway:
             raise GatewayError("candidate is identical to the active policy")
         if current and current.policy.version == candidate.policy.version:
             raise GatewayError(f"bump the version: {current.policy.version} is already active")
+        if current and current.action.cumulative and not candidate.action.cumulative:
+            raise GatewayError("this version no longer adds up earlier amounts: keep the action's `cumulative` setting")
         p = candidate.policy
         source = candidate.source or ""
         if not source.strip():

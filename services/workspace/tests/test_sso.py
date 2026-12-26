@@ -10,6 +10,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
+from sandbox import TENANT
 from sandbox.stack import Stack, build_stack
 from verita_workspace.oidc_mock import build_app as build_idp
 
@@ -125,3 +126,16 @@ def test_key_login_can_be_turned_off() -> None:
     r = TestClient(st.app).post(f"{WS}/login", data={"key": "adm-ravi-dev"}, follow_redirects=False)
     assert r.status_code == 403
     assert 'name="key"' not in TestClient(st.app).get(f"{WS}/login").text
+
+
+def test_signing_in_makes_a_person_known_as_a_reviewer(st: Stack) -> None:
+    book = st.world.gateway.approvers
+    assert "ravi@acme.example" not in book.reviewers(TENANT)
+    sign_in(st, "ravi")
+    sign_in(st, "omar")  # refused, so not a reviewer
+    assert "ravi@acme.example" in book.reviewers(TENANT) and not any("omar" in p for p in book.reviewers(TENANT))
+
+
+def test_a_key_that_cannot_open_the_workspace_does_not_count_as_a_reviewer() -> None:
+    assert "maya@acme" in build_stack(sso=True).world.gateway.approvers.reviewers(TENANT)
+    assert build_stack(sso=True, key_login=False).world.gateway.approvers.reviewers(TENANT) == set()

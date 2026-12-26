@@ -11,7 +11,7 @@
     <thead><tr><th>Request</th><th>Customer</th><th>Action</th><th class="num">Amount</th><th>What we know</th><th>Since</th></tr></thead>
     <tbody>
     {% for b in unknown %}
-      <tr><td><a href="{{ base }}/requests/{{ b.request_id }}">{{ b.request_id }}</a></td><td>{{ b.customer }} <span class="muted">· {{ b.channel }}</span></td><td>{{ b.action }}</td><td class="num">{{ b.amount or '—' }}</td><td>{{ b.result or '—' }}</td><td>{{ b.age }}</td></tr>
+      <tr><td><a href="{{ base }}/requests/{{ b.request_id }}">{{ b.request_id }}</a></td><td>{{ b.customer }} <span class="muted">· {{ b.channel }}</span></td><td>{{ b.action }}</td><td class="num">{{ b.amount or '—' }}</td><td>{{ b.result or '—' }}{% if b.suggested %}<br><strong>Suggested: it did not happen</strong>{% endif %}</td><td>{{ b.age }}</td></tr>
     {% endfor %}
     </tbody>
   </table>

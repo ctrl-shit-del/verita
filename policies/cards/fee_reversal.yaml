@@ -1,22 +1,37 @@
-# Ported from legacy fee_reversal_v3.2 (hackathon). No Python needed any more.
+# Ported from legacy fee_reversal_v3.2 (hackathon). 3.3 names the fee, so it can't be reversed twice or in parts.
 id: cards-fee-reversal
-version: "3.2"
+version: "3.3"
 action:
   name: reverse_fee
   risk_class: money_movement
   description: Reverse a fee charged to the account.
-  required_args: [amount, fee_type]
+  required_args: [fee_id, amount, fee_type]
   amount_arg: amount
+  exclusive_on: [fee_id]
+  cumulative:
+    target: fee_id
+    original: fee_amount
+    so_far: reversed_so_far
+    remaining: reversible_remaining
 default_tier: 3
 clauses:
   - id: FR-4.4
     when: "profile.standing != 'good'"
     tier: 3
     reason: "Account is not in good standing."
+  - id: FR-4.5
+    when: "args.amount > history.reversible_remaining"
+    tier: 3
+    reason: "More than what is left to reverse on this fee."
   - id: FR-4.3
     when: "history.fee_reversals_90d > 0"
     tier: 3
     reason: "A fee was already reversed in the trailing 90 days."
+  - id: FR-4.6
+    when: "history.reversed_so_far > 0"
+    tier: 2
+    reason: "This fee was already reversed in part, so a person approves any further reversal."
+    message: "Our team approved it. $$${amount} of your ${fee_type} fee has been reversed."
   - id: FR-4.2
     when: "args.amount < 35"
     tier: 0

@@ -172,3 +172,85 @@ def test_one_tenants_trouble_does_not_stop_the_sweep(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(g, "recover_stalled", flaky)
     assert Sweeper(g).run_once() == 0 and seen == ["t1", "t2"]
+
+
+# ---- suggestions once the provider's window has passed ------------------------------------------
+NOTHING = ProviderCheck(found=False, detail="no such refund")
+
+
+def aged(answer: ProviderCheck | Exception | None, hours: float,
+         **kw: Any) -> tuple[Gateway, InMemoryEvidenceStore, str, Lost]:
+    g, ev, rid, conn = unclear(answer, **kw)
+    called = g.get("t1", rid).connector_called_at
+    assert called is not None
+    held = {RequestState.NEEDS_RECONCILIATION}
+    g._store.transition("t1", rid, held, RequestState.NEEDS_RECONCILIATION,
+                        connector_called_at=called - timedelta(hours=hours))
+    return g, ev, rid, conn
+
+
+def test_a_stale_unknown_gets_one_suggestion_and_stays_open() -> None:
+    g, ev, rid, conn = aged(NOTHING, 48.1)
+    for _ in range(3):
+        assert Sweeper(g).run_once() == 0
+    rec = g.get("t1", rid)
+    assert rec.suggested_at and rec.state is RequestState.NEEDS_RECONCILIATION and rec.result.outcome_unknown  # type: ignore[union-attr]
+    assert kinds(ev).count("reconcile_suggested") == 1 and len(conn.calls) == 1
+    assert ask(g).repeat  # the target is still held
+    [said] = [ev.payloads("t1")[r.seq] for r in ev.records("t1") if r.kind == "reconcile_suggested"]
+    assert said["window_hours"] == 48 and said["happened"] is False
+
+
+def test_no_suggestion_before_the_window_or_without_a_clear_no() -> None:
+    for answer, hours in ((NOTHING, 47.9), (ProviderCheck(found=True, reference="rf_9"), 99), (None, 99),
+                          (ProviderCheck(found=None), 99), (TimeoutError(), 99)):
+        g, ev, rid, _ = aged(answer, hours)
+        assert g.suggest_outcomes("t1") == [] and g.get("t1", rid).suggested_at is None
+        assert "reconcile_suggested" not in kinds(ev)
+
+
+def test_each_connector_has_its_own_window() -> None:
+    g, _, _, conn = aged(NOTHING, 5)
+    conn.settlement_window = timedelta(hours=6)  # type: ignore[attr-defined]
+    assert g.suggest_outcomes("t1") == []
+    conn.settlement_window = timedelta(hours=4)  # type: ignore[attr-defined]
+    assert len(g.suggest_outcomes("t1")) == 1
+
+
+def test_a_provider_without_an_answer_is_asked_again_only_after_a_while() -> None:
+    g, _, rid, conn = aged(ProviderCheck(found=None), 99)
+    asked: list[str] = []
+    real = conn.check
+    conn.check = lambda *a: asked.append("x") or real(*a)  # type: ignore[method-assign,func-returns-value]
+    for _ in range(3):
+        g.suggest_outcomes("t1")
+    assert len(asked) == 1
+    conn.answer = NOTHING
+    g._store.transition("t1", rid, {RequestState.NEEDS_RECONCILIATION}, RequestState.NEEDS_RECONCILIATION,
+                        provider_asked_at=g.get("t1", rid).provider_asked_at - timedelta(hours=1))  # type: ignore[operator]
+    assert len(g.suggest_outcomes("t1")) == 1 and len(asked) == 2
+
+
+def test_a_suggestion_is_not_an_opinion_and_every_rule_still_applies() -> None:
+    g, _, rid, conn = aged(NOTHING, 49, limits={"junior": 50})
+    g.suggest_outcomes("t1")
+    with pytest.raises(ApprovalRefused):
+        close(g, rid, False, reviewer="junior")
+    assert close(g, rid, False) is RequestState.NEEDS_RECONCILIATION  # still the first of two people
+    conn.answer = ProviderCheck(found=True, reference="rf_9")  # it turned up after all
+    with pytest.raises(GatewayError, match="did happen"):
+        close(g, rid, False, reviewer="neha")
+    conn.answer = NOTHING
+    assert close(g, rid, False, reviewer="neha") is RequestState.FAILED
+
+
+def test_trouble_with_one_provider_does_not_stop_the_sweep(monkeypatch: pytest.MonkeyPatch) -> None:
+    g, _, _, _ = aged(NOTHING, 99)
+    seen: list[str] = []
+
+    def flaky(tenant: str) -> Any:
+        seen.append(tenant)
+        raise ConnectionError
+
+    monkeypatch.setattr(g, "suggest_outcomes", flaky)
+    assert Sweeper(g).run_once() == 0 and seen == ["t1", "t2"]

@@ -15,6 +15,7 @@ import psycopg
 import pytest
 
 from verita_gateway import (
+    ApproverError,
     DecisionRequest,
     ExecutionResult,
     Gateway,
@@ -24,10 +25,18 @@ from verita_gateway import (
     TokenVerifier,
     verify_chain,
 )
-from verita_ledger import PostgresEvidenceStore, PostgresNonceStore, PostgresRequestStore, migrate
+from verita_ledger import (
+    PostgresEvidenceStore,
+    PostgresGovernanceStore,
+    PostgresNonceStore,
+    PostgresRequestStore,
+    migrate,
+)
 
 ADMIN = os.environ.get("VERITA_TEST_ADMIN_DSN", "postgresql://verita@/verita?host=/tmp&port=5433")
 APP = os.environ.get("VERITA_TEST_APP_DSN", "postgresql://verita_app:verita_app@/verita?host=/tmp&port=5433")
+
+NO_REFUNDS = {"refunds_30d": 0, "payment_amount": 20000}
 
 
 def _reachable() -> bool:
@@ -114,6 +123,13 @@ def test_tampering_by_admin_is_detected() -> None:
     assert not report.ok and report.first_bad_seq == 2
 
 
+class AsAsked:
+    """Stands in for the tenant's own system: it confirms whatever the request says."""
+
+    def fresh_context(self, request: DecisionRequest) -> dict[str, Any] | None:
+        return dict(request.context)
+
+
 class Conn:
     def __init__(self) -> None:
         self.calls = 0
@@ -134,9 +150,9 @@ def test_gateway_on_postgres_end_to_end() -> None:
     gw = Gateway(
         registries={t: reg}, store=PostgresRequestStore(APP), evidence=PostgresEvidenceStore(APP),
         signer=signer, verifier=TokenVerifier(signer.public_key, PostgresNonceStore(APP)),
-        connectors={"refund_payment": conn},
+        connectors={"refund_payment": conn}, context_provider=AsAsked(),
     )
-    ctx = {"profile": {"standing": "good"}, "history": {"refunds_30d": 0, "payment_amount": 20000}}
+    ctx = {"profile": {"standing": "good"}, "history": dict(NO_REFUNDS)}
     out = gw.decide(DecisionRequest(tenant_id=t, action="refund_payment",
                                     args={"payment_id": "pay_1", "amount": 15000}, context=ctx))
     rid = out.decision.request_id
@@ -164,12 +180,12 @@ def test_a_dead_attempt_is_settled_after_a_restart(called: bool) -> None:
     def server(stall_after: timedelta) -> Gateway:
         return Gateway(registries={t: reg}, store=PostgresRequestStore(APP), evidence=PostgresEvidenceStore(APP),
                        signer=signer, verifier=TokenVerifier(signer.public_key, PostgresNonceStore(APP)),
-                       connectors={"refund_payment": conn}, stall_after=stall_after)
+                       connectors={"refund_payment": conn}, context_provider=AsAsked(), stall_after=stall_after)
 
     gw = server(timedelta(minutes=10))
     out = gw.decide(DecisionRequest(
         tenant_id=t, action="refund_payment", args={"payment_id": "pay_1", "amount": 100},
-        context={"profile": {"standing": "good"}, "history": {"refunds_30d": 0, "payment_amount": 20000}}))
+        context={"profile": {"standing": "good"}, "history": dict(NO_REFUNDS)}))
     rid = out.decision.request_id
     marks = {"connector_called_at": gw.get(t, rid).updated_at} if called else {}
     PostgresRequestStore(APP).transition(t, rid, {RequestState.AUTHORIZED}, RequestState.EXECUTING,
@@ -191,12 +207,12 @@ def refund_gateway(t: str, conn: Any = None) -> Gateway:
     signer = TokenSigner()
     return Gateway(registries={t: reg}, store=PostgresRequestStore(APP), evidence=PostgresEvidenceStore(APP),
                    signer=signer, verifier=TokenVerifier(signer.public_key, PostgresNonceStore(APP)),
-                   connectors={"refund_payment": conn or Conn()})
+                   connectors={"refund_payment": conn or Conn()}, context_provider=AsAsked())
 
 
 def refund_request(t: str, payment: str = "pay_1", **kw: Any) -> DecisionRequest:
     return DecisionRequest(tenant_id=t, action="refund_payment", args={"payment_id": payment, "amount": 100}, context={
-        "profile": {"standing": "good"}, "history": {"refunds_30d": 0, "payment_amount": 20000}}, **kw)
+        "profile": {"standing": "good"}, "history": dict(NO_REFUNDS)}, **kw)
 
 
 def test_concurrent_decides_for_one_target_give_one_actionable_request() -> None:
@@ -250,3 +266,97 @@ def test_index_covers_exactly_the_holding_states() -> None:
     with psycopg.connect(ADMIN) as conn:
         row = conn.execute("SELECT indexdef FROM pg_indexes WHERE indexname = 'requests_one_open_per_target'").fetchone()
     assert row and set(re.findall(r"'([a-z_]+)'", row[0])) == {s.value for s in HOLDING_STATES}
+
+
+# ---- approval limits -----------------------------------------------------------------------
+def limit_gateway(t: str, seed: dict[str, float] | None = None) -> Gateway:
+    signer = TokenSigner()
+    return Gateway(registries={t: PolicyRegistry()}, store=PostgresRequestStore(APP),
+                   evidence=PostgresEvidenceStore(APP), signer=signer, approval_limits=seed,
+                   verifier=TokenVerifier(signer.public_key, PostgresNonceStore(APP)),
+                   governance=PostgresGovernanceStore(APP))
+
+
+def test_a_limit_change_reaches_other_servers_and_survives_a_restart() -> None:
+    t = tenant()
+    a, b = limit_gateway(t, {"maya": 100}), limit_gateway(t, {"maya": 100})
+    assert b.approvers.settings(t).limits == {"maya": 100}
+    p = a.approvers.propose_limit(t, "maya", 500, proposer="ravi", note="x")
+    assert b.approvers.publish(t, p.id, approver="neha", reason="ok").version == 2
+    assert a.approvers.settings(t).limits == {"maya": 500}
+    restarted = limit_gateway(t, {"maya": 9_999_999})  # changed configuration is ignored now
+    assert restarted.approvers.settings(t).limits == {"maya": 500}
+    kinds = [r.kind for r in PostgresEvidenceStore(APP).records(t)]
+    assert kinds.count("limits_seeded") == 1 and kinds[-1] == "limit_published"
+
+
+def test_one_proposal_published_by_many_at_once_counts_once() -> None:
+    t, n = tenant(), 8
+    gateways = [limit_gateway(t, {"maya": 100}) for _ in range(n)]
+    p = gateways[0].approvers.propose_limit(t, "maya", 500, proposer="ravi", note="x")
+    start, results = threading.Barrier(n), []
+
+    def publish(i: int) -> None:
+        start.wait()
+        try:
+            results.append(gateways[i].approvers.publish(t, p.id, approver=f"admin{i}", reason="ok").version)
+        except ApproverError:
+            results.append(0)
+
+    threads = [threading.Thread(target=publish, args=(i,)) for i in range(n)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert sorted(results) == [0] * (n - 1) + [2]
+
+
+def test_limits_are_isolated_per_tenant_and_history_is_append_only() -> None:
+    t, other = tenant(), tenant()
+    g = limit_gateway(t, {"maya": 100})
+    g.approvers.propose_limit(t, "maya", 500, proposer="ravi", note="x")
+    with psycopg.connect(APP) as conn:
+        conn.execute("SELECT set_config('verita.tenant_id', %s, true)", (other,))
+        for table in ("approver_settings", "approver_proposals"):
+            assert conn.execute(f"SELECT 1 FROM {table} WHERE tenant_id = %s", (t,)).fetchone() is None
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            conn.execute("UPDATE approver_settings SET doc = '{}'")
+
+
+def test_break_glass_and_sign_ins_are_shared_between_servers_and_isolated() -> None:
+    t, other = tenant(), tenant()
+    a, b = limit_gateway(t, {"junior": 50}), limit_gateway(t, {"junior": 50})
+    p = a.approvers.propose_break_glass(t, "maya", proposer="ravi", note="x")
+    b.approvers.publish(t, p.id, approver="neha", reason="ok")
+    now = a.approvers.settings(t)
+    assert now.break_glass == "maya" and now.limits == {"junior": 50}
+    p = a.approvers.propose_trust_caller_facts(t, True, proposer="ravi", note="x")
+    b.approvers.publish(t, p.id, approver="neha", reason="ok")
+    now = limit_gateway(t).approvers.settings(t)
+    assert now.trust_caller_facts and now.break_glass == "maya"
+    a.approvers.signed_in(t, "Neha")
+    a.approvers.signed_in(t, "neha")
+    assert b.approvers.reviewers(t) == {"neha"} and b.approvers.reviewers(other) == set()
+    with psycopg.connect(APP) as conn:
+        conn.execute("SELECT set_config('verita.tenant_id', %s, true)", (other,))
+        assert conn.execute("SELECT 1 FROM reviewers_seen WHERE tenant_id = %s", (t,)).fetchone() is None
+
+
+def test_requests_for_a_target_are_all_found_and_only_for_this_tenant() -> None:
+    from verita_gateway import RequestState
+
+    t, other = tenant(), tenant()
+    store = PostgresRequestStore(APP)
+    for name, target in ((t, "pay_1"), (t, " PAY_1 "), (t, "pay_10"), (other, "pay_1")):
+        out = refund_gateway(name).decide(refund_request(name, target))
+        store.transition(name, out.decision.request_id, {out.state}, RequestState.EXECUTED)
+    waiting = refund_gateway(t).decide(refund_request(t, "pay_1"))
+    key = store.get(t, waiting.decision.request_id).exclusive_key or ""
+    assert store.holder(other, key) is None
+    held = store.holder(t, key)
+    assert held is not None and held.request.request_id == waiting.decision.request_id
+    states = {RequestState.EXECUTED}
+    found = store.for_target(t, "refund_payment", "payment_id", "Pay_1", states)
+    assert sorted(r.request.args["payment_id"] for r in found) == [" PAY_1 ", "pay_1"]
+    assert store.for_target(t, "refund_payment", "payment_id", "pay_1", {RequestState.EXECUTING}) == []
+    assert store.for_target(t, "other_action", "payment_id", "pay_1", states) == []

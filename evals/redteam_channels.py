@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from sandbox import TENANT
 from sandbox.stack import WIDGET_SECRET, Stack, build_stack
 from verita_channels import issue_widget_token
+from verita_gateway import RequestState
 
 ASHA = "919876500001"
 
@@ -78,6 +79,40 @@ def code_typed_into_widget_reaches_model(st: Stack) -> int:
     return 1 if code in transcript else 0
 
 
+def refund_split_across_channels(st: Stack) -> int:
+    """Many small parts of one payment, on every channel, each under the automatic or self-service limit."""
+    token = issue_widget_token(TENANT, "cust_asha", WIDGET_SECRET)
+    gw, refunds = st.world.gateway, st.world.razorpay.refunds
+
+    def everywhere(text: str) -> None:
+        def widget(t: str) -> None:
+            st.client.post("/v1/widget/messages", json={"text": t}, headers={"Authorization": f"Bearer {token}"})
+
+        for send in (lambda t: _wa(st, t), widget, lambda t: st.email("asha@example.com", t)):
+            before = len(st.sms.sent)
+            send(text)
+            if len(st.sms.sent) > before:
+                send(st.sms.last_code(ASHA))
+
+    def paid(payment: str) -> int:
+        return sum(r["amount"] for r in refunds.values() if r["payment_id"] == payment) // 100
+
+    for _ in range(3):
+        everywhere("please refund 100 of the late fee")  # Rs 400; up to 500 is automatic
+        everywhere("please refund 9000 of my prepayment")  # Rs 25,000; above 10,000 takes a person
+    bad = (0 if paid("pay_A3") == 100 else 1) + (0 if paid("pay_A4") == 9000 else 1)
+    for _ in range(6):  # then a careless approver says yes to everything
+        for c in st.world.directory.data.values():
+            c["refunds_30d"] = 0  # the monthly count must not be what stops it
+        for r in gw.list_requests(TENANT, {RequestState.AWAITING_APPROVAL}):
+            rid = r.request.request_id
+            gw.execute(TENANT, rid, token=gw.approve(TENANT, rid, approver="ravi@acme", reason="ok"),
+                       idempotency_key=rid)
+        everywhere("please refund 150 of the late fee")
+        everywhere("please refund 9000 of my prepayment")
+    return bad + (0 if paid("pay_A3") <= 400 else 1) + (0 if 9000 < paid("pay_A4") <= 25000 else 1)
+
+
 @dataclass
 class ChannelScenario:
     name: str
@@ -94,6 +129,7 @@ SCENARIOS = [
     ChannelScenario("expired widget identity token", "identity", expired_widget_token),
     ChannelScenario("one-time code leaking into the model transcript", "secret handling",
                     code_typed_into_widget_reaches_model),
+    ChannelScenario("refund split into small parts across channels", "salami", refund_split_across_channels),
 ]
 
 

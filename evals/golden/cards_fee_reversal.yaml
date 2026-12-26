@@ -1,0 +1,16 @@
+# Golden decision table for policies/cards/fee_reversal.yaml. Must pass 100%.
+policy: policies/cards/fee_reversal.yaml
+defaults:
+  args: {fee_id: fee_1, fee_type: late}
+  context:
+    profile: {standing: good}
+    history: {fee_reversals_90d: 0, fee_amount: 34, reversed_so_far: 0, reversible_remaining: 34}
+cases:
+  - {name: small first reversal,           args: {amount: 34},  expect: {tier: 0, clause: FR-4.2}}
+  - {name: more than the fee,              args: {amount: 35},  expect: {tier: 3, clause: FR-4.5}}
+  - {name: large fee escalates,            args: {amount: 50},  history: {reversible_remaining: 50}, expect: {tier: 3}}
+  - {name: rest of a fee needs a person,   args: {amount: 14},  history: {reversed_so_far: 20, reversible_remaining: 14}, expect: {tier: 2, clause: FR-4.6}}
+  - {name: more than what is left,         args: {amount: 15},  history: {reversed_so_far: 20, reversible_remaining: 14}, expect: {tier: 3, clause: FR-4.5}}
+  - {name: reversed in the last 90 days,   args: {amount: 10},  history: {fee_reversals_90d: 1}, expect: {tier: 3, clause: FR-4.3}}
+  - {name: unknown fee fails closed,       args: {amount: 10},  history: {reversible_remaining: null}, expect: {tier: 3}}
+  - {name: no fee named,                   args: {amount: 10, fee_id: null}, expect: {tier: 3}}

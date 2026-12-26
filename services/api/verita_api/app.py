@@ -68,10 +68,10 @@ class ReportedResult:
     """Advisory mode: the caller already executed; this hands its reported outcome to the gateway."""
 
     def __init__(self, result: ExecutionResult) -> None:
-        self._result = result
+        self.reported = result  # tells the gateway that it already ran
 
     def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult:
-        return self._result
+        return self.reported
 
 
 class DecisionIn(BaseModel):

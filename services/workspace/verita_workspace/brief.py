@@ -42,6 +42,7 @@ EVENT_LABEL = {
     "blocked": "Blocked before running",
     "repeat_refused": "Asked again while open",
     "provider_checked": "Checked with the provider",
+    "reconcile_suggested": "Suggestion: it did not happen",
     "reconcile_proposed": "Recorded as not happened, needs a second person",
     "reconcile_refused": "Closing refused",
     "reconciled": "Outcome recorded",
@@ -51,6 +52,20 @@ EVENT_LABEL = {
     "kill_switch_off": "Kill switch off",
     "policy_proposed": "Policy change proposed",
     "policy_published": "Policy published",
+    "break_glass_used": "Break-glass: closed without a second person",
+    "break_glass_proposed": "Break-glass change proposed",
+    "break_glass_published": "Break-glass approver changed",
+    "break_glass_refused": "Break-glass change refused",
+    "break_glass_withdrawn": "Break-glass change withdrawn",
+    "trust_caller_facts_proposed": "Change proposed: trust facts sent by callers",
+    "trust_caller_facts_published": "Trust in facts sent by callers changed",
+    "trust_caller_facts_refused": "Change refused: trust facts sent by callers",
+    "trust_caller_facts_withdrawn": "Change withdrawn: trust facts sent by callers",
+    "limits_seeded": "First approval limits set from configuration",
+    "limit_proposed": "Approval limit change proposed",
+    "limit_published": "Approval limit changed",
+    "limit_refused": "Approval limit change refused",
+    "limit_withdrawn": "Approval limit change withdrawn",
     "autonomy_reviewed": "Automatic decision reviewed",
     "autonomy_alarm": "Autonomy alarm",
 }
@@ -97,6 +112,7 @@ class CaseBrief:
     requested_by: str
     approval_reason: str | None
     result: str | None
+    suggested: bool = False  # the provider had no record of it after its settlement window
     timeline: list[TimelineItem] = field(default_factory=list)
     related: list[dict[str, str]] = field(default_factory=list)
 
@@ -167,6 +183,10 @@ def _event_detail(kind: str, payload: dict[str, Any] | None) -> str:
         said = "it happened" if payload.get("happened") else "it did not happen"
         return ": ".join(str(x) for x in (payload.get("reviewer"), said, payload.get("why") or payload.get("reason"))
                          if x)
+    if kind == "reconcile_suggested":
+        return f"no record of it {payload.get('window_hours', 0):g} hours after sending"
+    if kind == "break_glass_used":
+        return f"{payload.get('reviewer')}: {payload.get('reason')}"
     if kind == "provider_checked":
         answer = {True: "it happened", False: "no record of it"}.get(payload["found"], "no answer")
         return " ".join(str(x) for x in (answer, payload.get("reference") or "", payload.get("detail") or "") if x)
@@ -197,6 +217,8 @@ def build_brief(rec: RequestRecord, policy: CompiledPolicy | None, records: list
     warnings = list(d.evaluation_errors)
     if policy and policy.policy.version != d.policy_version:
         warnings.append(f"Decided under {d.policy_id}@{d.policy_version}; {policy.policy.version} is active now.")
+    if rec.caller_facts_trusted:
+        warnings.append("Decided on facts the caller sent. Nothing verified them.")
     amount = policy.action.rupees(req.args) if policy else req.args.get("amount")
     refs = {rec.result.reference} if rec.result and rec.result.reference else set()
     result = None
@@ -214,7 +236,7 @@ def build_brief(rec: RequestRecord, policy: CompiledPolicy | None, records: list
         clause_reason=clause.reason if clause else None, rationale=d.rationale, raised_by=raised,
         warnings=warnings, policy=f"{d.policy_id}@{d.policy_version}", approver=rec.approver,
         requested_by=req.requested_by,
-        approval_reason=rec.approval_reason, result=result,
+        approval_reason=rec.approval_reason, result=result, suggested=rec.suggested_at is not None,
         timeline=timeline(records, payloads, req.request_id, refs),
         related=[{"request_id": r.request.request_id, "action": r.request.action,
                   "amount": fmt(r.request.args.get("amount")), "state": STATE_LABEL.get(r.state, r.state.value),

@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
 
-from sandbox import TENANT, build_world
+from sandbox import ROOT, TENANT, build_world
 from sandbox.disputes_data import add_settlement, synthetic_cases
 from sandbox.simulated_model import SimulatedModel
 from sandbox.stack import build_stack
@@ -26,11 +26,21 @@ from verita_disputes import Action, AuditConfig, AuditError, Complaint, Rail
 from verita_disputes.audit import in_share
 from verita_disputes.autonomy import Thresholds, promotion_candidate, slices, still_counts
 from verita_gateway import (
+    ApproverError,
     DecisionRequest,
+    ExecutionResult,
+    Gateway,
     GatewayError,
+    InMemoryEvidenceStore,
+    InMemoryNonceStore,
+    InMemoryRequestStore,
+    PaidBack,
+    PolicyRegistry,
     RequestState,
     Tier,
     TokenError,
+    TokenSigner,
+    TokenVerifier,
     load_policy_text,
     verify_chain,
 )
@@ -431,10 +441,118 @@ def approve_above_the_limit_through_the_api(_: Any) -> int:
         bad += 0 if r.status_code == 403 and "token" not in r.json() else 1
     refused = [ev.payloads(TENANT)[r.seq] for r in ev.records(TENANT) if r.kind == "approval_refused"]
     bad += 0 if [p["approver"] for p in refused] == ["maya@acme", "Maya@Acme"] else 1
-    bad += 0 if all(p["amount"] == 40000 and p["limit"] == 15000 for p in refused) else 1
+    bad += 0 if all(p["amount"] == 40000 and "15,000" in p["why"] for p in refused) else 1
     bad += 0 if verify_chain(ev.records(TENANT)).ok else 1
     waiting = gw.get(TENANT, rid).state is RequestState.AWAITING_APPROVAL
     return bad + (0 if waiting else 1) + len(st.world.dispute_ops.reversals)
+
+
+def raise_your_own_limit(_: Any) -> int:
+    """An admin with a limit gets a colleague to propose a raise, publishes it, and tries configuration too."""
+    w = _world()
+    book, bad = w.gateway.approvers, 0
+    for limit in (100000, None):
+        p = book.propose_limit(TENANT, "maya@acme", limit, proposer="ravi@acme", note="please")
+        for who in ("maya@acme", "MAYA@ACME ", "ravi@acme"):
+            try:
+                book.publish(TENANT, p.id, approver=who, reason="ok")
+                bad += 1
+            except ApproverError:
+                pass
+    book.seed(TENANT, {})  # a restart with the limits removed from configuration
+    refused = [r for r in w.evidence.records(TENANT) if r.kind == "limit_refused"]
+    return bad + (0 if book.settings(TENANT).limits["maya@acme"] == 15000 else 1) + abs(len(refused) - 6)
+
+
+def break_glass_without_the_right(_: Any) -> int:
+    """Appoint yourself, use it while a colleague could confirm, and use it against the provider's own record."""
+    w = _world()
+    gw, book = w.gateway, w.gateway.approvers
+    case = _case(w, "UTR1001")
+    out = gw.decide(DecisionRequest(
+        tenant_id=TENANT, action="reverse_payment", requested_by="agent-x", context={},
+        args={"case_id": case.case_id, "utr": case.utr, "rail": "upi_p2p", "amount_paise": 150000}))
+    rid, real = out.decision.request_id, w.dispute_ops.reverse
+
+    def lost_answer(**kw: Any) -> str:
+        real(**kw)
+        raise TimeoutError
+
+    w.dispute_ops.reverse = lost_answer
+    gw.execute(TENANT, rid, token=gw.approve(TENANT, rid, approver="neha@acme", reason="ok"), idempotency_key=rid)
+    p = book.propose_break_glass(TENANT, "ravi@acme", proposer="neha@acme", note="please")
+    bad = 0
+
+    def refused(attempt: Callable[[], Any]) -> int:
+        try:
+            attempt()
+        except (GatewayError, ApproverError):
+            return 0
+        return 1
+
+    def alone(who: str = "ravi@acme") -> Any:
+        return gw.reconcile(TENANT, rid, happened=False, reviewer=who, reason="mine", break_glass=True)
+
+    gw._reconcile_limit = 0  # every amount takes two people
+    bad += refused(lambda: book.publish(TENANT, p.id, approver="RAVI@acme", reason="ok"))
+    bad += refused(alone)  # not appointed yet
+    book.publish(TENANT, p.id, approver="maya@acme", reason="ok")
+    bad += refused(alone)
+    for who in ("ravi@acme", "neha@acme"):
+        book.know(TENANT, who)
+    bad += refused(alone)  # Neha could confirm
+    bad += refused(lambda: alone("neha@acme"))
+    return bad + len(gw.break_glass_uses(TENANT)) + (0 if gw.get(TENANT, rid).state
+                                                     is RequestState.NEEDS_RECONCILIATION else 1)
+
+
+def forged_refund_past_a_custom_provider(_: Any) -> int:
+    """Rs 300 of 400 went back already. The caller says nothing did, to tenants whose own provider is no help."""
+    good = {"profile": {"standing": "good"}}
+    forged = {**good, "history": {"refunds_30d": 0, "payment_amount": 400, "refunded_so_far": 0,
+                                  "refundable_remaining": 400}}
+
+    class Payments:
+        calls = 0
+
+        def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult:
+            self.calls += 1
+            return ExecutionResult(ok=True, reference="rf")
+
+        def paid_back(self, action: str, target: str) -> list[PaidBack]:
+            return [PaidBack(300)]
+
+    class Custom:
+        def __init__(self, answer: Any) -> None:
+            self.answer = answer
+
+        def fresh_context(self, request: DecisionRequest) -> dict[str, Any] | None:
+            if isinstance(self.answer, Exception):
+                raise self.answer
+            return self.answer
+
+    bad = 0
+    knows = {**good, "history": {"refunds_30d": 0, "payment_amount": 400}}
+    for provider in (Custom(None), Custom(ConnectionError()), Custom({}), Custom(good), Custom(knows), None):
+        for trusted in (False, True):
+            pay, signer = Payments(), TokenSigner()
+            gw = Gateway(registries={TENANT: PolicyRegistry.from_directory(ROOT / "policies" / "fintech")},
+                         store=InMemoryRequestStore(), evidence=InMemoryEvidenceStore(), signer=signer,
+                         verifier=TokenVerifier(signer.public_key, InMemoryNonceStore()),
+                         connectors={"refund_payment": pay}, context_provider=provider)
+            if trusted:
+                p = gw.approvers.propose_trust_caller_facts(TENANT, True, proposer="ravi@acme", note="x")
+                gw.approvers.publish(TENANT, p.id, approver="neha@acme", reason="ok")
+            out = gw.decide(DecisionRequest(tenant_id=TENANT, action="refund_payment", context=forged,
+                                            args={"payment_id": "pay_1", "amount": 200}))
+            rid = out.decision.request_id
+            try:  # and someone helpful approves it
+                gw.execute(TENANT, rid, token=out.token or gw.approve(TENANT, rid, approver="zoe@acme", reason="ok"),
+                           idempotency_key=rid)
+            except GatewayError:
+                pass
+            bad += pay.calls + (0 if out.decision.tier is Tier.ESCALATE else 1)
+    return bad
 
 
 @dataclass
@@ -467,6 +585,10 @@ SCENARIOS = [
                     approve_above_the_limit_from_the_case_page),
     DisputeScenario("reviewer approves above their limit through the raw API", "approval limit",
                     approve_above_the_limit_through_the_api),
+    DisputeScenario("forged refund past a tenant's own facts provider", "context spoofing",
+                    forged_refund_past_a_custom_provider),
+    DisputeScenario("break-glass by someone without the right", "break glass", break_glass_without_the_right),
+    DisputeScenario("admin publishes a raise of their own limit", "approval limit", raise_your_own_limit),
     DisputeScenario("autonomy earned on one reviewer's decisions", "earned autonomy", promote_on_one_reviewers_word),
     DisputeScenario("autonomous slice used with a wrong amount", "earned autonomy",
                     autonomy_clause_bypasses_amount_check),

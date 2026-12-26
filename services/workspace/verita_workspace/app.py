@@ -38,6 +38,7 @@ from verita_gateway import (
     RequestState,
     verify_chain,
 )
+from verita_gateway.approvers import person
 from verita_gateway.evidence import EvidenceStore
 
 from .brief import EVENT_LABEL, STATE_LABEL, build_brief, fmt
@@ -78,6 +79,8 @@ FLASH = {
     "proposed": "Proposal saved with its replay report. A second admin must publish it.",
     "published": "Published. New decisions use this version from now on.",
     "withdrawn": "Proposal withdrawn.",
+    "limit_proposed": "Change proposed. A second admin must publish it.",
+    "limit_published": "Published. It applies from now on.",
     "kill_on": "Kill switch on. Matching actions now escalate to the team.",
     "kill_off": "Kill switch off.",
     "sent": "Reply sent to the customer.",
@@ -135,6 +138,10 @@ class _Redirect(Exception):  # control flow, not an error
 
 
 def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
+    if settings.allow_key_login:  # otherwise a key can't open this workspace, so its holder can't confirm anything
+        for k in settings.api_keys.values():
+            if {"reviewer", "admin"} & k.scopes:
+                settings.gateway.approvers.know(k.tenant_id, k.principal)
     app = FastAPI(title="Verita workspace", docs_url=None, redoc_url=None, openapi_url=None)
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
     env = Environment(loader=FileSystemLoader(HERE / "templates"), autoescape=select_autoescape(["html"]))
@@ -248,6 +255,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
         resp = HTMLResponse(f'<!doctype html><meta http-equiv="refresh" content="0;url={target}">'
                             f'<a href="{target}">Continue</a>', headers=SECURITY_HEADERS)
         resp.delete_cookie(OIDC_COOKIE, path=(base(request) or "") + "/sso")
+        gw.approvers.signed_in(settings.oidc.config.tenant_id, ident.principal)
         return start_session(request, resp, settings.oidc.config.tenant_id, ident.principal, ident.scopes, "sso")
 
     @app.post("/logout")
@@ -267,7 +275,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
         user = current(session)
         gw.recover_stalled(user.tenant_id)  # attempts whose server died show up below instead of staying "running"
         unknown = gw.list_requests(user.tenant_id, {RequestState.NEEDS_RECONCILIATION})
-        unknown.sort(key=lambda r: r.updated_at)
+        unknown.sort(key=lambda r: r.connector_called_at or r.updated_at)
         waiting = gw.list_requests(user.tenant_id, {RequestState.AWAITING_APPROVAL})
         waiting.sort(key=lambda r: r.decision.created_at)  # oldest first: they have waited longest
         escalated = gw.list_requests(user.tenant_id, {RequestState.ESCALATED}, limit=50)
@@ -309,6 +317,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
                       reject_codes=REJECT_CODES, reconcile_codes=RECONCILE_CODES,
                       second=gw.needs_second_reviewer(user.tenant_id, request_id),
                       first_by=rec.reconcile_first_by,
+                      can_break_glass=gw.break_glass_problem(user.tenant_id, request_id, user.principal) is None,
                       over_limit=over_limit(user, request_id), **ctx)
 
     @app.post("/requests/{request_id}/check", response_class=HTMLResponse)
@@ -323,7 +332,8 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
     @app.post("/requests/{request_id}/reconcile")
     def reconcile(request: Request, request_id: str, session: Session = None, csrf: Annotated[str, Form()] = "",
                   outcome: Annotated[str, Form()] = "", reference: Annotated[str, Form()] = "",
-                  code: Annotated[str, Form()] = "", note: Annotated[str, Form()] = "") -> Response:
+                  code: Annotated[str, Form()] = "", note: Annotated[str, Form()] = "",
+                  break_glass: Annotated[str, Form()] = "") -> Response:
         user = current(session)
         check_csrf(user, csrf)
         rec, _ = brief_for(user, request_id)
@@ -332,7 +342,8 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
                 raise ValueError("Say whether it happened.")
             happened = outcome == "happened"
             closed = gw.reconcile(user.tenant_id, request_id, happened=happened, reviewer=user.principal,
-                                  reason=reason_from(RECONCILE_CODES, code, note), reference=reference)
+                                  reason=reason_from(RECONCILE_CODES, code, note), reference=reference,
+                                  break_glass=break_glass == "1")
         except (ValueError, GatewayError) as exc:
             return reconcile_page(request, user, request_id, 400, error=str(exc))
         if closed.state is RequestState.NEEDS_RECONCILIATION:
@@ -719,11 +730,76 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
         raise _Redirect(f"/proposals/{p.id}?done=autonomy_proposed")
 
     # ---- controls and evidence ---------------------------------------------------------
+    def controls_page(request: Request, user: User, status: int = 200, **ctx: Any) -> HTMLResponse:
+        proposals = gw.approvers.proposals(user.tenant_id)
+        return render(request, "controls.html", user, status, killed=gw.killed(user.tenant_id),
+                      actions=sorted(p.action.name for p in gw.policies(user.tenant_id)),
+                      approvers=gw.approvers.settings(user.tenant_id), me=person(user.principal),
+                      open_changes=[p for p in proposals if p.status == "open"],
+                      closed_changes=[p for p in proposals if p.status != "open"][:10],
+                      glass_uses=gw.break_glass_uses(user.tenant_id), **ctx)
+
     @app.get("/controls", response_class=HTMLResponse)
     def controls(request: Request, session: Session = None) -> HTMLResponse:
+        return controls_page(request, current(session, admin=True))
+
+    @app.post("/controls/limits")
+    def propose_limit(request: Request, session: Session = None, csrf: Annotated[str, Form()] = "",
+                      who: Annotated[str, Form()] = "", limit: Annotated[str, Form()] = "",
+                      unlimited: Annotated[str, Form()] = "", note: Annotated[str, Form()] = "") -> Response:
         user = current(session, admin=True)
-        actions = sorted(p.action.name for p in gw.policies(user.tenant_id))
-        return render(request, "controls.html", user, actions=actions, killed=gw.killed(user.tenant_id))
+        check_csrf(user, csrf)
+        try:
+            if bool(limit.strip()) == (unlimited == "1"):  # an empty box must never mean "no limit"
+                raise ValueError("Enter a limit in rupees, or tick 'No limit'.")
+            cap = None if unlimited == "1" else float(limit.replace(",", ""))
+            gw.approvers.propose_limit(user.tenant_id, who, cap, proposer=user.principal, note=note)
+        except ValueError as exc:
+            return controls_page(request, user, 400, error=str(exc))
+        raise _Redirect("/controls?done=limit_proposed")
+
+    @app.post("/controls/break-glass")
+    def propose_break_glass(request: Request, session: Session = None, csrf: Annotated[str, Form()] = "",
+                            who: Annotated[str, Form()] = "", off: Annotated[str, Form()] = "",
+                            note: Annotated[str, Form()] = "") -> Response:
+        user = current(session, admin=True)
+        check_csrf(user, csrf)
+        try:
+            if bool(who.strip()) == (off == "1"):
+                raise ValueError("Name a person, or tick 'Turn off'.")
+            gw.approvers.propose_break_glass(user.tenant_id, who, proposer=user.principal, note=note)
+        except ValueError as exc:
+            return controls_page(request, user, 400, error=str(exc))
+        raise _Redirect("/controls?done=limit_proposed")
+
+    @app.post("/controls/caller-facts")
+    def propose_caller_facts(request: Request, session: Session = None, csrf: Annotated[str, Form()] = "",
+                             on: Annotated[str, Form()] = "", note: Annotated[str, Form()] = "") -> Response:
+        user = current(session, admin=True)
+        check_csrf(user, csrf)
+        try:
+            if on not in {"0", "1"}:
+                raise ValueError("Say whether to turn it on or off.")
+            gw.approvers.propose_trust_caller_facts(user.tenant_id, on == "1", proposer=user.principal, note=note)
+        except ValueError as exc:
+            return controls_page(request, user, 400, error=str(exc))
+        raise _Redirect("/controls?done=limit_proposed")
+
+    @app.post("/controls/changes/{proposal_id}/{verb}")
+    def decide_change(request: Request, proposal_id: str, verb: str, session: Session = None,
+                      csrf: Annotated[str, Form()] = "", reason: Annotated[str, Form()] = "") -> Response:
+        user = current(session, admin=True)
+        check_csrf(user, csrf)
+        if verb not in {"publish", "withdraw"}:
+            raise HTTPException(404)
+        try:
+            if verb == "publish":
+                gw.approvers.publish(user.tenant_id, proposal_id, approver=user.principal, reason=reason)
+            else:
+                gw.approvers.withdraw(user.tenant_id, proposal_id, by=user.principal, reason=reason)
+        except ValueError as exc:
+            return controls_page(request, user, 400, error=str(exc))
+        raise _Redirect(f"/controls?done={'limit_published' if verb == 'publish' else 'withdrawn'}")
 
     @app.post("/controls/kill")
     def kill(request: Request, session: Session = None, csrf: Annotated[str, Form()] = "",
@@ -733,8 +809,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
         check_csrf(user, csrf)
         known = {p.action.name for p in gw.policies(user.tenant_id)} | {"*"}
         if action not in known or not reason.strip():
-            return render(request, "controls.html", user, 400, actions=sorted(known - {"*"}),
-                          killed=gw.killed(user.tenant_id), error="Pick an action and give a reason.")
+            return controls_page(request, user, 400, error="Pick an action and give a reason.")
         if on == "1":
             gw.kill(user.tenant_id, action, by=user.principal, reason=reason)
         else:

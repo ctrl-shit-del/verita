@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from verita_api import ApiKey, Settings, create_app, hash_key
 from verita_gateway import (
+    DecisionRequest,
     ExecutionResult,
     Gateway,
     InMemoryEvidenceStore,
@@ -21,6 +22,13 @@ from verita_gateway import (
 
 ROOT = Path(__file__).resolve().parents[3]
 CTX = {"profile": {"standing": "good"}, "history": {"refunds_30d": 0, "payment_amount": 20000}}
+
+
+class AsAsked:
+    """Stands in for the tenant's own system: it confirms whatever the request says."""
+
+    def fresh_context(self, request: DecisionRequest) -> dict[str, Any] | None:
+        return dict(request.context)
 
 
 class Bank:
@@ -47,7 +55,7 @@ def env() -> tuple[TestClient, Bank]:
     signer, evidence, bank = TokenSigner(), InMemoryEvidenceStore(), Bank()
     gw = Gateway(registries={"acme": reg, "globex": reg}, store=InMemoryRequestStore(), evidence=evidence,
                  signer=signer, verifier=TokenVerifier(signer.public_key, InMemoryNonceStore()),
-                 connectors={"refund_payment": bank})
+                 connectors={"refund_payment": bank}, context_provider=AsAsked())
     app = create_app(Settings(gateway=gw, evidence=evidence, api_keys={hash_key(k): v for k, v in KEYS.items()}))
     return TestClient(app), bank
 
@@ -184,12 +192,15 @@ def test_a_caller_can_report_an_unknown_outcome(env) -> None:  # type: ignore[no
     assert r.json()["state"] == "needs_reconciliation" and decide(client, 300)["repeat"]
 
 
-def test_limits_come_from_the_key_or_the_person_and_the_lowest_wins() -> None:
-    from verita_api.config import approval_limits
+def test_first_limits_are_per_tenant_and_the_lowest_wins() -> None:
+    from verita_api.config import first_limits
 
-    keys = [{"principal": "Maya@acme", "approval_limit": 15000}, {"principal": "maya@acme"}, {"principal": "neha@acme"}]
-    assert approval_limits(keys, "") == {"maya@acme": 15000}
-    assert approval_limits(keys, '{"maya@acme": 50000, "ravi@acme": 900}') == {"maya@acme": 15000, "ravi@acme": 900}
+    cfg = {"tenants": {"acme": "x", "globex": "y"}, "keys": [
+        {"tenant": "acme", "principal": "Maya@acme", "approval_limit": 15000},
+        {"tenant": "acme", "principal": "maya@acme"}, {"tenant": "globex", "principal": "bo@globex"}]}
+    assert first_limits(cfg, "") == {"acme": {"maya@acme": 15000}, "globex": {}}
+    assert first_limits(cfg, '{"maya@acme": 50000, "ravi@acme": 900}')["acme"] == {"maya@acme": 15000,
+                                                                                    "ravi@acme": 900}
 
 
 def test_configured_limits_reach_the_gateway(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -203,4 +214,63 @@ def test_configured_limits_reach_the_gateway(tmp_path: Path, monkeypatch: pytest
     for name in ("VERITA_DSN", "VERITA_APPROVAL_LIMITS", "VERITA_SIGNING_KEY"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("VERITA_CONFIG", str(cfg))
-    assert build_settings().gateway._limits == {"maya@acme": 15000}
+    assert build_settings().gateway.approvers.settings("acme").limits == {"maya@acme": 15000}
+
+
+# ---- the standalone server has no facts provider ---------------------------------------------------
+def test_the_standalone_api_escalates_refunds_unless_callers_are_trusted(tmp_path: Path,
+                                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    from verita_api.config import build_settings
+
+    cfg = tmp_path / "c.json"
+    cfg.write_text(json.dumps({"tenants": {"acme": str(ROOT / "policies" / "fintech")}, "keys": [
+        {"key": "agent-key", "tenant": "acme", "principal": "bot", "scopes": ["agent"]}]}))
+    for name in ("VERITA_DSN", "VERITA_APPROVAL_LIMITS", "VERITA_SIGNING_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("VERITA_CONFIG", str(cfg))
+    settings = build_settings()
+    client, book = TestClient(create_app(settings)), settings.gateway.approvers
+
+    def refund(amount: float, payment: str = "pay_1", so_far: float = 0) -> dict[str, Any]:
+        r = client.post("/v1/decisions", headers=h("agent-key"), json={
+            "action": "refund_payment", "args": {"payment_id": payment, "amount": amount},
+            "context": {"profile": {"standing": "good"}, "history": {
+                "refunds_30d": 0, "payment_amount": 400, "refunded_so_far": so_far}}})
+        assert r.status_code == 200
+        return dict(r.json())
+
+    off = refund(100)
+    assert off["tier"] == 3 and not off["token"]
+    p = book.propose_trust_caller_facts("acme", True, proposer="ravi", note="our backend reads the facts")
+    book.publish("acme", p.id, approver="neha", reason="agreed")
+    on = refund(300)
+    assert on["tier"] == 0 and on["token"]
+    done = client.post(f"/v1/executions/{on['request_id']}/result", headers=h("agent-key", "k" * 10),
+                       json={"token": on["token"], "ok": True, "reference": "rf_1"})
+    assert done.status_code == 200 and done.json()["state"] == "executed"
+    forged = refund(200)  # says nothing was refunded; 300 of 400 was
+    assert forged["tier"] == 3 and not forged["token"] and forged["policy"]["clause"] == "RF-7"
+
+
+@pytest.mark.parametrize(("body", "state"), [
+    ({"ok": True, "reference": "rf_1"}, "needs_reconciliation"), ({"ok": False, "error": "declined"}, "blocked")])
+def test_a_report_that_fails_the_check_is_not_lost(env, body, state) -> None:  # type: ignore[no-untyped-def]
+    """The caller already moved the money, so "blocked" would be wrong and would free the payment for another refund."""
+    client, _ = env
+
+    def ask() -> dict[str, Any]:
+        return dict(client.post("/v1/decisions", headers=h("agent-key"), json={
+            "action": "refund_payment", "args": {"payment_id": "pay_9", "amount": 300}, "context": CTX}).json())
+
+    d = ask()
+    kill = {"action": "refund_payment", "on": True, "reason": "incident"}
+    client.post("/v1/kill-switch", headers=h("admin-key"), json=kill)
+    r = client.post(f"/v1/executions/{d['request_id']}/result", headers=h("agent-key", "k" * 10),
+                    json={"token": d["token"], **body}).json()
+    client.post("/v1/kill-switch", headers=h("admin-key"), json={**kill, "on": False})
+    assert r["state"] == state
+    if state == "needs_reconciliation":
+        assert r["result"]["detail"]["reported_reference"] == "rf_1"
+        assert ask()["request_id"] == d["request_id"]  # still held: no second refund

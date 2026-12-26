@@ -34,7 +34,8 @@ def oracle(system: str, messages: list[Any], tools: Any) -> ModelTurn:
     amount = re.search(r"\d+", row["utterance"])
     reason = next((w for w in ("stolen", "damaged", "lost", "arrived") if w in row["utterance"].lower()), "lost")
     fee = float(amount.group()) if amount else 30 if "thirty" in row["utterance"] else 95
-    args = {"reverse_fee": {"amount": fee, "fee_type": "late"}, "issue_replacement_card": {"reason": reason},
+    args = {"reverse_fee": {"amount": fee, "fee_type": "late", "fee_id": f"fee_{row['account_id']}"},
+            "issue_replacement_card": {"reason": reason},
             "change_credit_limit": {"requested_limit": fee * 1.0 if amount else 5000}}[action]
     return ModelTurn(tool_calls=[ToolCall("t", "propose_action", {"action": action, "args": args,
                                                                  "description": "d"})])

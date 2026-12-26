@@ -1,7 +1,7 @@
 # Flagship workflow: refunds on failed or disputed payments (Razorpay in Phase 1).
 # A Razorpay refund cannot be reversed once created, so it is an irreversible action.
 id: fintech-refund
-version: "1.1"
+version: "1.2"
 action:
   name: refund_payment
   risk_class: irreversible
@@ -9,6 +9,11 @@ action:
   required_args: [payment_id, amount]
   amount_arg: amount
   exclusive_on: [payment_id]
+  cumulative:  # the gateway adds up earlier refunds on the payment; history.payment_amount comes from your facts
+    target: payment_id
+    original: payment_amount
+    so_far: refunded_so_far
+    remaining: refundable_remaining
 default_tier: 3
 clauses:
   - id: RF-0
@@ -23,10 +28,19 @@ clauses:
     when: "args.amount > history.payment_amount"
     tier: 3
     reason: "Requested refund exceeds the original payment."
+  - id: RF-7
+    when: "args.amount > history.refundable_remaining"
+    tier: 3
+    reason: "More than what is left to refund on this payment."
   - id: RF-3
     when: "history.refunds_30d > 2"
     tier: 3
     reason: "More than two refunds in 30 days; pattern needs review."
+  - id: RF-8
+    when: "history.refunded_so_far > 0"
+    tier: 2
+    reason: "This payment was already refunded in part, so a person approves any further refund."
+    message: "Good news: our team approved your refund of Rs ${amount}. It has been initiated."
   - id: RF-4
     when: "args.amount <= 500 && history.refunds_30d == 0"
     tier: 0

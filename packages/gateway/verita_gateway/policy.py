@@ -119,7 +119,8 @@ class CompiledPolicy:
 
     @property
     def needs_amount(self) -> bool:
-        """Whether an approver's limit has to be checked, so an amount that can't be read is a reason to refuse."""
+        """Whether money is at stake. Then an approver's limit has to be checked, so an amount that can't be read is a
+        reason to refuse, and the facts have to come from a source the gateway can check."""
         return self.action.amount_arg is not None or _handles_money(self.policy)
 
     @property
@@ -249,6 +250,7 @@ def policy_from_dict(doc: dict[str, Any]) -> Policy:
             exclusive_on=tuple(doc["action"].get("exclusive_on", ())),
             amount_arg=doc["action"].get("amount_arg"),
             amount_unit=doc["action"].get("amount_unit", "rupees"),
+            cumulative=doc["action"].get("cumulative"),
         )
         clauses = tuple(
             Clause(

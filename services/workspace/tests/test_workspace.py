@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from sandbox import ROOT, TENANT
 from sandbox.stack import Stack, build_stack
 from verita_channels.conversation import REVIEW_DECLINED
-from verita_gateway import RequestState, verify_chain
+from verita_gateway import DecisionRequest, RequestState, verify_chain
 
 ASHA = "919876500001"
 WS = "/workspace"
@@ -138,7 +138,7 @@ def test_forms_without_the_csrf_token_are_refused(st: Stack) -> None:
 
 # ---- policy sandbox --------------------------------------------------------------------
 def loosened() -> str:
-    return REFUND_POLICY.replace('version: "1.1"', 'version: "1.2"').replace(
+    return REFUND_POLICY.replace('version: "1.2"', 'version: "1.3"').replace(
         'when: "args.amount <= 10000"', 'when: "args.amount <= 25000"')
 
 
@@ -159,7 +159,7 @@ def test_replay_shows_which_past_decisions_would_loosen(st: Stack) -> None:
     assert r.status_code == 200
     assert re.search(r"<span>2</span>past decisions replayed", r.text)
     assert re.search(r"<span>1</span>looser", r.text) and rid in r.text
-    assert st.world.gateway.policy(TENANT, "refund_payment").policy.version == "1.1"  # replay changes nothing
+    assert st.world.gateway.policy(TENANT, "refund_payment").policy.version == "1.2"  # replay changes nothing
 
 
 def test_two_person_publish(st: Stack) -> None:
@@ -173,12 +173,12 @@ def test_two_person_publish(st: Stack) -> None:
 
     own = ravi.post(f"{WS}/proposals/{pid}/publish", data={"csrf": csrf(r.text), "reason": "ship"})
     assert own.status_code == 400 and "someone else" in own.text
-    assert st.world.gateway.policy(TENANT, "refund_payment").policy.version == "1.1"
+    assert st.world.gateway.policy(TENANT, "refund_payment").policy.version == "1.2"
 
     npage = neha.get(f"{WS}/proposals/{pid}").text
     done = neha.post(f"{WS}/proposals/{pid}/publish", data={"csrf": csrf(npage), "reason": "replay reviewed"})
     assert done.status_code == 200 and "Published" in done.text
-    assert st.world.gateway.policy(TENANT, "refund_payment").policy.version == "1.2"
+    assert st.world.gateway.policy(TENANT, "refund_payment").policy.version == "1.3"
     pub = [st.world.evidence.payloads(TENANT)[r.seq] for r in st.world.evidence.records(TENANT)
            if r.kind == "policy_published"]
     assert pub[0]["proposer"] == "ravi@acme" and pub[0]["approver"] == "neha@acme" and "looser" in pub[0]["replay"]
@@ -293,12 +293,12 @@ def test_published_policy_kill_switch_and_proposals_survive_restart_and_reach_ot
     npage = neha.get(f"{WS}/proposals/{pid}")  # proposal written on node A, read on node B
     assert npage.status_code == 200
     neha.post(f"{WS}/proposals/{pid}/publish", data={"csrf": csrf(npage.text), "reason": "ok"})
-    assert node_a.world.gateway.policy(tenant, "refund_payment").policy.version == "1.2"  # published on B
+    assert node_a.world.gateway.policy(tenant, "refund_payment").policy.version == "1.3"  # published on B
     node_b.world.gateway.kill(tenant, "refund_payment", by="neha@acme", reason="incident")
     assert node_a.world.gateway.killed(tenant) == {"refund_payment"}
 
     restarted = build_stack(tenant=tenant, pg_dsn=app_dsn, reuse=node_a)
-    assert restarted.world.gateway.policy(tenant, "refund_payment").policy.version == "1.2"
+    assert restarted.world.gateway.policy(tenant, "refund_payment").policy.version == "1.3"
     assert restarted.world.gateway.killed(tenant) == {"refund_payment"}
     assert "published" in login(restarted, "rev-maya-dev").get(f"{WS}/policies").text
 
@@ -416,3 +416,89 @@ def test_closing_needs_an_outcome_a_reason_and_csrf(st: Stack) -> None:
     for what in ("reconcile", "check"):
         assert neha.post(f"{WS}/requests/{rid}/{what}", data={"csrf": "x"}).status_code == 403
     assert st.world.gateway.get(TENANT, rid).state is RequestState.NEEDS_RECONCILIATION
+
+
+# ---- approval limits -------------------------------------------------------------------------
+def test_two_admins_change_a_limit_from_the_controls_page(st: Stack) -> None:
+    rid = approval_request(st)  # 20,000; Maya's limit is 15,000
+    maya, ravi, neha = login(st, "rev-maya-dev"), login(st, "adm-ravi-dev"), login(st, "adm-neha-dev")
+    page = ravi.get(f"{WS}/controls").text
+    assert "maya@acme" in page and "15,000" in page
+    form = {"csrf": csrf(page), "who": "maya@acme", "note": "covers for the lead"}
+    for bad in ({}, {"limit": "abc"}, {"limit": "nan"}, {"limit": "5", "unlimited": "1"}):
+        assert ravi.post(f"{WS}/controls/limits", data={**form, **bad}).status_code == 400
+    page = ravi.post(f"{WS}/controls/limits", data={**form, "limit": "25,000"}).text
+    assert "A second admin must publish it" in page and "You proposed this" in page
+    pid = re.search(r"/controls/changes/(al_[0-9a-f]+)/withdraw", page).group(1)  # type: ignore[union-attr]
+    url = f"{WS}/controls/changes/{pid}/publish"
+    own = ravi.post(url, data={"csrf": csrf(page), "reason": "ship"})
+    assert own.status_code == 400 and "someone else has to publish" in own.text
+    assert maya.post(url, data={"csrf": "x", "reason": "me"}).status_code == 403  # not an admin
+    assert "Above your approval limit" in maya.get(f"{WS}/requests/{rid}").text
+    done = neha.post(url, data={"csrf": csrf(neha.get(f"{WS}/controls").text), "reason": "agreed"})
+    assert "It applies from now on" in done.text and "25,000" in done.text
+    assert "Approve and run" in maya.get(f"{WS}/requests/{rid}").text
+
+
+def limit_all_but_ravi(st: Stack) -> None:
+    book = st.world.gateway.approvers
+    p = book.propose_limit(TENANT, "neha@acme", 10000, proposer="ravi@acme", note="new joiner")
+    book.publish(TENANT, p.id, approver="maya@acme", reason="ok")
+
+
+def test_break_glass_is_set_up_used_and_listed(st: Stack) -> None:
+    ravi, neha = login(st, "adm-ravi-dev"), login(st, "adm-neha-dev")
+    rid = lost_refund(st, False)
+    said = {"outcome": "did_not_happen", "code": "provider_dashboard", "break_glass": "1"}
+    page = ravi.get(f"{WS}/controls").text
+    assert "Never used" in page
+    form = {"csrf": csrf(page), "note": "one senior reviewer"}
+    assert ravi.post(f"{WS}/controls/break-glass", data=form).status_code == 400  # nobody named, nor turned off
+    page = ravi.post(f"{WS}/controls/break-glass", data={**form, "who": "ravi@acme"}).text
+    pid = re.search(r"/controls/changes/(bg_[0-9a-f]+)/withdraw", page).group(1)  # type: ignore[union-attr]
+    done = neha.post(f"{WS}/controls/changes/{pid}/publish",
+                     data={"csrf": csrf(neha.get(f"{WS}/controls").text), "reason": "agreed"})
+    assert "off → ravi@acme" in done.text
+    assert 'name="break_glass"' not in ravi.get(f"{WS}/requests/{rid}").text  # Neha can still confirm
+    assert "neha@acme can confirm this" in act(ravi, rid, "reconcile", **said)
+    limit_all_but_ravi(st)
+    assert 'name="break_glass"' in ravi.get(f"{WS}/requests/{rid}").text
+    assert "Break-glass: closed without a second person" in act(ravi, rid, "reconcile", **said)
+    assert st.world.gateway.get(TENANT, rid).state is RequestState.FAILED
+    page = neha.get(f"{WS}/controls").text
+    assert "Used 1 time." in page and rid in page
+
+
+def test_the_queue_suggests_an_outcome_after_the_settlement_window(st: Stack) -> None:
+    from datetime import timedelta
+
+    rid, neha = lost_refund(st, False), login(st, "adm-neha-dev")
+    st.world.gateway.suggest_outcomes(TENANT)
+    assert "Suggested" not in neha.get(f"{WS}/queue").text  # sent just now
+    st.world.toolbox.connectors["refund_payment"].settlement_window = timedelta(0)  # type: ignore[attr-defined]
+    st.world.gateway.suggest_outcomes(TENANT)
+    assert "Suggested: it did not happen" in neha.get(f"{WS}/queue").text
+    page = neha.get(f"{WS}/requests/{rid}").text
+    assert 'value="did_not_happen" selected' in page and "Suggestion: it did not happen" in page
+    said = {"outcome": "did_not_happen", "code": "provider_dashboard"}
+    assert "second person has to confirm" in act(neha, rid, "reconcile", **said)
+    assert st.world.gateway.get(TENANT, rid).state is RequestState.NEEDS_RECONCILIATION
+
+
+def test_trusting_callers_is_switched_by_two_admins_on_the_controls_page(st: Stack) -> None:
+    ravi, neha = login(st, "adm-ravi-dev"), login(st, "adm-neha-dev")
+    page = ravi.get(f"{WS}/controls").text
+    assert "Not trusted" in page
+    page = ravi.post(f"{WS}/controls/caller-facts", data={"csrf": csrf(page), "on": "1", "note": "own backend"}).text
+    assert "Trust facts sent by callers: off → on" in page and "Not trusted" in page
+    pid = re.search(r"/controls/changes/(cf_[0-9a-f]+)/withdraw", page).group(1)  # type: ignore[union-attr]
+    url = f"{WS}/controls/changes/{pid}/publish"
+    assert ravi.post(url, data={"csrf": csrf(page), "reason": "x"}).status_code == 400
+    done = neha.post(url, data={"csrf": csrf(neha.get(f"{WS}/controls").text), "reason": "agreed"}).text
+    assert "decided on facts nobody verified" in done and "Propose turning it off" in done
+    st.world.gateway._context = None
+    out = st.world.gateway.decide(DecisionRequest(
+        tenant_id=TENANT, action="refund_payment", args={"payment_id": "pay_A4", "amount": 20000},
+        context={"profile": {"standing": "good"}, "history": {"refunds_30d": 0, "payment_amount": 25000}}))
+    page = neha.get(f"{WS}/requests/{out.decision.request_id}").text
+    assert "Decided on facts the caller sent. Nothing verified them." in page

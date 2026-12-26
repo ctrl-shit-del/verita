@@ -41,7 +41,7 @@ class Raises(FakeConnector):
 
 
 def start(g: Gateway) -> tuple[str, str]:
-    out = g.decide(DecisionRequest(tenant_id="t1", action="reverse_fee", args={"amount": 29, "fee_type": "late"},
+    out = g.decide(DecisionRequest(tenant_id="t1", action="reverse_fee", args={"amount": 29, "fee_type": "late", "fee_id": "fee_1"},
                                    context=copy.deepcopy(GOOD)))
     assert out.token
     return out.decision.request_id, out.token
@@ -154,7 +154,7 @@ def test_the_mcp_proxy_does_not_call_an_unknown_outcome_failed() -> None:
             raise TimeoutError
 
     g, _, _ = make_gateway()
-    call = GovernedToolProxy(g, "t1", Downstream()).call("reverse_fee", {"amount": 29, "fee_type": "late"},
+    call = GovernedToolProxy(g, "t1", Downstream()).call("reverse_fee", {"amount": 29, "fee_type": "late", "fee_id": "fee_1"},
                                                          context=copy.deepcopy(GOOD))
     assert asyncio.run(call).status == "needs_reconciliation"
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 import itertools
 import threading
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any, Protocol
 
 from verita_gateway import ExecutionResult, NotSent, ProviderCheck
@@ -90,8 +91,9 @@ class DisputeConnector:
 
     ACTIONS = ("reverse_payment", "reject_dispute", "raise_partner_dispute", "pay_compensation")
 
-    def __init__(self, ops: PaymentOps, portal: DisputePortal) -> None:
-        self.ops, self.portal = ops, portal
+    def __init__(self, ops: PaymentOps, portal: DisputePortal, *,
+                 settlement_window: timedelta = timedelta(hours=48)) -> None:
+        self.ops, self.portal, self.settlement_window = ops, portal, settlement_window
 
     def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult:
         # Bad arguments fail here, before anything is sent. An error from the back office or the portal is left to

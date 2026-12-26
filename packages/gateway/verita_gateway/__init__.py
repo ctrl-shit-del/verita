@@ -1,5 +1,7 @@
 """verita-gateway: governed actions for AI agents."""
 
+from .approvers import ApproverBook, ApproverError, ApproverProposal, ApproverSettings
+from .cumulative import PaidBack
 from .evidence import (
     Checkpoint,
     InMemoryEvidenceStore,
@@ -20,6 +22,7 @@ from .execution import (
     InvalidTransition,
     NotFound,
     NotSent,
+    RequestStore,
 )
 from .governance import GovernanceStore, InMemoryGovernanceStore, PublishedPolicy
 from .models import (
@@ -43,6 +46,10 @@ from .tokens import InMemoryNonceStore, TokenError, TokenSigner, TokenVerifier
 __all__ = [
     "ActionSpec",
     "ApprovalRefused",
+    "ApproverBook",
+    "ApproverError",
+    "ApproverProposal",
+    "ApproverSettings",
     "ChainedContextProvider",
     "Checkpoint",
     "Clause",
@@ -64,6 +71,7 @@ __all__ = [
     "InvalidTransition",
     "NotFound",
     "NotSent",
+    "PaidBack",
     "Policy",
     "PolicyError",
     "PolicyRegistry",
@@ -71,6 +79,7 @@ __all__ = [
     "PublishedPolicy",
     "RequestRecord",
     "RequestState",
+    "RequestStore",
     "RiskClass",
     "Sweeper",
     "Tier",

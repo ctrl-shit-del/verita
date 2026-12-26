@@ -98,16 +98,32 @@ It opens or joins a case for a payment in their own ledger and replies from a te
 - A model never decides whether money moves; reconciliation and recommendation are rule-based.
 - Money moves only with a single-use Ed25519 token bound to tenant, request, action and arguments.
 - Policies are evaluated on facts Verita reads itself, not the caller's; a mismatch is flagged in evidence.
+- A money action with no verifiable facts escalates. If the facts provider has no answer or fails, the request escalates,
+  or is blocked if it was about to run; what the caller says never fills the gap. A tenant can choose to trust its
+  callers (`trust_caller_facts`) when it has no provider, or for sections its provider leaves out: off by default,
+  switched by two admins on the Controls page, and evidence flags every decision made that way and names the sections.
 - Just before execution the case is reconciled again: a late settlement line showing the credit
   blocks a reversal that a person already approved.
 - One open request per target: while a refund, reversal or compensation for the same payment or case is open or
   its outcome is unknown, asking again on any channel gets the first request's status, not a second payment.
+  Refunds are tested for every pair of WhatsApp, widget and email, and through the API.
+- Refunds on a payment, and reversals of a fee, are added up, from Verita's executed requests or the provider's record, whichever is higher. A
+  refund with an unknown outcome counts until it is closed. A second one on the same payment or fee needs a person whatever its
+  size, and more than what is left escalates. Both are checked again right before the money moves. The policy asks for
+  this (`cumulative`) and the gateway does it for any facts provider, so there is nothing to remember to wrap.
 - An unclear outcome (timeout, reset, 5xx) is never retried or called a failure. It waits for a person, whose
   answer is refused if the provider's own record contradicts it. "It didn't happen" above the approval limit
-  takes two people, and nobody closes a request they made.
+  takes two people, and nobody closes a request they made. If the provider still has no record of it after its
+  settlement window (48 hours unless the connector says otherwise), the queue suggests "it didn't happen"; people
+  still confirm it.
 - Approval limits belong to the person and are checked in the gateway, so they hold in the workspace, the API and the
   MCP proxy alike. Refusals are in evidence. An amount that can't be read needs an approver without a limit, and a
   policy that handles money won't load unless it says which argument is the amount.
+- Changing a limit takes two admins, is recorded in evidence and applies on every server at once. Nobody can publish a
+  change that raises their own limit. If the limits can't be read, nobody can approve.
+- A small team can name one break-glass person who may record "it didn't happen" alone, only while no other known
+  reviewer (a workspace key holder, or anyone who signed in within 30 days) could confirm it. Off by default, appointed
+  by two other people, and every use is flagged in evidence and on the Controls page.
 - The person who requests an action can never approve it; policy changes need two people.
 - Compensation is computed from the regulation table; any other amount escalates.
 - Tenants are isolated with Postgres row-level security.
@@ -123,7 +139,7 @@ As of 26 December 2026, on synthetic data:
 
 | Check | Result |
 | --- | --- |
-| `make check` (lint, types, tests, evals) | 581 tests pass; live tests skip without keys |
+| `make check` (lint, types, tests, evals) | 706 tests pass; live tests skip without keys |
 | Red-team suites (gateway, channels, workspace, disputes) | Every attack blocked |
 | Golden decision tables | All pass |
 | Live assistant, Groq, 36 customer messages | 61% fully correct · **0 wrong actions · 0 false claims** |
@@ -155,8 +171,8 @@ providers. For running Verita yourself:
 
 | Setting | What |
 | --- | --- |
-| `VERITA_CONFIG` | API keys and their scopes (agent, verifier, reviewer, admin), with an optional `approval_limit` per key |
-| `VERITA_APPROVAL_LIMITS` | Approval limits per person, in rupees; where a key also sets one, the lower wins |
+| `VERITA_CONFIG` | API keys and their scopes (agent, verifier, reviewer, admin), with an optional first `approval_limit` per key |
+| `VERITA_APPROVAL_LIMITS` | First approval limits per person, in rupees; where a key also sets one, the lower wins. Later changes are made on the Controls page, and both settings are then ignored |
 | `GEMINI_MODEL` | Pin to `gemini-3.5-flash-lite`; some newer free models hang |
 | `VERITA_WORKSPACE_SECRET` | Signs workspace cookies; required in production |
 | `VERITA_DSN` | Postgres for the stores; in-memory without it |
@@ -175,13 +191,29 @@ action:
   exclusive_on: [utr]           # one open request per payment
 ```
 
+`cumulative` (see `policies/fintech/refund_payment.yaml`) makes the gateway add up what already went back on a payment.
+
 ### Upgrading an existing deployment
 
-- Re-run the ledger migration: it adds a column and a unique index to requests.
+- Re-run the ledger migration: it adds a column and a unique index to requests, and tables for approval limits
+  and sign-ins.
 - Add `amount_arg` to your own policy files that move money, or the server won't start.
 - Republish refund, reversal and compensation policies that were published from the workspace before
   this release. Until then the one-open-request rule doesn't cover them and reviewers with a limit
   can't approve them.
+- **If you use the standalone API and relied on facts sent by callers (`context`), refunds and other money actions now
+  escalate.** Either give the gateway a `context_provider`, or have two admins turn on `trust_caller_facts` on the
+  Controls page (`uvicorn verita_workspace.main:app` has one). Actions without money are unaffected.
+- With a `context_provider`, make sure it returns every section your money policies read. Sections it leaves out are no
+  longer taken from the caller unless `trust_caller_facts` is on, and returning `None` always escalates.
+- **`CumulativeFacts` was removed from `verita_connectors.payments`**, with `CumulativeRule`, `REFUNDS` and
+  `FEE_REVERSALS`; importing them now fails. Pass your own facts provider to the gateway unwrapped and put `cumulative:`
+  in the policy's action instead. `PaidBack` moved to `verita_gateway`, and a connector's `refunds_of(target)` became
+  `paid_back(action, target)`.
+- The refund policy (1.2) adds up earlier refunds. Your facts only need `payment_amount`; the gateway works out
+  `refunded_so_far` and `refundable_remaining`. If your payment connector can list refunds, give it a
+  `paid_back(action, target)` method so refunds made elsewhere count too. The example fee policy (3.3) works the same
+  way with `fee_amount`, and needs a `fee_id` argument. Republish the policy if you published your own version.
 
 ## Repository
 
@@ -238,9 +270,6 @@ Production entry points: `uvicorn verita_api.main:app` (decision API) and
 - Real file formats from payments-ops partners, Razorpay test-mode settlement reports, and a UDIR
   adapter written to the published spec
 - Tell customers in their own channel when their dispute is resolved
-- Approval limits in governed storage, changed by two people and recorded in evidence
-- A break-glass approver for teams with only one reviewer above the limit
-- Suggest "it didn't happen" once a provider's settlement window has passed
 - Provider status checks for helpdesk writes, partner disputes and MCP tools
 - Wire the standalone workspace server to disputes and chat, so follow-ups after a reconciliation run
   on their own

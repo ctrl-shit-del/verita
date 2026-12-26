@@ -29,10 +29,12 @@ from verita_gateway import (
     InMemoryEvidenceStore,
     InMemoryNonceStore,
     InMemoryRequestStore,
+    PaidBack,
     PolicyRegistry,
     TokenSigner,
     TokenVerifier,
 )
+from verita_gateway.execution import SETTLEMENT_WINDOW
 
 from .disputes_data import _post_reversal, dispute_sources
 
@@ -135,10 +137,16 @@ class PaymentProvider:
 
     directory: Directory | None = None
     refunds: list[dict[str, Any]] = field(default_factory=list)
+    keys: list[str] = field(default_factory=list)  # the idempotency key each refund was made with
+
+    def paid_back(self, action: str, payment_id: str) -> list[PaidBack]:
+        return [PaidBack(r["amount"], key) for r, key in zip(self.refunds, self.keys, strict=True)
+                if r["payment_id"] == payment_id]
 
     def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult:
         rid = f"rfnd_{len(self.refunds) + 1:04d}"
         self.refunds.append({"refund_id": rid, **args})
+        self.keys.append(idempotency_key)
         if self.directory is not None:
             for c in self.directory.data.values():
                 if any(p["payment_id"] == args.get("payment_id") for p in c["payments"]):
@@ -151,6 +159,7 @@ class HistoryUpdatingConnector:
 
     def __init__(self, inner: Any, directory: Directory) -> None:
         self.inner, self.directory = inner, directory
+        self.settlement_window = getattr(inner, "settlement_window", SETTLEMENT_WINDOW)
 
     def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult:
         result: ExecutionResult = self.inner.execute(action, args, idempotency_key)
@@ -161,6 +170,10 @@ class HistoryUpdatingConnector:
     def check(self, action: str, args: dict[str, Any], idempotency_key: str) -> Any:
         ask = getattr(self.inner, "check", None)
         return ask(action, args, idempotency_key) if ask else None
+
+    def paid_back(self, action: str, payment_id: str) -> list[PaidBack]:
+        found: list[PaidBack] = self.inner.paid_back(action, payment_id)
+        return found
 
     def happened(self, args: dict[str, Any]) -> None:
         for c in self.directory.data.values():

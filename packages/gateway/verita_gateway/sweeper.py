@@ -1,4 +1,4 @@
-"""Settles requests nobody will finish, on a timer, so nothing depends on someone opening a page."""
+"""Settles requests nobody will finish and looks into unclear ones, on a timer, so neither waits for a page view."""
 
 from __future__ import annotations
 
@@ -12,7 +12,8 @@ log = logging.getLogger("verita.sweeper")
 
 
 class Sweeper:
-    """Runs `Gateway.recover_stalled` for every tenant. Safe on several servers at once; never calls a connector."""
+    """Runs `Gateway.recover_stalled` and `suggest_outcomes` for every tenant. Safe on several servers at once. It may
+    ask a provider what happened, but never makes it do anything and never closes an unclear request."""
 
     def __init__(self, gateway: Gateway, interval: float = 60.0) -> None:
         self._gateway, self._interval = gateway, interval
@@ -26,6 +27,10 @@ class Sweeper:
                 settled += len(self._gateway.recover_stalled(tenant_id))
             except Exception as exc:  # one tenant's trouble must not stop the others, or the next round
                 log.warning("sweep failed: %s", type(exc).__name__)
+            try:
+                self._gateway.suggest_outcomes(tenant_id)
+            except Exception as exc:
+                log.warning("asking providers failed: %s", type(exc).__name__)
         return settled
 
     def start(self) -> Sweeper:
