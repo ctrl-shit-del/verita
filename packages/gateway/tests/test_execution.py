@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import itertools
 import threading
 from typing import Any
 
@@ -19,12 +20,14 @@ from verita_gateway import (
     verify_chain,
 )
 
+FEE_IDS = itertools.count(1)  # one open request per fee, so each request here is about its own
+
 
 def fee(amount: float = 29, tenant: str = "t1", **ctx_overrides: object) -> DecisionRequest:
     c = copy.deepcopy(GOOD)
     c["history"].update(ctx_overrides)  # type: ignore[attr-defined]
     return DecisionRequest(tenant_id=tenant, action="reverse_fee",
-                           args={"amount": amount, "fee_type": "late"}, context=c)
+                           args={"amount": amount, "fee_type": "late", "fee_id": f"fee_{next(FEE_IDS)}"}, context=c)
 
 
 def refund(amount: float, payment_amount: float = 2000) -> DecisionRequest:

@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from verita_connectors.payments import (
+    FEE_REVERSALS,
     REFUNDS,
     CumulativeFacts,
     PaidBack,
@@ -40,7 +41,8 @@ class Customer:
 
     def fresh_context(self, request: DecisionRequest) -> dict[str, Any]:
         return {"profile": {"standing": "good"},
-                "history": {"refunds_30d": 0, "payment_amount": ORIGINAL, "refunded_so_far": 0}}
+                "history": {"refunds_30d": 0, "payment_amount": ORIGINAL, "refunded_so_far": 0,
+                            "fee_reversals_90d": 0, "fee_amount": 34}}
 
 
 class Provider:
@@ -226,3 +228,37 @@ def test_an_incomplete_razorpay_answer_is_an_error() -> None:
     rz.key_secret = "rotated"
     with pytest.raises(RazorpayError, match="401"):
         conn.refunds_of("pay_1")
+
+
+# ---- fees --------------------------------------------------------------------------------------
+class Fees(World):  # a 34 dollar fee; up to 35 is automatic
+    action, target, rule, pack = "reverse_fee", "fee_id", FEE_REVERSALS, "cards"
+    extra: ClassVar[dict[str, Any]] = {"fee_type": "late"}
+
+
+def test_a_fee_reversed_in_parts_needs_a_person_and_stops_at_the_fee() -> None:
+    f = Fees()
+    first = f.ask(20, "fee_1")
+    assert first.decision.tier is Tier.AUTO and f.ask(20, "fee_1").repeat  # one open request per fee
+    assert f.run(first).ok and f.so_far("fee_1") == (20, 14)
+    assert f.ask(15, "fee_1").decision.matched_clause == "FR-4.5"
+    second = f.ask(14, "fee_1")
+    assert second.state is RequestState.AWAITING_APPROVAL and second.decision.matched_clause == "FR-4.6"
+    assert f.run(second).ok and f.ask(1, "fee_1").decision.tier is Tier.ESCALATE
+    assert f.ask(34, "fee_2").decision.tier is Tier.AUTO
+
+
+def test_a_fee_reversal_with_an_unknown_outcome_counts() -> None:
+    f = Fees()
+    f.provider.lose_answer = True
+    f.run(f.ask(20, "fee_1"))
+    assert f.so_far("fee_1") == (20, 14)
+    again = f.ask(14, "fee_1")
+    assert again.repeat and again.state is RequestState.NEEDS_RECONCILIATION
+
+
+def test_what_is_left_of_a_fee_is_checked_again_before_it_runs() -> None:
+    f = Fees()
+    out = f.ask(20, "fee_1")
+    f.provider.record = [PaidBack(20)]
+    assert f.run(out).error == "state_changed" and f.provider.calls == 0

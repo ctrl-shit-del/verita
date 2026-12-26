@@ -30,7 +30,7 @@ def facts(**history: Any) -> dict[str, Any]:
 
 
 def ask(context: dict[str, Any]) -> DecisionRequest:
-    return DecisionRequest(tenant_id="t1", action="reverse_fee", args={"amount": 29, "fee_type": "late"},
+    return DecisionRequest(tenant_id="t1", action="reverse_fee", args={"amount": 29, "fee_type": "late", "fee_id": "fee_1"},
                            context=context)
 
 

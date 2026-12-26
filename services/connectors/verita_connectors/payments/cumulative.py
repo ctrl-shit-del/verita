@@ -1,4 +1,4 @@
-"""How much has already been paid back on a payment, so small parts can't add up to too much.
+"""How much has already been paid back on a payment or a fee, so small parts can't add up to too much.
 
 Wraps the provider of a customer's facts and adds two of its own to `history`: what went back so far, and what is
 left. The gateway asks when a request is decided and again right before the money moves.
@@ -35,6 +35,7 @@ class CumulativeRule:
 
 
 REFUNDS = CumulativeRule("payment_id", "payment_amount", "refunded_so_far", "refundable_remaining")
+FEE_REVERSALS = CumulativeRule("fee_id", "fee_amount", "reversed_so_far", "reversible_remaining")
 
 
 def _paise(value: Any) -> int:

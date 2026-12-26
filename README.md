@@ -103,8 +103,8 @@ It opens or joins a case for a payment in their own ledger and replies from a te
 - One open request per target: while a refund, reversal or compensation for the same payment or case is open or
   its outcome is unknown, asking again on any channel gets the first request's status, not a second payment.
   Refunds are tested for every pair of WhatsApp, widget and email, and through the API.
-- Refunds on a payment are added up, from Verita's executed requests or the provider's record, whichever is higher. A
-  refund with an unknown outcome counts until it is closed. A second refund on a payment needs a person whatever its
+- Refunds on a payment, and reversals of a fee, are added up, from Verita's executed requests or the provider's record, whichever is higher. A
+  refund with an unknown outcome counts until it is closed. A second one on the same payment or fee needs a person whatever its
   size, and more than what is left escalates. Both are checked again right before the money moves.
 - An unclear outcome (timeout, reset, 5xx) is never retried or called a failure. It waits for a person, whose
   answer is refused if the provider's own record contradicts it. "It didn't happen" above the approval limit
@@ -197,7 +197,8 @@ action:
 
 - The refund policy (1.2) needs two more facts in `history`: `refunded_so_far` and `refundable_remaining`. Wrap your
   facts provider in `CumulativeFacts` (`verita_connectors.payments`), or send both with each decision if you call the
-  API without one. Without them every refund escalates. Republish the policy if you published your own version.
+  API without one. Without them every refund escalates. The example fee policy (3.3) likewise needs a `fee_id`
+  argument, and `reversed_so_far` and `reversible_remaining`. Republish the policy if you published your own version.
 
 ## Repository
 

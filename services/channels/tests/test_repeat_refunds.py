@@ -119,8 +119,8 @@ def test_asked_again_through_the_api(first: str) -> None:
     assert respelled.repeat and respelled.token is None
 
 
-def test_every_money_policy_we_serve_names_its_target() -> None:
-    for pack in ("fintech", "disputes", "core"):
+def test_every_money_policy_names_its_target() -> None:
+    for pack in ("fintech", "disputes", "core", "cards"):
         registry = PolicyRegistry.from_directory(POLICIES / pack)
         for action in registry.actions():
             assert action.exclusive_on or not action.moves_money, action.name

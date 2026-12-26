@@ -33,21 +33,21 @@ def test_decimalize_leaves_string_literals_alone() -> None:
 
 
 def test_ported_fee_policy_auto_approves_small_first_reversal(fee) -> None:  # type: ignore[no-untyped-def]
-    r = fee.evaluate({"amount": 29, "fee_type": "late"}, ctx())
+    r = fee.evaluate({"amount": 29, "fee_type": "late", "fee_id": "fee_1"}, ctx())
     assert (r.clause_id, r.tier) == ("FR-4.2", Tier.AUTO)
     assert r.message == "Done. Your late fee of $29 has been reversed."
 
 
 def test_decimal_amounts_work(fee) -> None:  # type: ignore[no-untyped-def]
-    assert fee.evaluate({"amount": 29.5, "fee_type": "late"}, ctx()).tier == Tier.AUTO
+    assert fee.evaluate({"amount": 29.5, "fee_type": "late", "fee_id": "fee_1"}, ctx()).tier == Tier.AUTO
 
 
 @pytest.mark.parametrize(
     ("args", "overrides", "clause", "tier"),
     [
-        ({"amount": 40, "fee_type": "late"}, {}, None, Tier.ESCALATE),
-        ({"amount": 29, "fee_type": "late"}, {"history__fee_reversals_90d": 1}, "FR-4.3", Tier.ESCALATE),
-        ({"amount": 29, "fee_type": "late"}, {"profile__standing": "delinquent"}, "FR-4.4", Tier.ESCALATE),
+        ({"amount": 40, "fee_type": "late", "fee_id": "fee_1"}, {}, None, Tier.ESCALATE),
+        ({"amount": 29, "fee_type": "late", "fee_id": "fee_1"}, {"history__fee_reversals_90d": 1}, "FR-4.3", Tier.ESCALATE),
+        ({"amount": 29, "fee_type": "late", "fee_id": "fee_1"}, {"profile__standing": "delinquent"}, "FR-4.4", Tier.ESCALATE),
     ],
 )
 def test_fee_policy_escalations(fee, args, overrides, clause, tier) -> None:  # type: ignore[no-untyped-def]
@@ -56,7 +56,7 @@ def test_fee_policy_escalations(fee, args, overrides, clause, tier) -> None:  # 
 
 
 def test_missing_required_args_escalate(fee) -> None:  # type: ignore[no-untyped-def]
-    r = fee.evaluate({"fee_type": "late"}, ctx())
+    r = fee.evaluate({"fee_type": "late", "fee_id": "fee_1"}, ctx())
     assert r.tier == Tier.ESCALATE
     assert r.errors == ["missing:amount"]
 
@@ -69,7 +69,7 @@ def test_missing_context_fails_closed(fee) -> None:  # type: ignore[no-untyped-d
     """
     c = ctx()
     del c["history"]["fee_reversals_90d"]  # type: ignore[attr-defined]
-    r = fee.evaluate({"amount": 29, "fee_type": "late"}, c)
+    r = fee.evaluate({"amount": 29, "fee_type": "late", "fee_id": "fee_1"}, c)
     assert r.tier == Tier.ESCALATE
     assert r.clause_id == "FR-4.3"
     assert r.errors

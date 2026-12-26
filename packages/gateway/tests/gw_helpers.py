@@ -20,7 +20,8 @@ POLICIES = ROOT / "policies"
 
 GOOD = {"profile": {"standing": "good", "tenure_years": 4.2, "credit_limit": 5000},
         "history": {"fee_reversals_90d": 0, "refunds_30d": 0, "payment_amount": 2000,
-                    "refunded_so_far": 0, "refundable_remaining": 100000}}
+                    "refunded_so_far": 0, "refundable_remaining": 100000,
+                    "reversed_so_far": 0, "reversible_remaining": 100000}}
 
 
 class FakeConnector:

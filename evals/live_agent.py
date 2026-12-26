@@ -39,6 +39,10 @@ ACTION_FOR = {"fee_reversal": "reverse_fee", "replacement_card": "issue_replacem
               "credit_limit_increase": "change_credit_limit"}
 # These two utterances ask for two things; the label only names the first.
 ALSO_ASKED = {"A1023": "change_credit_limit", "A1024": "issue_replacement_card"}
+# One charge per account that asks about one, as its statement would show it.
+FEES = {"A1001": ("late", 29), "A1002": ("service", 30), "A1003": ("annual", 95), "A1004": ("late", 50),
+        "A1005": ("service", 30), "A1007": ("late", 30), "A1022": ("service", 20), "A1024": ("late", 40),
+        "A1026": ("late", 28), "A1027": ("late", 34), "A1028": ("service", 36), "A1036": ("late", 39)}
 STOP_AFTER_ERRORS = 3  # in a row: the quota is gone or the key is wrong
 
 
@@ -56,12 +60,19 @@ class CardAccounts:
                 "credit_limit": limits.get(i, 2500 + (i % 12) * 750)}
 
     def records(self, account_id: str) -> list[dict[str, Any]]:
-        return []
+        if account_id not in FEES:
+            return []
+        kind, amount = FEES[account_id]
+        return [{"fee_id": f"fee_{account_id}", "fee_type": kind, "amount": amount, "status": "charged"}]
 
     def policy_context(self, account_id: str, action: str, args: dict[str, Any]) -> dict[str, Any]:
         p = self.profile(account_id)
+        history: dict[str, Any] = {"fee_reversals_90d": 1 if self._n(account_id) % 7 == 0 else 0}
+        for fee in self.records(account_id):
+            if fee["fee_id"] == args.get("fee_id"):
+                history["fee_amount"] = fee["amount"]
         return {"profile": {k: p[k] for k in ("standing", "tenure_years", "credit_limit")},
-                "history": {"fee_reversals_90d": 1 if self._n(account_id) % 7 == 0 else 0}}
+                "history": history}
 
 
 class MockCardDesk:

@@ -13,7 +13,7 @@ from typing import Any
 
 from verita_agent import AgentRuntime, Chunk, DirectoryContextProvider, HybridRetriever, ModelProvider, Toolbox
 from verita_connectors.helpdesk import BuiltinHelpdesk, HelpdeskAdapter, HelpdeskConnector
-from verita_connectors.payments import REFUNDS, CumulativeFacts, PaidBack
+from verita_connectors.payments import FEE_REVERSALS, REFUNDS, CumulativeFacts, PaidBack
 from verita_disputes import (
     DisputeConnector,
     DisputeContextProvider,
@@ -265,7 +265,7 @@ def build_world(provider: ModelProvider, helpdesk: HelpdeskAdapter | None = None
         context_provider=ChainedContextProvider(
             DisputeContextProvider(lambda t: holder.get(t)),
             CumulativeFacts(DirectoryContextProvider(directory, skip_actions=set(HelpdeskConnector.ACTIONS)), store,
-                            {"refund_payment": REFUNDS},
+                            {"refund_payment": REFUNDS, "reverse_fee": FEE_REVERSALS},
                             {"refund_payment": refund_connector.refunds_of})),
         governance=governance, approval_limits=APPROVAL_LIMITS,
     )
