@@ -99,14 +99,6 @@ ReconcileHook = Callable[[str, str, bool], bool]  # (tenant, request_id, happene
 ReviewHook = Callable[[str, str, bool, str | None], bool]  # (tenant, request_id, approved, token) -> handled
 
 
-def money(args: dict[str, Any]) -> float | None:
-    """The amount a request moves, whatever unit its arguments use."""
-    for name, unit in (("amount", 1), ("amount_rupees", 1), ("amount_paise", 100)):
-        if isinstance(value := args.get(name), int | float):
-            return value / unit
-    return None
-
-
 @dataclass
 class WorkspaceSettings:
     gateway: Gateway
@@ -285,7 +277,8 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
         recent = gw.list_requests(user.tenant_id, limit=25)
         rows = [build_brief(r, gw.policy(user.tenant_id, r.request.action), [], {}, []) for r in waiting]
         return render(request, "queue.html", user, waiting=rows,
-                      unknown=[build_brief(r, None, [], {}, []) for r in unknown],
+                      unknown=[build_brief(r, gw.policy(user.tenant_id, r.request.action), [], {}, [])
+                               for r in unknown],
                       escalated=[build_brief(r, None, [], {}, []) for r in escalated],
                       recent=[build_brief(r, None, [], {}, []) for r in recent],
                       killed=sorted(gw.killed(user.tenant_id)))
@@ -300,9 +293,16 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
                                 settings.evidence.records(user.tenant_id), settings.evidence.payloads(user.tenant_id),
                                 related)
 
-    def limit_note(user: User, amount: Any) -> str | None:
+    def limit_note(user: User, rec: Any) -> str | None:
+        """Why this person may not approve this request, or None."""
         cap = settings.approval_limits.get(user.principal)
-        if cap is not None and isinstance(amount, int | float) and amount > cap:
+        if cap is None:
+            return None
+        compiled = gw.policy(rec.request.tenant_id, rec.request.action)
+        amount = compiled.action.rupees(rec.request.args) if compiled is not None else None
+        if amount is None and (compiled is None or compiled.action.moves_money):
+            return "The amount can't be read, so someone without an approval limit must decide this."
+        if amount is not None and amount > cap:
             return f"Above your approval limit of {fmt(cap)}. A senior approver must decide this."
         return None
 
@@ -313,7 +313,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
         if brief.can_reconcile:
             return reconcile_page(request, user, request_id)
         return render(request, "request.html", user, b=brief, approve_codes=APPROVE_CODES, reject_codes=REJECT_CODES,
-                      over_limit=limit_note(user, rec.request.args.get("amount")))
+                      over_limit=limit_note(user, rec))
 
     def needs_second(rec: Any) -> bool:
         """"It did not happen" allows a second payment, so above the limit two people have to say it."""
@@ -323,7 +323,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
         limit = settings.reconcile_limit
         if limit is None:
             limit = min(settings.approval_limits.values(), default=None)
-        amount = money(rec.request.args)
+        amount = compiled.action.rupees(rec.request.args) if compiled is not None else None
         return limit is not None and (amount is None or amount > limit)
 
     def reconcile_page(request: Request, user: User, request_id: str, status: int = 200, **ctx: Any) -> HTMLResponse:
@@ -331,7 +331,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
         return render(request, "request.html", user, status, b=brief, approve_codes=APPROVE_CODES,
                       reject_codes=REJECT_CODES, reconcile_codes=RECONCILE_CODES, second=needs_second(rec),
                       first_by=rec.reconcile_first_by,
-                      over_limit=limit_note(user, rec.request.args.get("amount")), **ctx)
+                      over_limit=limit_note(user, rec), **ctx)
 
     @app.post("/requests/{request_id}/check", response_class=HTMLResponse)
     def check(request: Request, request_id: str, session: Session = None,
@@ -383,7 +383,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
         user = current(session)
         check_csrf(user, csrf)
         rec, brief = brief_for(user, request_id)
-        error = limit_note(user, rec.request.args.get("amount"))
+        error = limit_note(user, rec)
         if error is None:
             try:
                 reason = reason_from(APPROVE_CODES, code, note)
@@ -392,7 +392,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
                 error = str(exc)
         if error:
             return render(request, "request.html", user, 400, b=brief, approve_codes=APPROVE_CODES,
-                          reject_codes=REJECT_CODES, over_limit=limit_note(user, rec.request.args.get("amount")),
+                          reject_codes=REJECT_CODES, over_limit=limit_note(user, rec),
                           error=error)
         if settings.disputes is not None and rec.request.channel == "disputes":
             handled = settings.disputes.after_review(request_id, approved=True, token=token, by=user.principal,
@@ -414,7 +414,7 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
             gw.reject(user.tenant_id, request_id, approver=user.principal, reason=reason_from(REJECT_CODES, code, note))
         except (ValueError, GatewayError) as exc:
             return render(request, "request.html", user, 400, b=brief, approve_codes=APPROVE_CODES,
-                          reject_codes=REJECT_CODES, over_limit=limit_note(user, rec.request.args.get("amount")),
+                          reject_codes=REJECT_CODES, over_limit=limit_note(user, rec),
                           error=str(exc))
         if settings.disputes is not None and rec.request.channel == "disputes":
             settings.disputes.after_review(request_id, approved=False, token=None, by=user.principal, reason=code)
@@ -593,7 +593,8 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
         req = gw.get(user.tenant_id, case.request_id) if case.request_id else None
         alternatives = [a for a in Action if case.recommendation and a is not case.recommendation.action
                         and a.value != "wait_for_data"]
-        return render(request, "case.html", user, status, c=case, req=req, alternatives=alternatives, **ctx)
+        return render(request, "case.html", user, status, c=case, req=req, alternatives=alternatives,
+                      over_limit=limit_note(user, req) if req else None, **ctx)
 
     @app.get("/cases/{case_id}", response_class=HTMLResponse)
     def case(request: Request, case_id: str, session: Session = None) -> HTMLResponse:
@@ -617,6 +618,9 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
         check_csrf(user, csrf)
         try:
             alt = Action(alternative) if alternative else None
+            waiting = disputes(user).get(case_id).request_id
+            if verdict == "accept" and waiting and (note := limit_note(user, gw.get(user.tenant_id, waiting))):
+                raise ValueError(note)
             disputes(user).decide(case_id, by=user.principal, accept=verdict == "accept", alternative=alt,
                                   reason=reason)
         except (DisputeError, GatewayError, ValueError) as exc:

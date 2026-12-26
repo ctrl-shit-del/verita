@@ -69,11 +69,13 @@
       {% elif c.status.value == 'awaiting_decision' %}
         {% if req and req.request.requested_by == user.principal %}<p class="note warn">You requested this, so someone else must decide it.</p>
         {% else %}
+        {% if over_limit %}<p class="note warn">{{ over_limit }}</p>{% else %}
         <form method="post" action="{{ base }}/cases/{{ c.case_id }}/decide">
           <input type="hidden" name="csrf" value="{{ user.csrf }}"><input type="hidden" name="verdict" value="accept">
           <label for="ar">Agree because</label><input id="ar" name="reason" required placeholder="e.g. settlement file shows R">
           <button class="primary">Agree and run</button>
         </form>
+        {% endif %}
         <form method="post" action="{{ base }}/cases/{{ c.case_id }}/decide" class="sep">
           <input type="hidden" name="csrf" value="{{ user.csrf }}"><input type="hidden" name="verdict" value="override">
           <label for="alt">I'd do something else</label>

@@ -194,7 +194,7 @@ def build_brief(rec: RequestRecord, policy: CompiledPolicy | None, records: list
     warnings = list(d.evaluation_errors)
     if policy and policy.policy.version != d.policy_version:
         warnings.append(f"Decided under {d.policy_id}@{d.policy_version}; {policy.policy.version} is active now.")
-    amount = req.args.get("amount")
+    amount = policy.action.rupees(req.args) if policy else req.args.get("amount")
     refs = {rec.result.reference} if rec.result and rec.result.reference else set()
     result = None
     if rec.result:

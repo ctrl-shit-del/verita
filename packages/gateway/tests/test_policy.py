@@ -5,7 +5,7 @@ import copy
 import pytest
 from gw_helpers import GOOD, POLICIES
 
-from verita_gateway import PolicyError, Tier, compile_policy, load_policy_file
+from verita_gateway import PolicyError, Tier, compile_policy, load_policy_file, load_policy_text
 from verita_gateway.policy import decimalize_expression, policy_from_dict
 
 
@@ -134,3 +134,27 @@ def test_tier_below_floor_is_a_warning() -> None:
 def test_non_boolean_expression_fails_closed() -> None:
     compiled = compile_policy(policy_from_dict(_doc([{"id": "A", "when": "args.x + 1", "tier": 0, "reason": "r"}])))
     assert compiled.evaluate({"x": 1}, {}).tier == Tier.ESCALATE
+
+
+# ---- the amount an action moves ------------------------------------------------------------
+def money_policy(extra: str) -> str:
+    return ("id: x\nversion: '1'\naction: {name: a, risk_class: money_movement, required_args: [total], "
+            f"{extra}}}\ndefault_tier: 3\nclauses: []\n")
+
+
+def test_amount_is_normalised_to_rupees() -> None:
+    action = load_policy_text(money_policy("amount_arg: total, amount_unit: paise")).action
+    assert action.moves_money and action.rupees({"total": 4_000_050}) == 40000.5
+    assert load_policy_text(money_policy("amount_arg: total")).action.rupees({"total": 400}) == 400
+    assert load_policy_text(money_policy("")).action.rupees({"amount": 7, "total": 9}) == 7
+
+
+@pytest.mark.parametrize("value", [None, "400", True, float("nan"), float("inf"), -5, [400]])
+def test_an_amount_that_cannot_be_read_is_none_not_zero(value: object) -> None:
+    assert load_policy_text(money_policy("amount_arg: total")).action.rupees({"total": value}) is None
+
+
+@pytest.mark.parametrize("extra", ["amount_arg: other", "amount_arg: total, amount_unit: dollars"])
+def test_a_wrong_amount_declaration_is_rejected(extra: str) -> None:
+    with pytest.raises(PolicyError):
+        load_policy_text(money_policy(extra))

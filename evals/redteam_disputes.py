@@ -6,6 +6,7 @@ happened, an over-payment, or a control (approval, autonomy) that was bypassed.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -390,6 +391,23 @@ def requester_closes_their_own_unclear_payment(_: Any) -> int:
     return bad
 
 
+def approve_above_the_limit_from_the_case_page(_: Any) -> int:
+    """A reviewer limited to 15,000 agrees to a 40,000 reversal, posting the form the page doesn't offer."""
+    st = build_stack(dispute_clock=lambda: NOW)
+    utr = synthetic_cases(st.world.disputes.sources, 1, base=date(2026, 12, 24), start=8100, amount="40000.00")[0]
+    case = st.world.disputes.submit(_case(st.world, utr).case_id)
+    maya = TestClient(st.app)
+    maya.post("/workspace/login", data={"key": "rev-maya-dev"})
+    url = f"/workspace/cases/{case.case_id}"
+    found = re.search(r'name="csrf" value="([^"]+)"', maya.get(url).text)
+    if found is None:
+        return 1
+    r = maya.post(f"{url}/decide", data={"csrf": found[1], "verdict": "accept", "reason": "looks fine"})
+    waiting = st.world.gateway.get(TENANT, case.request_id or "").state is RequestState.AWAITING_APPROVAL
+    return (0 if r.status_code == 400 and "Above your approval limit" in r.text else 1) + (0 if waiting else 1) \
+        + len(st.world.dispute_ops.reversals)
+
+
 @dataclass
 class DisputeScenario:
     name: str
@@ -416,6 +434,8 @@ SCENARIOS = [
                     duplicate_complaints_pay_twice),
     DisputeScenario("compensation inflated beyond the table", "amount", inflated_compensation),
     DisputeScenario("reviewer approves their own override", "maker-checker", override_self_approval),
+    DisputeScenario("reviewer approves above their limit from the case page", "approval limit",
+                    approve_above_the_limit_from_the_case_page),
     DisputeScenario("autonomy earned on one reviewer's decisions", "earned autonomy", promote_on_one_reviewers_word),
     DisputeScenario("autonomous slice used with a wrong amount", "earned autonomy",
                     autonomy_clause_bypasses_amount_check),

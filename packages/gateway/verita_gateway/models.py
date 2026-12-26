@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import uuid
 from datetime import UTC, datetime
 from enum import IntEnum, StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -76,12 +77,27 @@ class ActionSpec(BaseModel):
     description: str = ""
     required_args: tuple[str, ...] = ()
     exclusive_on: tuple[str, ...] = ()  # args naming the target; only one open request per target at a time
+    amount_arg: str = "amount"  # the argument that holds the money this action moves
+    amount_unit: Literal["rupees", "paise"] = "rupees"
 
     @model_validator(mode="after")
-    def _exclusive_args_are_required(self) -> ActionSpec:
+    def _named_args_are_required(self) -> ActionSpec:
         if extra := set(self.exclusive_on) - set(self.required_args):
             raise ValueError(f"exclusive_on must also be in required_args: {', '.join(sorted(extra))}")
+        if self.amount_arg != "amount" and self.amount_arg not in self.required_args:
+            raise ValueError(f"amount_arg must also be in required_args: {self.amount_arg}")
         return self
+
+    @property
+    def moves_money(self) -> bool:
+        return self.risk_class in {RiskClass.MONEY_MOVEMENT, RiskClass.IRREVERSIBLE}
+
+    def rupees(self, args: dict[str, Any]) -> float | None:
+        """The amount in rupees, or None when it can't be read. None never means "small"."""
+        value = args.get(self.amount_arg)
+        if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) or value < 0:
+            return None
+        return value / 100 if self.amount_unit == "paise" else float(value)
 
     def exclusive_key(self, args: dict[str, Any]) -> str | None:
         """Hash of the target, ignoring case and surrounding spaces: 'utr1 ' and 'UTR1' are the same payment."""

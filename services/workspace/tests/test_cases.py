@@ -179,3 +179,83 @@ def test_a_second_costly_review_reuses_the_open_proposal(running: Stack) -> None
                                             reason="credited")
     book = running.workspace.state.proposals
     assert len([p for p in book.for_tenant(TENANT) if p.status == "open"]) == 1
+
+
+# ---- approval limits -------------------------------------------------------------------------
+def reversal(st: Stack, rupees: str) -> tuple[str, str]:
+    utr = synthetic_cases(st.world.disputes.sources, 1, base=date(2026, 12, 24), start=8000, amount=rupees)[0]
+    case = st.world.disputes.submit(open_case(st, utr))
+    assert case.status is CaseStatus.AWAITING_DECISION
+    return case.case_id, case.request_id
+
+
+def agree(c: TestClient, page: str, cid: str, rid: str) -> tuple[str, int, str]:
+    """Approve from the case page or the queue, whether or not the page offers it. Returns the page before."""
+    if page == "case":
+        url, action = f"{WS}/cases/{cid}", "decide"
+        data = {"verdict": "accept", "reason": "settlement shows R"}
+    else:
+        url, action, data = f"{WS}/requests/{rid}", "approve", {"code": "verified_records"}
+    before = c.get(url).text
+    r = c.post(f"{url}/{action}", data={"csrf": csrf(before), **data})
+    return before, r.status_code, r.text
+
+
+@pytest.mark.parametrize("page", ["case", "queue"])
+def test_limit_applies_to_a_large_reversal_on_both_pages(st: Stack, page: str) -> None:
+    cid, rid = reversal(st, "40000.00")
+    maya = login(st, "rev-maya-dev")  # limit 15,000
+    assert "40,000" in maya.get(f"{WS}/queue").text
+    before, status, after = agree(maya, page, cid, rid)
+    assert "Above your approval limit" in before and "and run" not in before
+    assert status == 400 and "Above your approval limit" in after
+    assert st.world.dispute_ops.reversals == {} and st.world.disputes.store.shadow(TENANT) == []
+    assert agree(login(st, "adm-neha-dev"), page, cid, rid)[1] == 200  # no limit
+    assert len(st.world.dispute_ops.reversals) == 1
+
+
+@pytest.mark.parametrize("page", ["case", "queue"])
+def test_limit_lets_a_small_reversal_through_on_both_pages(st: Stack, page: str) -> None:
+    cid, rid = reversal(st, "400.00")
+    before, status, _ = agree(login(st, "rev-maya-dev"), page, cid, rid)
+    assert "and run" in before and status == 200 and len(st.world.dispute_ops.reversals) == 1
+
+
+@pytest.mark.parametrize("page", ["case", "queue"])
+def test_unreadable_amount_needs_someone_without_a_limit(st: Stack, page: str) -> None:
+    cid, rid = reversal(st, "400.00")
+    action = st.world.gateway.policy(TENANT, "reverse_payment").policy.action
+    object.__setattr__(action, "amount_arg", "amount")  # a policy published before amounts were declared
+    before, status, _ = agree(login(st, "rev-maya-dev"), page, cid, rid)
+    assert "amount can&#39;t be read" in before and status == 400 and st.world.dispute_ops.reversals == {}
+    assert agree(login(st, "adm-neha-dev"), page, cid, rid)[1] == 200
+
+
+def test_a_reviewer_over_their_limit_can_still_override(st: Stack) -> None:
+    cid, _ = reversal(st, "40000.00")
+    maya = login(st, "rev-maya-dev")
+    page = maya.get(f"{WS}/cases/{cid}").text
+    maya.post(f"{WS}/cases/{cid}/decide", data={"csrf": csrf(page), "verdict": "override", "alternative": "escalate_to_team",
+                                                "reason": "needs a closer look"})
+    assert st.world.disputes.get(cid).status is CaseStatus.ESCALATED and st.world.dispute_ops.reversals == {}
+
+
+@pytest.mark.parametrize(("rupees", "closed_by_one"), [("40000.00", False), ("400.00", True)])
+def test_second_reviewer_rule_uses_the_reversal_amount(st: Stack, rupees: str, closed_by_one: bool) -> None:
+    from verita_gateway import RequestState
+
+    cid, rid = reversal(st, rupees)
+    ops, real = st.world.dispute_ops, st.world.dispute_ops.reverse
+
+    def lost(**kw: object) -> str:
+        raise TimeoutError
+
+    ops.reverse = lost
+    neha = login(st, "adm-neha-dev")
+    agree(neha, "case", cid, rid)
+    ops.reverse = real
+    page = neha.get(f"{WS}/requests/{rid}").text
+    neha.post(f"{WS}/requests/{rid}/reconcile", data={"csrf": csrf(page), "outcome": "did_not_happen",
+                                                      "code": "statement"})
+    state = st.world.gateway.get(TENANT, rid).state
+    assert state is (RequestState.FAILED if closed_by_one else RequestState.NEEDS_RECONCILIATION)
