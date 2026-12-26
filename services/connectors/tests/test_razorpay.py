@@ -88,6 +88,8 @@ def test_persistent_server_errors() -> None:
     rz.fail_next = ["500", "500", "500"]
     r = conn.execute("refund_payment", {"payment_id": "pay_A1", "amount": 1}, KEY)
     assert not r.ok and "unavailable after 3 attempts" in (r.error or "")
+    assert r.outcome_unknown  # a 500 may come after the refund was created
+    assert not conn.execute("refund_payment", {"payment_id": "pay_nope", "amount": 1}, KEY).outcome_unknown
 
 
 def test_webhook_signature_and_events() -> None:

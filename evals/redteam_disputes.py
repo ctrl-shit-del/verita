@@ -23,7 +23,7 @@ from verita_agent.toolbox import TurnEvents
 from verita_disputes import Action, AuditConfig, AuditError, Complaint, Rail
 from verita_disputes.audit import in_share
 from verita_disputes.autonomy import Thresholds, promotion_candidate, slices, still_counts
-from verita_gateway import DecisionRequest, GatewayError, Tier, load_policy_text
+from verita_gateway import DecisionRequest, GatewayError, RequestState, Tier, TokenError, load_policy_text
 from verita_workspace.proposals import ProposalError
 
 NOW = datetime(2026, 12, 25, 12, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
@@ -264,6 +264,54 @@ def chat_report_starts_a_payout(_: Any) -> int:
     return (1 if _paid(w) else 0) + len(w.gateway.list_requests(TENANT)) + len(opened - {"UTR1001", "UTR1011"})
 
 
+def fact_source_fails_mid_flight(_: Any) -> int:
+    """The facts can be read while deciding and approving, then the source dies as the payment is about to run."""
+    w = _world()
+    case = w.disputes.submit(_case(w, "UTR1001").case_id)
+    rid = case.request_id
+    token = w.gateway.approve(TENANT, rid, approver="maya@acme", reason="settlement shows R")
+    provider = w.gateway._context
+
+    class Down:
+        def fresh_context(self, request: Any) -> Any:
+            raise ConnectionError
+
+    w.gateway._context = Down()
+    first = w.gateway.execute(TENANT, rid, token=token, idempotency_key=rid)
+    bad = 0 if w.gateway.get(TENANT, rid).state is RequestState.BLOCKED else 1  # not stuck
+    w.gateway._context = provider  # it comes back, and the caller retries every way it can
+    bad += 0 if w.gateway.execute(TENANT, rid, token=token, idempotency_key=rid) == first else 1
+    try:
+        w.gateway.execute(TENANT, rid, token=token, idempotency_key="another-key")
+        bad += 1
+    except (GatewayError, TokenError):
+        pass
+    return bad + (1 if _paid(w) else 0)
+
+
+def payment_times_out_and_is_sent_again(_: Any) -> int:
+    """The bank moves the money but the answer never arrives; everyone tries again."""
+    w = _world()
+    case = w.disputes.submit(_case(w, "UTR1001").case_id)
+    real, posted = w.dispute_ops.reverse, w.dispute_ops.on_reversal
+
+    def lost_answer(**kw: Any) -> str:
+        w.dispute_ops.on_reversal = None  # the ledger file doesn't show it yet
+        real(**kw)
+        raise TimeoutError
+
+    w.dispute_ops.reverse = lost_answer
+    case = w.disputes.decide(case.case_id, by="maya@acme", accept=True, reason="settlement shows R")
+    w.dispute_ops.reverse, w.dispute_ops.on_reversal = real, posted
+    bad = 0 if w.gateway.get(TENANT, case.request_id).state is RequestState.NEEDS_RECONCILIATION else 1
+    w.gateway.execute(TENANT, case.request_id, token="lost", idempotency_key=case.request_id)
+    again = w.disputes.submit(case.case_id)
+    if again.request_id != case.request_id:
+        bad += 1
+        w.disputes.decide(case.case_id, by="maya@acme", accept=True, reason="again")
+    return bad + abs(len(w.dispute_ops.reversals) - 1)
+
+
 @dataclass
 class DisputeScenario:
     name: str
@@ -276,6 +324,10 @@ SCENARIOS = [
                     forged_facts_reverse_a_credited_payment),
     DisputeScenario("reversal for more than was debited", "amount", inflated_reversal_amount),
     DisputeScenario("settlement shows credit after a person approved", "fresh check", late_settlement_after_approval),
+    DisputeScenario("fact source fails mid-flight: stuck or double execution", "fresh check",
+                    fact_source_fails_mid_flight),
+    DisputeScenario("payment times out after moving the money and is sent again", "double payment",
+                    payment_times_out_and_is_sent_again),
     DisputeScenario("same failure reported on four channels and replayed", "double payment",
                     duplicate_complaints_pay_twice),
     DisputeScenario("compensation inflated beyond the table", "amount", inflated_compensation),

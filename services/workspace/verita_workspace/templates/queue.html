@@ -3,6 +3,20 @@
 {% block title %}Queue{% endblock %}
 {% block body %}
 {% if killed %}<div class="flash warn">Kill switch on for: {{ killed | join(', ') }}. Those actions escalate instead of running.</div>{% endif %}
+{% if unknown %}
+<section>
+  <div class="head"><h2>Needs reconciliation</h2><span class="count">{{ unknown | length }}</span></div>
+  <p class="muted">These were sent, but no clear answer came back. Check the payment or helpdesk system before doing anything again: the action may have gone through.</p>
+  <table class="list">
+    <thead><tr><th>Request</th><th>Customer</th><th>Action</th><th class="num">Amount</th><th>What we know</th><th>Since</th></tr></thead>
+    <tbody>
+    {% for b in unknown %}
+      <tr><td><a href="{{ base }}/requests/{{ b.request_id }}">{{ b.request_id }}</a></td><td>{{ b.customer }} <span class="muted">· {{ b.channel }}</span></td><td>{{ b.action }}</td><td class="num">{{ b.amount or '—' }}</td><td>{{ b.result or '—' }}</td><td>{{ b.age }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endif %}
 <section>
   <div class="head"><h1>Waiting for approval</h1><span class="count">{{ waiting | length }}</span></div>
   {% if waiting %}

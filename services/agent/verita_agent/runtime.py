@@ -19,7 +19,7 @@ from typing import Any
 
 from . import claimcheck
 from .provider import ModelProvider, ProviderError, Usage, time_limit
-from .toolbox import Session, Toolbox, TurnEvents, tool_result_block
+from .toolbox import OUTCOME_UNKNOWN, Session, Toolbox, TurnEvents, tool_result_block
 
 DEFAULT_SYSTEM = (
     "You are {company}'s customer service assistant. You can search the help centre, look up this customer's "
@@ -149,7 +149,8 @@ class AgentRuntime:
         result = gw.execute(session.tenant_id, request_id, token=token, idempotency_key=request_id,
                             connector=self.toolbox.connectors.get(action))
         rec = gw.get(session.tenant_id, request_id)
-        text = rec.decision.completion_message if result.ok else FALLBACK
+        text = (rec.decision.completion_message if result.ok
+                else OUTCOME_UNKNOWN if result.outcome_unknown else FALLBACK)
         session.tried.append(f"{action} after verification/approval -> {rec.state.value}")
         return AgentReply(text=text, decisions=[{"request_id": request_id, "action": action,
                                                  "tier": int(rec.decision.tier), "state": rec.state.value,

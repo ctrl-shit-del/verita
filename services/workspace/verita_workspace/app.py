@@ -253,12 +253,16 @@ def create_workspace_app(settings: WorkspaceSettings) -> FastAPI:
     @app.get("/queue", response_class=HTMLResponse)
     def queue(request: Request, session: Session = None) -> HTMLResponse:
         user = current(session)
+        gw.recover_stalled(user.tenant_id)  # attempts whose server died show up below instead of staying "running"
+        unknown = gw.list_requests(user.tenant_id, {RequestState.NEEDS_RECONCILIATION})
+        unknown.sort(key=lambda r: r.updated_at)
         waiting = gw.list_requests(user.tenant_id, {RequestState.AWAITING_APPROVAL})
         waiting.sort(key=lambda r: r.decision.created_at)  # oldest first: they have waited longest
         escalated = gw.list_requests(user.tenant_id, {RequestState.ESCALATED}, limit=50)
         recent = gw.list_requests(user.tenant_id, limit=25)
         rows = [build_brief(r, gw.policy(user.tenant_id, r.request.action), [], {}, []) for r in waiting]
         return render(request, "queue.html", user, waiting=rows,
+                      unknown=[build_brief(r, None, [], {}, []) for r in unknown],
                       escalated=[build_brief(r, None, [], {}, []) for r in escalated],
                       recent=[build_brief(r, None, [], {}, []) for r in recent],
                       killed=sorted(gw.killed(user.tenant_id)))

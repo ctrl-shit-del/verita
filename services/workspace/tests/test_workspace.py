@@ -311,3 +311,38 @@ def test_unreadable_governance_state_fails_closed(st: Stack) -> None:
     wa(st, "please refund the late fee")
     assert st.world.razorpay.refunds == {}
     assert st.world.gateway.list_requests(TENANT, {RequestState.ESCALATED})
+
+
+# ---- unknown outcomes ----------------------------------------------------------------------
+def test_unknown_outcomes_are_listed_in_the_queue(st: Stack) -> None:
+    rid = approval_request(st)
+
+    class TimesOut:
+        def execute(self, action: str, args: dict[str, object], idempotency_key: str) -> None:
+            raise TimeoutError
+
+    st.world.toolbox.connectors["refund_payment"] = TimesOut()  # type: ignore[assignment]
+    neha = login(st, "adm-neha-dev")
+    assert "Needs reconciliation" not in neha.get(f"{WS}/queue").text
+    page = neha.get(f"{WS}/requests/{rid}").text
+    neha.post(f"{WS}/requests/{rid}/approve", data={"csrf": csrf(page), "code": "verified_records", "note": "ok"})
+    assert st.world.gateway.get(TENANT, rid).state is RequestState.NEEDS_RECONCILIATION
+    queue = neha.get(f"{WS}/queue").text
+    section = queue.split("Needs reconciliation")[1].split("</section>")[0]
+    assert rid in section and "connector_error: TimeoutError" in section
+    told = st.whatsapp.texts_to(ASHA)[-1]
+    assert "can't confirm yet" in told and "initiated" not in told
+
+
+def test_opening_the_queue_settles_requests_whose_server_died(st: Stack) -> None:
+    from datetime import timedelta
+
+    gw = st.world.gateway
+    rid = approval_request(st)
+    gw.approve(TENANT, rid, approver="neha@acme", reason="ok")
+    gw._store.transition(TENANT, rid, {RequestState.AUTHORIZED}, RequestState.EXECUTING, idempotency_key=rid,
+                         connector_called_at=gw.get(TENANT, rid).updated_at)
+    c = login(st, "rev-maya-dev")
+    assert "Needs reconciliation" not in c.get(f"{WS}/queue").text  # it may still be running
+    gw._stall_after = timedelta(0)
+    assert rid in c.get(f"{WS}/queue").text.split("Needs reconciliation")[1].split("</section>")[0]

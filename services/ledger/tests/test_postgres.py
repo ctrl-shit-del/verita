@@ -149,3 +149,35 @@ def test_gateway_on_postgres_end_to_end() -> None:
     ev = PostgresEvidenceStore(APP)
     assert [r.kind for r in ev.records(t)] == ["decision", "approved", "execution"]
     assert verify_chain(ev.records(t), ev.payloads(t)).ok
+
+
+@pytest.mark.parametrize("called", [False, True])
+def test_a_dead_attempt_is_settled_after_a_restart(called: bool) -> None:
+    from datetime import timedelta
+    from pathlib import Path
+
+    from verita_gateway import RequestState
+
+    reg = PolicyRegistry.from_directory(Path(__file__).resolve().parents[3] / "policies" / "fintech")
+    t, signer, conn = tenant(), TokenSigner(), Conn()
+
+    def server(stall_after: timedelta) -> Gateway:
+        return Gateway(registries={t: reg}, store=PostgresRequestStore(APP), evidence=PostgresEvidenceStore(APP),
+                       signer=signer, verifier=TokenVerifier(signer.public_key, PostgresNonceStore(APP)),
+                       connectors={"refund_payment": conn}, stall_after=stall_after)
+
+    gw = server(timedelta(minutes=10))
+    out = gw.decide(DecisionRequest(
+        tenant_id=t, action="refund_payment", args={"payment_id": "pay_1", "amount": 100},
+        context={"profile": {"standing": "good"}, "history": {"refunds_30d": 0, "payment_amount": 20000}}))
+    rid = out.decision.request_id
+    marks = {"connector_called_at": gw.get(t, rid).updated_at} if called else {}
+    PostgresRequestStore(APP).transition(t, rid, {RequestState.AUTHORIZED}, RequestState.EXECUTING,
+                                         idempotency_key="k", **marks)
+    assert gw.recover_stalled(t) == []
+    restarted = server(timedelta(0))
+    (rec,) = restarted.recover_stalled(t)
+    assert rec.state is (RequestState.NEEDS_RECONCILIATION if called else RequestState.BLOCKED)
+    assert restarted.execute(t, rid, token=out.token or "", idempotency_key="k") == rec.result and conn.calls == 0
+    ev = PostgresEvidenceStore(APP)
+    assert len(ev.records(t)) == 2 and verify_chain(ev.records(t), ev.payloads(t)).ok

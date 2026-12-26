@@ -10,7 +10,7 @@ from typing import Any
 
 from verita_gateway import ExecutionResult
 
-from .base import HelpdeskAdapter, HelpdeskError, Priority, TicketBrief, TicketStatus
+from .base import HelpdeskAdapter, HelpdeskError, HelpdeskOutcomeUnknown, Priority, TicketBrief, TicketStatus
 
 
 class HelpdeskConnector:
@@ -42,5 +42,6 @@ class HelpdeskConnector:
                 )
                 return ExecutionResult(ok=True, reference=t.id)
         except (HelpdeskError, KeyError, ValueError) as exc:
-            return ExecutionResult(ok=False, error=f"helpdesk_error: {exc}")
+            return ExecutionResult(ok=False, error=f"helpdesk_error: {exc}",
+                                   outcome_unknown=isinstance(exc, HelpdeskOutcomeUnknown))
         return ExecutionResult(ok=False, error=f"unsupported action {action}")

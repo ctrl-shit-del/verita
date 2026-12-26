@@ -167,7 +167,7 @@ def test_connector_failures_are_recorded() -> None:
     out = g.decide(fee())
     result = g.execute("t1", out.decision.request_id, token=out.token, idempotency_key="k")
     assert not result.ok and result.error == "connector_error: RuntimeError"
-    assert g.get("t1", out.decision.request_id).state == RequestState.FAILED
+    assert g.get("t1", out.decision.request_id).state == RequestState.NEEDS_RECONCILIATION  # it may have gone through
     assert ev.records("t1")[-1].kind == "execution"
 
 

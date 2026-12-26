@@ -88,12 +88,13 @@ class RazorpayRefundConnector:
         headers = {"Authorization": self._auth, "Content-Type": "application/json",
                    "X-Refund-Idempotency": idempotency_key}
         url = f"{self._base}/v1/payments/{payment_id}/refund"
-        last = ""
+        last, unsure = "", False  # unsure: an attempt may have created the refund
         for attempt in range(1, self._max_attempts + 1):
             try:
                 resp = self._client.post(url, json=body, headers=headers)
             except _TRANSPORT_ERRORS as exc:
                 last = f"network: {type(exc).__name__}"  # safe to retry: same idempotency key
+                unsure = True
                 self._sleep(min(2 ** attempt, 20))
                 continue
             if resp.status_code == 200:
@@ -102,6 +103,7 @@ class RazorpayRefundConnector:
                     "status": r.get("status"), "amount": from_paise(int(r.get("amount", 0))),
                     "speed_requested": r.get("speed_requested"), "payment_id": r.get("payment_id")})
             if resp.status_code >= 500 or resp.status_code == 429:
+                unsure = unsure or resp.status_code >= 500
                 last = f"http {resp.status_code}"
                 self._sleep(min(2 ** attempt, 20))
                 continue
@@ -109,8 +111,9 @@ class RazorpayRefundConnector:
                 desc = resp.json().get("error", {}).get("description", "")
             except ValueError:
                 desc = resp.text[:200]
-            return ExecutionResult(ok=False, error=f"razorpay_rejected: {desc}")
-        return ExecutionResult(ok=False, error=f"razorpay_unavailable after {self._max_attempts} attempts: {last}")
+            return ExecutionResult(ok=False, error=f"razorpay_rejected: {desc}", outcome_unknown=unsure)
+        return ExecutionResult(ok=False, error=f"razorpay_unavailable after {self._max_attempts} attempts: {last}",
+                               outcome_unknown=unsure)
 
 
 # ---- webhooks ----------------------------------------------------------------------------

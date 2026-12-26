@@ -85,20 +85,25 @@ class DisputeConnector:
         self.ops, self.portal = ops, portal
 
     def execute(self, action: str, args: dict[str, Any], idempotency_key: str) -> ExecutionResult:
+        # Bad arguments fail here, before anything is sent. An error from the back office or the portal is left to
+        # the gateway: the money may have moved, so a person has to check.
         try:
-            if action == "reverse_payment":
-                ref = self.ops.reverse(utr=str(args["utr"]), amount_paise=int(args["amount_paise"]),
-                                       idempotency_key=idempotency_key)
-            elif action == "pay_compensation":
-                ref = self.ops.credit_compensation(utr=str(args["utr"]), amount_rupees=int(args["amount_rupees"]),
-                                                   idempotency_key=idempotency_key)
-            elif action == "raise_partner_dispute":
-                ref = self.portal.raise_case(utr=str(args["utr"]), rail=str(args["rail"]),
-                                             amount_paise=args.get("amount_paise"), reason=str(args.get("reason", "")))
-            elif action == "reject_dispute":
-                ref = f"closed:{args['case_id']}"
-            else:
-                return ExecutionResult(ok=False, error=f"unknown action {action}")
-        except Exception as exc:
-            return ExecutionResult(ok=False, error=str(exc))
+            utr = "" if action == "reject_dispute" else str(args["utr"])
+            paise = int(args["amount_paise"]) if action == "reverse_payment" else 0
+            rupees = int(args["amount_rupees"]) if action == "pay_compensation" else 0
+            rail = str(args["rail"]) if action == "raise_partner_dispute" else ""
+            case_id = str(args["case_id"]) if action == "reject_dispute" else ""
+        except (KeyError, TypeError, ValueError) as exc:
+            return ExecutionResult(ok=False, error=f"bad arguments: {type(exc).__name__}")
+        if action == "reverse_payment":
+            ref = self.ops.reverse(utr=utr, amount_paise=paise, idempotency_key=idempotency_key)
+        elif action == "pay_compensation":
+            ref = self.ops.credit_compensation(utr=utr, amount_rupees=rupees, idempotency_key=idempotency_key)
+        elif action == "raise_partner_dispute":
+            ref = self.portal.raise_case(utr=utr, rail=rail, amount_paise=args.get("amount_paise"),
+                                         reason=str(args.get("reason", "")))
+        elif action == "reject_dispute":
+            ref = f"closed:{case_id}"
+        else:
+            return ExecutionResult(ok=False, error=f"unknown action {action}")
         return ExecutionResult(ok=True, reference=ref)

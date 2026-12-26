@@ -12,6 +12,7 @@ from verita_connectors.helpdesk import (
     FreshdeskAdapter,
     HelpdeskConnector,
     HelpdeskError,
+    HelpdeskOutcomeUnknown,
     Priority,
     TicketBrief,
     TicketStatus,
@@ -108,7 +109,7 @@ def test_freshdesk_dropped_response_after_create_does_not_duplicate() -> None:
 def test_freshdesk_persistent_server_errors_raise() -> None:
     a, state, _ = freshdesk()
     state.fail_next = ["500", "500", "500"]
-    with pytest.raises(HelpdeskError, match="after 3 attempts"):
+    with pytest.raises(HelpdeskOutcomeUnknown, match="after 3 attempts"):
         a.update_ticket("1", status=TicketStatus.PENDING)
 
 

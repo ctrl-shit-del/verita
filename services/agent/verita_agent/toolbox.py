@@ -26,6 +26,8 @@ from .knowledge import Hit
 from .priority import Signals, prioritize
 from .provider import MALFORMED, Message, ToolCall, ToolSpec
 
+OUTCOME_UNKNOWN = ("I can't confirm yet whether that went through, so our team is checking it. Please don't send the "
+                   "request again; we'll update you.")
 DEFAULT_SLA = {1: "within 1 hour", 2: "within 4 hours", 3: "within 1 business day", 4: "within 2 business days"}
 
 TOOLS: tuple[ToolSpec, ...] = (
@@ -257,7 +259,7 @@ class Toolbox:
             result = self.gateway.execute(session.tenant_id, d.request_id, token=out.token,
                                           idempotency_key=d.request_id, connector=self.connectors.get(action))
             state = self.gateway.get(session.tenant_id, d.request_id).state.value
-            message = d.completion_message if result.ok else (
+            message = d.completion_message if result.ok else OUTCOME_UNKNOWN if result.outcome_unknown else (
                 "I couldn't complete that just now, so I've passed it to our team.")
             session.tried.append(f"{description} -> {'done' if result.ok else 'failed: ' + str(result.error)}")
         else:

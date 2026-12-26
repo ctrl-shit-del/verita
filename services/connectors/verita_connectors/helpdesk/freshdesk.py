@@ -16,7 +16,7 @@ from typing import Any
 
 import httpx
 
-from .base import OPEN_STATUSES, HelpdeskError, Priority, Ticket, TicketBrief, TicketStatus
+from .base import OPEN_STATUSES, HelpdeskError, HelpdeskOutcomeUnknown, Priority, Ticket, TicketBrief, TicketStatus
 
 # Freshdesk: 1 Low, 2 Medium, 3 High, 4 Urgent.  Verita: P1 urgent ... P4 low.
 _TO_FD_PRIORITY = {Priority.P1: 4, Priority.P2: 3, Priority.P3: 2, Priority.P4: 1}
@@ -132,12 +132,14 @@ class FreshdeskAdapter:
     def _request(self, method: str, path: str, *, expect: int, json: Any = None, params: Any = None,
                  recover: Callable[[], Ticket | None] | None = None) -> Any:
         last_error = ""
+        failure: type[HelpdeskError] = HelpdeskError
         for attempt in range(1, self._max_attempts + 1):
             try:
                 resp = self._client.request(method, self._base + path, json=json, params=params,
                                             headers=self._headers)
             except _TRANSPORT_ERRORS as exc:
                 last_error = f"network: {type(exc).__name__}"
+                failure = HelpdeskOutcomeUnknown
                 if recover is not None and (found := recover()) is not None:
                     return found
                 self._sleep(min(2 ** attempt, MAX_RETRY_AFTER_SECONDS))
@@ -151,9 +153,10 @@ class FreshdeskAdapter:
                 continue
             if resp.status_code >= 500:
                 last_error = f"server error {resp.status_code}"
+                failure = HelpdeskOutcomeUnknown
                 if recover is not None and (found := recover()) is not None:
                     return found
                 self._sleep(min(2 ** attempt, MAX_RETRY_AFTER_SECONDS))
                 continue
-            raise HelpdeskError(f"Freshdesk {method} {path} failed: {resp.status_code} {resp.text[:200]}")
-        raise HelpdeskError(f"Freshdesk {method} {path} failed after {self._max_attempts} attempts: {last_error}")
+            raise failure(f"Freshdesk {method} {path} failed: {resp.status_code} {resp.text[:200]}")
+        raise failure(f"Freshdesk {method} {path} failed after {self._max_attempts} attempts: {last_error}")

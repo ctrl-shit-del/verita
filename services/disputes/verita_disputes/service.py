@@ -190,6 +190,8 @@ class DisputeService:
             return case
         if rec.action is Action.WAIT:
             return case
+        if rec.action in GOVERNED and case.request_id and self._unsettled(case.request_id):
+            return case  # the last attempt may have moved the money; a second request could move it twice
         if rec.action is Action.ESCALATE:
             case.status = CaseStatus.ESCALATED
             case.log("escalated", because=rec.because)
@@ -203,6 +205,13 @@ class DisputeService:
         try:
             return self.gateway.get(self.tenant_id, request_id).state in {
                 RequestState.AWAITING_APPROVAL, RequestState.AWAITING_STEP_UP}
+        except GatewayError:
+            return False
+
+    def _unsettled(self, request_id: str) -> bool:
+        try:
+            return self.gateway.get(self.tenant_id, request_id).state in {
+                RequestState.EXECUTING, RequestState.NEEDS_RECONCILIATION}
         except GatewayError:
             return False
 
@@ -278,7 +287,8 @@ class DisputeService:
         action = self.gateway.get(self.tenant_id, request_id).request.action
         if not result.ok:
             case.status = CaseStatus.ESCALATED
-            case.log("action_failed", action=action, error=result.error, detail=result.detail)
+            case.log("outcome_unknown" if result.outcome_unknown else "action_failed", action=action,
+                     error=result.error, detail=result.detail)
             self.store.save(case)
             return case
         case.log("executed", action=action, reference=result.reference, by=by)

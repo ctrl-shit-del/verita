@@ -6,7 +6,11 @@ Lifecycle of a request:
            -> tier 1 -> AWAITING_STEP_UP  --confirm_step_up--> AUTHORIZED (token issued)
            -> tier 2 -> AWAITING_APPROVAL --approve-->         AUTHORIZED (token issued)
            -> tier 3 -> ESCALATED (no execution path; a human handles it outside)
-    AUTHORIZED --execute(token, idempotency key)--> EXECUTING -> EXECUTED | FAILED | BLOCKED
+    AUTHORIZED --execute(token, idempotency key)--> EXECUTING -> EXECUTED | FAILED | BLOCKED | NEEDS_RECONCILIATION
+
+EXECUTING always ends. Anything that goes wrong before the connector is called blocks the request; an unknown
+outcome after the call needs reconciliation and is never retried. If the process itself dies, the stored
+`connector_called_at` says which of the two applies, and `recover_stalled` (or a retry) settles the request.
 
 Execution is only possible from AUTHORIZED, only with a valid single-use token bound to
 the request, and the state change to EXECUTING is a compare-and-set, so the same request
@@ -15,8 +19,10 @@ can never execute twice. Every step appends an evidence record.
 
 from __future__ import annotations
 
+import contextlib
 import threading
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any, Protocol
 
 from .evidence import EvidenceStore
@@ -151,6 +157,14 @@ _STATE_FOR_TIER = {
 }
 
 
+def _unknown(exc: BaseException) -> ExecutionResult:
+    return ExecutionResult(ok=False, error=f"connector_error: {type(exc).__name__}", outcome_unknown=True)
+
+
+def _unavailable(cause: str) -> ExecutionResult:
+    return ExecutionResult(ok=False, error="fresh check unavailable", detail={"cause": cause})
+
+
 @dataclass
 class _Facts:
     used: dict[str, Any]
@@ -196,7 +210,9 @@ class Gateway:
         connectors: dict[str, Connector] | None = None,
         context_provider: ContextProvider | None = None,
         governance: GovernanceStore | None = None,
+        stall_after: timedelta = timedelta(minutes=10),  # must be longer than any connector call can take
     ) -> None:
+        self._stall_after = stall_after
         self._base = registries  # policies loaded from files at startup
         self._governance = governance or InMemoryGovernanceStore()
         self._overlay: dict[str, tuple[int, PolicyRegistry]] = {}  # tenant -> (epoch, merged registry)
@@ -385,8 +401,11 @@ class Gateway:
                                 ExecutionResult(ok=False, error="no_connector"), "execution")
         try:
             result = conn.execute(rec.decision.action, rec.request.args, idempotency_key)
-        except Exception as exc:  # connector failures must still be recorded
-            result = ExecutionResult(ok=False, error=f"connector_error: {type(exc).__name__}")
+        except BaseException as exc:  # also interrupts: the call may have gone through
+            result = self._complete(rec, idempotency_key, _unknown(exc))
+            if not isinstance(exc, Exception):
+                raise
+            return result
         return self._complete(rec, idempotency_key, result)
 
     async def execute_async(self, tenant_id: str, request_id: str, *, token: str, idempotency_key: str,
@@ -397,8 +416,11 @@ class Gateway:
         rec = started
         try:
             result = await connector.execute(rec.decision.action, rec.request.args, idempotency_key)
-        except Exception as exc:  # connector failures must still be recorded
-            result = ExecutionResult(ok=False, error=f"connector_error: {type(exc).__name__}")
+        except BaseException as exc:  # also cancellation: the call may have gone through
+            result = self._complete(rec, idempotency_key, _unknown(exc))
+            if not isinstance(exc, Exception):
+                raise
+            return result
         return self._complete(rec, idempotency_key, result)
 
     def _begin(self, tenant_id: str, request_id: str, token: str,
@@ -414,6 +436,12 @@ class Gateway:
             return prior_result
 
         rec = self._store.get(tenant_id, request_id)
+        if rec.idempotency_key == idempotency_key:  # a retry whose first attempt was cut short
+            if rec.state is RequestState.EXECUTING:
+                rec = self._settle_if_stalled(rec)
+            if rec.result is None:
+                raise InvalidTransition(f"request {request_id} is still executing")
+            return rec.result
         try:
             self._verifier.verify_and_consume(token, tenant_id=tenant_id, request_id=request_id,
                                               action=rec.decision.action, args_hash=rec.decision.args_hash)
@@ -421,26 +449,55 @@ class Gateway:
             self._evidence.append(tenant_id, "token_rejected", request_id, {"reason": str(exc)})
             raise
 
-        rec = self._store.transition(tenant_id, request_id, {RequestState.AUTHORIZED}, RequestState.EXECUTING)
+        rec = self._store.transition(tenant_id, request_id, {RequestState.AUTHORIZED}, RequestState.EXECUTING,
+                                     idempotency_key=idempotency_key)
+        try:
+            blocked = self._precheck(rec)
+            if blocked is None:  # last step before the connector; also fails if recovery has given up on this attempt
+                return self._store.transition(tenant_id, request_id, {RequestState.EXECUTING}, RequestState.EXECUTING,
+                                              connector_called_at=utcnow())
+        except BaseException as exc:
+            blocked = _unavailable(type(exc).__name__)
+            if not isinstance(exc, Exception):
+                self._finish(rec, RequestState.BLOCKED, idempotency_key, blocked, "blocked")
+                raise
+        return self._finish(rec, RequestState.BLOCKED, idempotency_key, blocked, "blocked")
 
-        if self._is_killed(tenant_id, rec.decision.action):
-            return self._finish(rec, RequestState.BLOCKED, idempotency_key,
-                                ExecutionResult(ok=False, error="kill_switch"), "blocked")
-
-        if self._context is not None:
-            fresh = self._context.fresh_context(rec.request)
-            again = self.recheck(rec.request, {**rec.caller_facts, **fresh}) if fresh is not None else rec.decision.tier
-            if again > rec.decision.tier:
-                return self._finish(rec, RequestState.BLOCKED, idempotency_key,
-                                    ExecutionResult(ok=False, error="state_changed",
-                                                    detail={"authorized_tier": int(rec.decision.tier),
-                                                            "fresh_tier": int(again)}),
-                                    "blocked")
-        return rec
+    def _precheck(self, rec: RequestRecord) -> ExecutionResult | None:
+        """A reason not to run after all, or None. Raising blocks the request too."""
+        if self._is_killed(rec.request.tenant_id, rec.decision.action):
+            return ExecutionResult(ok=False, error="kill_switch")
+        fresh = self._context.fresh_context(rec.request) if self._context is not None else None
+        if fresh is None:
+            return None
+        again = self.recheck(rec.request, {**rec.caller_facts, **fresh})
+        if again <= rec.decision.tier:
+            return None
+        return ExecutionResult(ok=False, error="state_changed", detail={
+            "authorized_tier": int(rec.decision.tier), "fresh_tier": int(again)})
 
     def _complete(self, rec: RequestRecord, key: str, result: ExecutionResult) -> ExecutionResult:
-        state = RequestState.EXECUTED if result.ok else RequestState.FAILED
+        state = (RequestState.NEEDS_RECONCILIATION if result.outcome_unknown
+                 else RequestState.EXECUTED if result.ok else RequestState.FAILED)
         return self._finish(rec, state, key, result, "execution")
+
+    # ---- recovery ------------------------------------------------------------------
+    def recover_stalled(self, tenant_id: str) -> list[RequestRecord]:
+        """Settle requests whose process died while executing. Never calls a connector; safe to run any time."""
+        settled = [self._settle_if_stalled(r)
+                   for r in self._store.list(tenant_id, {RequestState.EXECUTING}, limit=1000)]
+        return [r for r in settled if r.state is not RequestState.EXECUTING]
+
+    def _settle_if_stalled(self, rec: RequestRecord) -> RequestRecord:
+        if utcnow() - rec.updated_at < self._stall_after:
+            return rec  # probably still running
+        key = rec.idempotency_key or ""
+        if key and rec.connector_called_at is None:
+            self._finish(rec, RequestState.BLOCKED, key, _unavailable("interrupted"), "blocked")
+        else:  # called, or a record from before calls were marked: it may have gone through
+            self._finish(rec, RequestState.NEEDS_RECONCILIATION, key,
+                         ExecutionResult(ok=False, error="interrupted", outcome_unknown=True), "execution")
+        return self._store.get(rec.request.tenant_id, rec.request.request_id)
 
     def recheck(self, req: DecisionRequest, fresh_context: dict[str, Any]) -> Tier:
         try:
@@ -455,11 +512,24 @@ class Gateway:
     def _finish(self, rec: RequestRecord, state: RequestState, key: str, result: ExecutionResult,
                 kind: str) -> ExecutionResult:
         tenant_id, request_id = rec.request.tenant_id, rec.request.request_id
-        self._store.transition(tenant_id, request_id, {RequestState.EXECUTING}, state, result=result)
-        self._store.put_idempotent(tenant_id, key, request_id, result)
-        self._evidence.append(tenant_id, kind, request_id, {
-            "state": state.value, "result": result.model_dump(mode="json"), "idempotency_key": key,
-        })
+        try:  # evidence first, so no request can look finished without it
+            self._evidence.append(tenant_id, kind, request_id, {
+                "state": state.value, "result": result.model_dump(mode="json"), "idempotency_key": key,
+            })
+        except Exception as exc:  # the request must still end; an unproven execution goes to a person
+            result = result.model_copy(update={"detail": {**result.detail, "evidence_error": type(exc).__name__}})
+            if state is RequestState.EXECUTED:
+                state = RequestState.NEEDS_RECONCILIATION
+        try:
+            self._store.transition(tenant_id, request_id, {RequestState.EXECUTING}, state, result=result)
+        except InvalidTransition:  # recovery settled it first: its outcome stands, this one is in the evidence
+            recorded = self._store.get(tenant_id, request_id).result
+            if recorded is None:
+                raise
+            return recorded
+        if key:
+            with contextlib.suppress(Exception):  # the request record holds the key and the result as well
+                self._store.put_idempotent(tenant_id, key, request_id, result)
         return result
 
     def list_requests(self, tenant_id: str, states: set[RequestState] | None = None,

@@ -147,9 +147,11 @@ class RequestState(StrEnum):
     EXECUTING = "executing"
     EXECUTED = "executed"
     FAILED = "failed"
-    BLOCKED = "blocked"  # fresh-state check made the action stricter than authorized
+    BLOCKED = "blocked"  # stopped before the connector: stricter on fresh facts, kill switch, or facts unreadable
     REJECTED = "rejected"
     COMPENSATED = "compensated"
+    # The connector was called but nobody knows whether it worked: a person has to check the system of record.
+    NEEDS_RECONCILIATION = "needs_reconciliation"
 
 
 class ExecutionResult(BaseModel):
@@ -157,6 +159,7 @@ class ExecutionResult(BaseModel):
     reference: str | None = None  # system-of-record id from the connector
     detail: dict[str, Any] = Field(default_factory=dict)
     error: str | None = None
+    outcome_unknown: bool = False  # set by a connector whose call may or may not have taken effect (e.g. a timeout)
 
 
 class RequestRecord(BaseModel):
@@ -169,6 +172,8 @@ class RequestRecord(BaseModel):
     updated_at: datetime = Field(default_factory=utcnow)
     # Sections of the facts only the caller knew when it was decided. `request.context` holds all facts used.
     caller_facts: dict[str, Any] = Field(default_factory=dict)
+    idempotency_key: str | None = None  # of the execution attempt; a request only ever has one
+    connector_called_at: datetime | None = None  # stored just before the call, so a crash can be told apart
 
 
 class EvidenceRecord(BaseModel):

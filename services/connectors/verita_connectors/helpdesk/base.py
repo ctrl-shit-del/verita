@@ -83,6 +83,10 @@ class HelpdeskError(Exception):
     pass
 
 
+class HelpdeskOutcomeUnknown(HelpdeskError):
+    """The request may have been carried out: an attempt timed out or the server failed midway."""
+
+
 class HelpdeskAdapter(Protocol):
     name: str
 

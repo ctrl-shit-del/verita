@@ -50,7 +50,8 @@ class McpToolConnector:
 
 @dataclass
 class ProxyResult:
-    status: str  # executed | failed | blocked | awaiting_step_up | awaiting_approval | escalated | read
+    # executed | failed | blocked | needs_reconciliation | awaiting_step_up | awaiting_approval | escalated | read
+    status: str
     request_id: str | None
     tier: Tier | None
     customer_message: str
@@ -106,5 +107,6 @@ class GovernedToolProxy:
     def _finished(self, request_id: str, tier: Tier, message: str, rationale: str,
                   result: ExecutionResult) -> ProxyResult:
         rec = self._gw.get(self._tenant, request_id)
-        status = {RequestState.EXECUTED: "executed", RequestState.BLOCKED: "blocked"}.get(rec.state, "failed")
+        status = {RequestState.EXECUTED: "executed", RequestState.BLOCKED: "blocked",
+                  RequestState.NEEDS_RECONCILIATION: "needs_reconciliation"}.get(rec.state, "failed")
         return ProxyResult(status, request_id, tier, message, rationale, result=result)

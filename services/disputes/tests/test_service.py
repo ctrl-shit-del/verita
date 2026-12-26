@@ -179,3 +179,19 @@ def test_portal_feed_joins_existing_cases(world: Any) -> None:
     assert cases[0].case_id == app_case.case_id and [c.channel for c in cases[0].complaints] == ["app", "udir"]
     assert cases[1].rail is Rail.UPI_P2M and cases[1].deadline.rule_id == "DPCP-UPI-P2M"
     assert len(world.disputes.intake_portal_feed(feed)) == 2 and len(world.disputes.store.cases(TENANT)) == 2
+
+
+def test_a_payment_with_an_unknown_outcome_is_not_sent_again(world) -> None:  # type: ignore[no-untyped-def]
+    case = world.disputes.submit(open_case(world, "UTR1001").case_id)
+    real, sent = world.dispute_ops.reverse, []
+
+    def times_out(**kw):  # type: ignore[no-untyped-def]
+        sent.append(kw)
+        raise TimeoutError
+
+    world.dispute_ops.reverse = times_out
+    case = world.disputes.decide(case.case_id, by="maya@acme", accept=True, reason="settlement shows R")
+    assert case.status is CaseStatus.ESCALATED and case.history[-1]["event"] == "outcome_unknown"
+    world.dispute_ops.reverse = real
+    again = world.disputes.submit(case.case_id)  # someone presses the button again
+    assert again.request_id == case.request_id and len(sent) == 1 and world.dispute_ops.reversals == {}
